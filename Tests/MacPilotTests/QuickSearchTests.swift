@@ -495,7 +495,7 @@ struct QuickSearchSpotlightPlanTests {
 
         #expect(probe.scopes(for: QuickSearchSettings(fileScope: .home)) == [NSMetadataQueryUserHomeScope])
         #expect(probe.scopes(for: QuickSearchSettings(fileScope: .entireMac))
-            == [NSMetadataQueryIndexedLocalComputerScope])
+            == [NSMetadataQueryLocalComputerScope])
         #expect(probe.scopes(for: QuickSearchSettings(fileScope: .indexedDirectories, customDirectoryPaths: ["/Users/me/Documents"]))
             == ["/Users/me/Documents"])
         #expect(probe.scopes(for: QuickSearchSettings(fileScope: .indexedDirectories)).isEmpty)

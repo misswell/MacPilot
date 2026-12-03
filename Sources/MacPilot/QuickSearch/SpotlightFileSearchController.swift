@@ -241,9 +241,9 @@ final class SystemSpotlightScopeProbe: SpotlightScopeProbing {
             // Apple 官方常量：当前用户的个人目录。
             return [NSMetadataQueryUserHomeScope]
         case .entireMac:
-            // 已索引的本地范围。名字里带 Indexed 正是这条需求的重点：
-            // 外接盘只在「已经被索引」时才参与，网络卷默认不参与。
-            return [NSMetadataQueryIndexedLocalComputerScope]
+            // macOS 27.2.1 上 IndexedLocalComputerScope 漏掉了已索引的本地文件。
+            // LocalComputerScope 查询本地宗卷，结果仍来自 Spotlight 索引。
+            return [NSMetadataQueryLocalComputerScope]
         case .indexedDirectories:
             return settings.customDirectoryURLs.map { $0.standardizedFileURL.path }
         }

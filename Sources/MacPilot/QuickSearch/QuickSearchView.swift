@@ -112,6 +112,16 @@ struct QuickSearchPanelContent: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(model.t("quickSearchClearQuery"))
             }
+
+            if model.canSearchInFinder {
+                Button(model.t("quickSearchSearchInFinder")) {
+                    model.searchInFinder()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .help(model.t("quickSearchSearchInFinderHelp"))
+            }
         }
         .padding(.horizontal, 10)
         .frame(height: QuickSearchPanelLayout.searchRowHeight)
@@ -233,10 +243,15 @@ struct QuickSearchPanelContent: View {
                 Text(model.t("quickSearchNoResults", model.query))
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
+                Text(model.t("quickSearchMissingFilesHint"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.vertical, 22)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 12)
     }
 
     // MARK: 底部提示

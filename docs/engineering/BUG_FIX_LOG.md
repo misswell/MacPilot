@@ -233,3 +233,9 @@ beta.127 在系统保护持续时只有鼠标入口。现场无可见密码框�
 | `v1.2.2-beta.125` 的 `dist` 连续两次在 `hdiutil create` 报 `No space left on device`，发布未生成；流水线先做了 arm64、x86_64 和 universal 三次构建，`.build`/`build` 留下多 GB 缓存，DMG 还要复制整个 app 并创建临时读写镜像 | `release-common.yml` 在 universal `distribute-app.sh` 完成、app 与 ZIP 已定稿后，先打印磁盘余量并删除 `.build`、`build`、`DerivedData`，再执行 `build-dmg.sh`；清理只针对可重建缓存，不触碰 app、ZIP、签名或公证产物。已推送的 `beta.125` tag 保持不动，修复用新 beta tag 发布 | `SigningRequirementTests`、`python3 Tests/Release/stapler-retry-tests.py`，以及下一次 `dist` 的 DMG 生成与 Release 资产核验 |
 
 状态：修复已进入新 beta；上一失败 tag 不移动，不作为已发布版本。
+
+## 2026-12-03：快速搜索漏掉访达可见的文件
+
+| 现象 / 根因 | 修复与不变量 | 回归入口 |
+|---|---|---|
+| iCloud 云盘文件在访达可见但 MacPilot 无权访问，原面板将局部结果当成整个搜索结果；另在 macOS 27.2.1 上 `IndexedLocalComputerScope` 漏掉已索引的文件 | 搜索面板说明受保护的位置可能缺席，允许用当前关键词直接在访达继续；系统调用失败保留输入。「整台 Mac」使用 `LocalComputerScope`，仍由 Spotlight 返回结果 | `QuickSearchActionTests`、`QuickSearchSpotlightPlanTests`；访达跳转和签名版 iCloud 权限场景待实机验收 |

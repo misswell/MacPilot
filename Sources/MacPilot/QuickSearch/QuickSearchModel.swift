@@ -517,6 +517,24 @@ final class QuickSearchModel: ObservableObject, ManagedFeature, FeatureResourceR
 
     // MARK: - 搜索
 
+    var canSearchInFinder: Bool { !finderSearchTerm.isEmpty }
+
+    private var finderSearchTerm: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func searchInFinder(
+        using showResults: (String) -> Bool = { NSWorkspace.shared.showSearchResults(forQueryString: $0) }
+    ) {
+        let term = finderSearchTerm
+        guard isPanelVisible, !term.isEmpty else { return }
+        if showResults(term) {
+            closePanel()
+        } else {
+            presentNotice(t("quickSearchFinderSearchFailed"))
+        }
+    }
+
     /// 输入变化：应用结果立刻出（走内存索引），文件查询进防抖。
     func updateQuery(_ text: String) {
         searchGeneration &+= 1

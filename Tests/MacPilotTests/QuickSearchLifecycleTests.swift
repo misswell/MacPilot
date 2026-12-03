@@ -1277,6 +1277,41 @@ struct QuickSearchActionTests {
         #expect(harness.ledger.events.contains("reveal"))
     }
 
+    @Test func finderSearchUsesTheCurrentKeywordEvenWithoutMatchingRows() async {
+        let harness = Harness()
+        await harness.enable(entries: [])
+        defer { harness.model.shutdown() }
+        harness.model.openPanel()
+        harness.model.updateQuery("天工云")
+        harness.model.updateQuery("  项目组通用  ")
+        harness.clock.fireAll()
+        harness.fileQuery.deliverLatest(.results(hits: [], isFinal: true, issue: nil))
+        #expect(harness.model.results.isEmpty)
+
+        var sent: [String] = []
+        harness.model.searchInFinder { term in
+            sent.append(term)
+            return true
+        }
+
+        #expect(sent == ["项目组通用"])
+        #expect(!harness.model.isPanelVisible)
+    }
+
+    @Test func finderSearchFailureKeepsTheKeywordAndReportsTheFailure() async {
+        let harness = Harness()
+        await harness.enable(entries: [])
+        defer { harness.model.shutdown() }
+        harness.model.openPanel()
+        harness.model.updateQuery("vpn")
+
+        harness.model.searchInFinder { _ in false }
+
+        #expect(harness.model.isPanelVisible)
+        #expect(harness.model.query == "vpn")
+        #expect(harness.notice.presented == [harness.model.t("quickSearchFinderSearchFailed")])
+    }
+
     @Test func revealingAMissingItemReportsItInsteadOfOpeningFinder() async {
         let harness = Harness(existingPaths: [])
         await harness.enable(entries: sampleApps)
