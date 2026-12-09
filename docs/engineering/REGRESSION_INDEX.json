@@ -416,6 +416,37 @@
           "evidence_commits": [
             { "sha": "ff77174", "date": "2026-11-03", "subject": "name secure event input when the switcher sees no keys" }
           ]
+        },
+        {
+          "id": "win-004-offscreen-window-settings",
+          "module": "window-lifecycle",
+          "title": "最小化窗口与隐藏应用设置被仅当前 Space 匹配逻辑绕过",
+          "status": "confirmed-recurring",
+          "risk_level": "high",
+          "affected_paths": [
+            "Sources/MacPilot/Window/WindowCollector.swift",
+            "Sources/MacPilot/WindowSwitcher.swift",
+            "Tests/MacPilotTests/WindowSwitcherTests.swift"
+          ],
+          "invariants": [
+            "普通窗口只接受当前 Space 的可见 WindowServer 记录，其他 Space 的窗口不得仅因进程存在而进入切换器。",
+            "AX 明确报告窗口最小化时，仅 includeMinimizedWindows 开启才允许匹配同一应用的屏幕外记录。",
+            "隐藏应用仅 includeHiddenApplications 开启才允许匹配屏幕外记录，应用隐藏状态不得绕过最小化设置。",
+            "屏幕外记录必须先按标题或窗口框匹配到具体 AX 窗口。"
+          ],
+          "test_filters": [
+            "WindowSwitcherTests",
+            "WindowSwitcherFirstPressTests",
+            "WindowFocusServiceTests"
+          ],
+          "extra_test_commands": [],
+          "manual_checks": [
+            "对同一应用分别验证当前 Space、最小化、隐藏应用和其他 Space 四种窗口状态。",
+            "开启包含最小化窗口后，从切换器选择最小化窗口，确认恢复并置前。"
+          ],
+          "evidence_commits": [
+            { "sha": "27876f0", "date": "2026-08-20", "subject": "restrict switcher to Mission Control windows（引入仅可见记录筛选）" }
+          ]
         }
       ]
     },

@@ -98,31 +98,92 @@ struct WindowSwitcherTests {
         #expect(!WindowSwitcherWindowMatching.shouldIncludeAXWindow(
             hasMatchingServerRecord: false,
             isOnScreen: false,
-            isMinimized: false
+            allowsOffscreenWindow: false
         ))
         #expect(!WindowSwitcherWindowMatching.shouldIncludeAXWindow(
             hasMatchingServerRecord: false,
             isOnScreen: false,
-            isMinimized: true
+            allowsOffscreenWindow: true
         ))
     }
 
-    @Test func onlyMissionControlVisibleWindowsEnterTheInventory() {
+    @Test func currentSpaceAndExplicitlyAllowedOffscreenWindowsEnterTheInventory() {
         #expect(!WindowSwitcherWindowMatching.shouldIncludeAXWindow(
             hasMatchingServerRecord: true,
             isOnScreen: false,
-            isMinimized: false
+            allowsOffscreenWindow: false
         ))
         #expect(WindowSwitcherWindowMatching.shouldIncludeAXWindow(
             hasMatchingServerRecord: true,
             isOnScreen: true,
-            isMinimized: false
+            allowsOffscreenWindow: false
         ))
-        #expect(!WindowSwitcherWindowMatching.shouldIncludeAXWindow(
+        #expect(WindowSwitcherWindowMatching.shouldIncludeAXWindow(
             hasMatchingServerRecord: true,
             isOnScreen: false,
-            isMinimized: true
+            allowsOffscreenWindow: true
         ))
+    }
+
+    @Test func minimizedWindowsRespectTheirExplicitSetting() {
+        var settings = WindowSwitcherSettings()
+        settings.includeMinimizedWindows = true
+        #expect(WindowSwitcherWindowMatching.allowsOffscreenWindow(
+            isMinimized: true,
+            applicationIsHidden: false,
+            settings: settings
+        ))
+
+        settings.includeMinimizedWindows = false
+        #expect(!WindowSwitcherWindowMatching.allowsOffscreenWindow(
+            isMinimized: true,
+            applicationIsHidden: false,
+            settings: settings
+        ))
+    }
+
+    @Test func hiddenApplicationsRespectTheirExplicitSetting() {
+        var settings = WindowSwitcherSettings()
+        settings.includeHiddenApplications = true
+        #expect(WindowSwitcherWindowMatching.allowsOffscreenWindow(
+            isMinimized: false,
+            applicationIsHidden: true,
+            settings: settings
+        ))
+
+        settings.includeHiddenApplications = false
+        #expect(!WindowSwitcherWindowMatching.allowsOffscreenWindow(
+            isMinimized: false,
+            applicationIsHidden: true,
+            settings: settings
+        ))
+    }
+
+    @Test func offscreenRecordMatchRequiresExplicitPermission() {
+        let frame = CGRect(x: 243, y: 131, width: 1280, height: 820)
+        let record = WindowSwitcherServerRecord(
+            windowID: 242,
+            processID: 2040,
+            title: "DeepSeek Harness",
+            frame: frame,
+            order: 0,
+            isOnScreen: false
+        )
+
+        #expect(WindowSwitcherInventory.matchingRecord(
+            title: record.title,
+            frame: frame,
+            records: [record],
+            usedWindowIDs: [],
+            allowsOffscreenWindow: false
+        ) == nil)
+        #expect(WindowSwitcherInventory.matchingRecord(
+            title: record.title,
+            frame: frame,
+            records: [record],
+            usedWindowIDs: [],
+            allowsOffscreenWindow: true
+        )?.windowID == record.windowID)
     }
 
     @Test func newlyOpenedWindowsSortBeforeNeverActivatedOnes() {

@@ -33,7 +33,12 @@ enum WindowSwitcherInventory {
     ) -> [WindowSwitcherItem] {
         let recordsByProcess = Dictionary(grouping: serverRecords, by: \.processID)
         let applications = NSWorkspace.shared.runningApplications.filter { application in
-            guard recordsByProcess[application.processIdentifier]?.contains(where: { $0.isOnScreen }) == true else { return false }
+            guard let records = recordsByProcess[application.processIdentifier],
+                  records.contains(where: {
+                      $0.isOnScreen
+                          || ((settings.includeMinimizedWindows || settings.includeHiddenApplications)
+                              && !$0.title.isEmpty)
+                  }) else { return false }
             guard !application.isTerminated else { return false }
             guard application.activationPolicy == .regular || application.activationPolicy == .accessory else { return false }
             if application.isHidden && !settings.includeHiddenApplications { return false }
@@ -70,25 +75,32 @@ enum WindowSwitcherInventory {
                 if let windowNumber = attributes.windowNumber, excludedWindowIDs.contains(windowNumber) { continue }
                 let title = attributes.title
                 let minimized = attributes.isMinimized
+                let allowsOffscreenWindow = WindowSwitcherWindowMatching.allowsOffscreenWindow(
+                    isMinimized: minimized,
+                    applicationIsHidden: application.isHidden,
+                    settings: settings
+                )
 
                 let frame = attributes.frame
                 let record = matchingRecord(
                     title: title,
                     frame: frame,
                     records: records,
-                    usedWindowIDs: usedWindowIDs
+                    usedWindowIDs: usedWindowIDs,
+                    allowsOffscreenWindow: allowsOffscreenWindow
                 )
                 if let record { usedWindowIDs.insert(record.windowID) }
 
                 // AX also exposes floating overlays and other non-window-layer
                 // surfaces. If WindowServer cannot match one to a regular
                 // layer-0 window, do not let it masquerade as an app window.
-                // A minimized AX window is not part of Mission Control's
-                // visible window set, so it is not a fallback candidate here.
+                // Off-screen records are considered only when AX identifies a
+                // minimized window or hidden application that the settings
+                // explicitly include.
                 guard WindowSwitcherWindowMatching.shouldIncludeAXWindow(
                     hasMatchingServerRecord: record != nil,
                     isOnScreen: record?.isOnScreen == true,
-                    isMinimized: minimized
+                    allowsOffscreenWindow: allowsOffscreenWindow
                 ) else { continue }
 
                 let resolvedTitle = title.isEmpty ? (record?.title ?? "") : title
@@ -110,7 +122,8 @@ enum WindowSwitcherInventory {
             // window query. Keeping those visible still lets the user activate
             // the owning application, which is better than silently dropping it.
             if appItems.isEmpty {
-                for (index, record) in records.enumerated() where record.isOnScreen {
+                let allowHiddenFallback = application.isHidden && settings.includeHiddenApplications
+                for (index, record) in records.enumerated() where record.isOnScreen || allowHiddenFallback {
                     appItems.append(makeItem(
                         application: application,
                         axWindow: nil,
@@ -237,17 +250,19 @@ enum WindowSwitcherInventory {
         }
     }
 
-    private static func matchingRecord(
+    static func matchingRecord(
         title: String,
         frame: CGRect?,
         records: [WindowSwitcherServerRecord],
-        usedWindowIDs: Set<CGWindowID>
+        usedWindowIDs: Set<CGWindowID>,
+        allowsOffscreenWindow: Bool
     ) -> WindowSwitcherServerRecord? {
-        // Only records visible on the current Space are represented in
-        // Mission Control's window overview. Do this before title/frame
-        // matching so an AX window cannot borrow an off-screen window from
-        // another Space and enter the inventory.
-        let available = records.filter { $0.isOnScreen && !usedWindowIDs.contains($0.windowID) }
+        // Matching off-screen records is safe only after AX proves that this
+        // specific window is minimized or belongs to an included hidden app.
+        // This prevents an ordinary window from another Space from entering.
+        let available = records.filter {
+            ($0.isOnScreen || allowsOffscreenWindow) && !usedWindowIDs.contains($0.windowID)
+        }
         if !title.isEmpty, let exact = available.first(where: { $0.title == title }) { return exact }
         guard let frame else { return nil }
         guard let index = WindowSwitcherWindowMatching.matchingFrameIndex(

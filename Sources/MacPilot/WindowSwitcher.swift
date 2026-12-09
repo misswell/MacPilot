@@ -557,13 +557,19 @@ enum WindowSwitcherWindowMatching {
     static func shouldIncludeAXWindow(
         hasMatchingServerRecord: Bool,
         isOnScreen: Bool,
-        isMinimized: Bool
+        allowsOffscreenWindow: Bool
     ) -> Bool {
-        // The switcher inventory intentionally follows the same set of
-        // windows that Mission Control can show. AX also reports minimized
-        // windows and windows from other Spaces, but neither belongs in that
-        // set when there is no current on-screen WindowServer record.
-        !isMinimized && hasMatchingServerRecord && isOnScreen
+        guard hasMatchingServerRecord else { return false }
+        return isOnScreen || allowsOffscreenWindow
+    }
+
+    static func allowsOffscreenWindow(
+        isMinimized: Bool,
+        applicationIsHidden: Bool,
+        settings: WindowSwitcherSettings
+    ) -> Bool {
+        (isMinimized && settings.includeMinimizedWindows)
+            || (applicationIsHidden && settings.includeHiddenApplications)
     }
 
     static func matchingFrameIndex(

@@ -49,3 +49,12 @@
 - 使用公开的 `RegisterEventHotKey` 注册 ⌥Tab 和 ⇧⌥Tab。已注册的组合交给系统动作处理，注册失败时使用原监听路径。系统保护开启或监听不能收到修饰键时，收到的快捷键动作直接提交一次，沿用相同的窗口清单及置前流程。释放保护后仍可按住 Option 浏览，再松开提交。
 - 只有保护开启且默认组合无法注册时，才提示 ⌥Tab 不可用。保留鼠标入口。功能关闭时注销注册且立即失效。不得读取受保护的按键。
 - 用户点击「抢回快捷键」时，重试未注册组合并把替换监听插到队首。替换失败时保留原有可用监听。在系统拒绝独占注册的情况下，只有实际收到 ⌥Tab 才确认监听接管成功。
+
+## 最小化窗口与隐藏应用筛选（win-004-offscreen-window-settings）
+
+- 普通窗口继续只接受当前 Space 的可见 WindowServer 记录，防止其他 Space 的窗口误入切换器。
+- AX 明确报告 `kAXMinimizedAttribute = true` 时，只有 `includeMinimizedWindows` 开启才允许匹配同一应用的屏幕外记录。
+- AX 窗口属于隐藏应用时，只有 `includeHiddenApplications` 开启才允许匹配屏幕外记录。应用自身的隐藏状态不能绕过最小化设置。
+- 屏幕外记录必须先通过标题或窗口框匹配到具体 AX 窗口。不得因为应用进程存在就列出该应用在其他 Space 的窗口。
+
+必跑 `WindowSwitcherTests`、`WindowSwitcherFirstPressTests`、`WindowFocusServiceTests`。实机验收最小化窗口、隐藏应用和其他 Space 三种场景各一次。

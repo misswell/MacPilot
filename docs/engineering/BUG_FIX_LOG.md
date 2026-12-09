@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-09：最小化窗口未进入切换器
+
+DeepSeek 主窗口被最小化后，`AXMinimized=true`、`isOnScreen=false`；采集层先按可见记录筛应用，随后只匹配当前 Space 记录，导致默认开启的「包含最小化窗口」完全失效 → 应用候选保留潜在屏幕外记录，仅当 AX 明确证明该窗口最小化且设置允许时才匹配它，普通其他 Space 窗口仍排除，隐藏应用改由自己的设置控制 → `win-004-offscreen-window-settings`、`WindowSwitcherTests`、`WindowSwitcherFirstPressTests`。真实置前切换待发布后验收。
+
 ## 2026-11-27：安全键盘输入下继续使用 ⌥Tab
 
 beta.127 在系统保护持续时只有鼠标入口。现场无可见密码框时，macOS 仍报告保护开启且监听器显示启用 → 改由系统注册两个方向的快捷键，保护期间直接切换一次，解除后沿用按住 Option 浏览。首页警告按 ⌥Tab 实际可用通路显示 → `win-003-secure-input-switcher`、`WindowSwitcherFirstPressTests`、`CarbonHotKeyRoutingTests`。现场已验证保护开启时系统接受两个注册，真实按键与窗口置前待隔离桌面验收。
