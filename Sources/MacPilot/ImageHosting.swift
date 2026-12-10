@@ -40,6 +40,23 @@ enum ImageHostingProvider: String, CaseIterable, Codable, Identifiable, Sendable
             return URL(string: "https://gitee.com")!
         }
     }
+
+    /// The page where the user creates a token that can write repository contents.
+    var tokenCreationURL: URL {
+        switch self {
+        case .github:
+            return URL(string: "https://github.com/settings/personal-access-tokens/new")!
+        case .gitee:
+            return URL(string: "https://gitee.com/profile/personal_access_tokens")!
+        }
+    }
+
+    var tokenGuideKey: String {
+        switch self {
+        case .github: return "scImageHostingTokenGuideGitHub"
+        case .gitee: return "scImageHostingTokenGuideGitee"
+        }
+    }
 }
 
 struct ImageHostingSettings: Codable, Equatable, Sendable {

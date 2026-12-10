@@ -396,4 +396,22 @@ struct ImageHostingTests {
         let payload = Data(#"{"message":"created"}"#.utf8)
         #expect(ImageHostingResponseParser.publicURL(from: payload) == nil)
     }
+
+    @Test func tokenGuidanceExplainsHowToCreateATokenForEachProvider() {
+        for provider in ImageHostingProvider.allCases {
+            let chinese = AppText.value(provider.tokenGuideKey, language: .simplifiedChinese)
+            let english = AppText.value(provider.tokenGuideKey, language: .english)
+
+            #expect(chinese != provider.tokenGuideKey)
+            #expect(english != provider.tokenGuideKey)
+            #expect(chinese.contains("钥匙串"))
+            #expect(english.contains("Keychain"))
+            #expect(provider.tokenCreationURL.scheme == "https")
+        }
+
+        #expect(AppText.value(ImageHostingProvider.github.tokenGuideKey, language: .simplifiedChinese).contains("Fine-grained"))
+        #expect(AppText.value(ImageHostingProvider.gitee.tokenGuideKey, language: .simplifiedChinese).contains("私人令牌"))
+        #expect(ImageHostingProvider.github.tokenCreationURL.absoluteString == "https://github.com/settings/personal-access-tokens/new")
+        #expect(ImageHostingProvider.gitee.tokenCreationURL.absoluteString == "https://gitee.com/profile/personal_access_tokens")
+    }
 }

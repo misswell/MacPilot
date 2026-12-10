@@ -2711,8 +2711,25 @@ struct ScreenCaptureView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(t("scImageHostingToken"))
-                        .font(.headline)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(t("scImageHostingToken"))
+                            .font(.headline)
+                        Spacer(minLength: 8)
+                        Button {
+                            NSWorkspace.shared.open(capture.settings.imageHosting.provider.tokenCreationURL)
+                        } label: {
+                            Label(
+                                t("scImageHostingTokenOpenSettings", t(capture.settings.imageHosting.provider.titleKey)),
+                                systemImage: "arrow.up.right.square"
+                            )
+                                .font(.caption)
+                        }
+                        .buttonStyle(.link)
+                    }
+                    Text(t(capture.settings.imageHosting.provider.tokenGuideKey))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 8) {
                         SecureField(t("scImageHostingTokenPlaceholder"), text: $imageHostingCredential)
                             .textFieldStyle(.roundedBorder)
