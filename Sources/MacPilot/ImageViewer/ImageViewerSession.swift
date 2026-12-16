@@ -164,11 +164,14 @@ final class ImageViewerSession {
         }, done: done)
     }
 
-    func subscribe(to folder: URL, id: UUID,
+    func subscribe(to folder: URL, id: UUID, refresh: Bool = false,
                    done: @escaping (Result<ImageViewerFolderIndex, Error>) -> Void) {
         guard !isClosed else { return }
         var entry = folders[folder] ?? FolderEntry()
         entry.subscribers[id] = done
+        // An explicit reopen is a request for a new directory snapshot.
+        // Existing windows share the rescan and keep their own selection.
+        if refresh { entry.result = nil }
         if let result = entry.result {
             folders[folder] = entry
             done(result)

@@ -116,9 +116,23 @@ final class DockGroupsModel: ObservableObject, ManagedFeature, FeatureResourceRe
     /// 需求第 22 节：功能关闭时不做任何后台工作。
     func activateFromConfiguration() {
         guard settings.isEnabled else { return }
+        reload()
+        // 修复历史重名时必须和浮层编辑共用同一把锁，先保存再按新名字生成入口。
+        var snapshot = DockGroupsDocument(groups: groups)
+        if DockGroupDocumentEditor.repairHelperNameCollisions(in: &snapshot) {
+            do {
+                if let repaired = try store.update(DockGroupDocumentEditor.repairHelperNameCollisions(in:)) {
+                    groups = repaired.groups
+                } else {
+                    reload()
+                }
+            } catch {
+                configWarning = error.localizedDescription
+                return
+            }
+        }
         isActive = true
         try? DockHelperLifecycle.publish(enabled: true, root: store.rootDirectory)
-        reload()
         // 早期版本把 1024×1024 原图当缩略图存过（单个 1–3 MB），顺手清一次。
         let purged = iconCacheStore.removeOversizedThumbnails()
         if purged > 0 {

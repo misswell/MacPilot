@@ -1265,7 +1265,7 @@ final class WindowSwitcherModel: ObservableObject, ManagedFeature, FeatureResour
     private var cachedWindows: [WindowSwitcherItem] = []
     private var inventoryTask: Task<Void, Never>?
     private var inventoryRefreshDebounceTask: Task<Void, Never>?
-    private var inventoryRevision = 0
+    private(set) var inventoryRevision = 0
     private var inventorySignature: Int?
     private let pendingSessionLifecycle: WindowSwitcherPendingSessionLifecycle
     private var thumbnailTask: Task<Void, Never>?
@@ -1409,8 +1409,9 @@ final class WindowSwitcherModel: ObservableObject, ManagedFeature, FeatureResour
         } else {
             identifiers.removeAll { $0 == bundleIdentifier }
         }
+        guard identifiers != settings.mergeApplicationBundleIdentifiers else { return }
         settings.mergeApplicationBundleIdentifiers = identifiers
-        persist?()
+        inventorySettingsChanged()
     }
 
     private func startRuntime(inventoryPriority: TaskPriority) {
@@ -1518,14 +1519,18 @@ final class WindowSwitcherModel: ObservableObject, ManagedFeature, FeatureResour
 
     func setIncludeMinimizedWindows(_ enabled: Bool) {
         settings.includeMinimizedWindows = enabled
-        cachedWindows = []
-        requestInventoryRefresh(priority: .utility)
-        persist?()
+        inventorySettingsChanged()
     }
 
     func setIncludeHiddenApplications(_ enabled: Bool) {
         settings.includeHiddenApplications = enabled
+        inventorySettingsChanged()
+    }
+
+    private func inventorySettingsChanged() {
+        // WindowServer cannot observe a change to our own grouping or filters.
         cachedWindows = []
+        inventorySignature = nil
         requestInventoryRefresh(priority: .utility)
         persist?()
     }
@@ -2299,8 +2304,8 @@ final class WindowSwitcherModel: ObservableObject, ManagedFeature, FeatureResour
     }
 
     private func requestInventoryRefresh(priority: TaskPriority) {
-        guard isRuntimeActive, settings.isEnabled, hasAccessibilityPermission else { return }
         inventoryRevision += 1
+        guard isRuntimeActive, settings.isEnabled, hasAccessibilityPermission else { return }
         scheduleInventoryRefresh(priority: priority)
     }
 
@@ -2355,9 +2360,9 @@ final class WindowSwitcherModel: ObservableObject, ManagedFeature, FeatureResour
                 performedAccessibilityEnumeration: refresh.snapshot != nil
             )
             self.inventoryTask = nil
-            self.inventorySignature = refresh.signature
             let settingsStillMatch = settings == self.settings
             if settingsStillMatch {
+                self.inventorySignature = refresh.signature
                 if let snapshot = refresh.snapshot {
                     let previousWindows = self.cachedWindows
                     let previousWindowIDs = Set(previousWindows.map(\.id))

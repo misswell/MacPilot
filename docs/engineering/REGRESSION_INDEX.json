@@ -7,7 +7,7 @@
     "baseline_extra_filters": [
       "Awake", "AwakeAssertionControllerTests", "AwakePolicyEngineTests",
       "Clipboard", "SecondarySelectionRegressionTests",
-      "ScreenRecordingTests", "ScreenRecordingPermissionWatcherTests", "CaptureEnhancementsTests",
+      "ScreenRecordingTests", "RecordingEngineTests", "ScreenRecordingPermissionWatcherTests", "CaptureEnhancementsTests",
       "RemoteControlAppStoreInfoTests", "RemoteNavigationControlTests", "MouseInjectorEventTests", "RemoteInputCoordinatorTests",
       "RemoteTextInputTests", "RemoteMediaControlTests", "RemoteVideoEncoderTests",
       "RemoteVideoTransportTests", "RemoteBonjourPublisherTests", "LocalNetworkSessionDiagnosisTests",

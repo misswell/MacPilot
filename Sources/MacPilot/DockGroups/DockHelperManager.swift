@@ -64,7 +64,8 @@ final class DockHelperManager {
         else { return true }
 
         let current = AppVersionInfo.current()
-        guard (plist["CFBundleShortVersionString"] as? String) == current.version,
+        guard (plist["CFBundleIdentifier"] as? String) == group.helperBundleIdentifier,
+              (plist["CFBundleShortVersionString"] as? String) == current.version,
               (plist["CFBundleVersion"] as? String) == current.build else { return true }
 
         // `.icns` 没有外观变体，「跟随系统」只能靠重建 Helper 实现：外观一变，

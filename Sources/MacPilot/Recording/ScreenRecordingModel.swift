@@ -75,6 +75,18 @@ struct ScreenRecordingSessionHooks: @unchecked Sendable {
     var onPresenterOverlayChanged: (@MainActor (Bool) -> Void)?
 }
 
+/// Controls a running session independently of ScreenCaptureKit startup.
+protocol ScreenRecordingSession: Sendable {
+    func pause()
+    func resume()
+    func stop() async throws -> URL
+    func cancel() async
+    func cancelImmediately()
+    func requestFrameSave(completion: @escaping (URL?) -> Void)
+}
+
+extension ScreenRecordingEngine: ScreenRecordingSession {}
+
 @MainActor
 final class ScreenRecordingModel: ObservableObject {
     private static let logger = Logger(subsystem: "com.misswell.macpilot", category: "ScreenRecording")
@@ -116,18 +128,26 @@ final class ScreenRecordingModel: ObservableObject {
     /// iPhone/iPad capture recorder.
     let mobileRecorder = ScreenRecordingMobileRecorder()
 
-    private var session: ScreenRecordingEngine?
-    private var stoppingSession: ScreenRecordingEngine?
+    var presentCountdown: (Int, @escaping () -> Void) -> Void = { seconds, completion in
+        ScreenRecordingCountdownPanel.shared.show(seconds: seconds, atEnd: completion)
+    }
+    var hasCaptureAccess: () -> Bool = CGPreflightScreenCaptureAccess
+    var showNotification: @MainActor (String, String, [CVarArg]) -> Void = ScreenRecordingNotifications.show
+
+    private var session: (any ScreenRecordingSession)?
+    private var stoppingSession: (any ScreenRecordingSession)?
     private var startTask: Task<Void, Never>?
     private var startGeneration = UUID()
-    private var stopTask: Task<Void, Never>?
+    private(set) var stopTask: Task<Void, Never>?
     private var stopGeneration = UUID()
     private var timerTask: Task<Void, Never>?
     private var startedAt: Date?
     private var pauseStartedAt: Date?
     private var accumulatedPauseDuration: TimeInterval = 0
     private var shortcutContext: ScreenRecordingShortcutContext?
-    private var isCountingDown = false
+    private var countdownID: UUID?
+    private var isCountingDown: Bool { countdownID != nil }
+    private var runtimeGeneration = UUID()
     /// Registered Carbon hot keys in registration order. Index 0 is always
     /// the primary toggle shortcut.
     private var hotKeyRefs: [EventHotKeyRef?] = []
@@ -188,16 +208,26 @@ final class ScreenRecordingModel: ObservableObject {
     func setEnabled(_ enabled: Bool) {
         guard settings.isEnabled != enabled else { return }
         updateSettings { $0.isEnabled = enabled }
-        isRuntimeActive = enabled
         if enabled {
-            _ = registerAllHotKeys()
-            refreshCaptureDeviceLists()
+            activateFromConfiguration()
         } else {
-            if state == .recording || state == .paused { stop() }
-            if state == .preparing { cancel() }
-            unregisterAllHotKeys()
-            closeAuxiliaryCaptureSurfaces()
+            deactivate()
         }
+    }
+
+    /// Turning off the feature ends capture but leaves the writer alive
+    /// until the existing stop task has delivered the user's recording.
+    func deactivate() {
+        isRuntimeActive = false
+        runtimeGeneration = UUID()
+        switch state {
+        case .recording, .paused: stop()
+        case .preparing: cancel()
+        case .idle, .stopping: break
+        }
+        stopDeviceRecording()
+        unregisterAllHotKeys()
+        closeAuxiliaryCaptureSurfaces()
     }
 
     /// An explicit start request (menu, settings page, deep link, hot key)
@@ -211,14 +241,20 @@ final class ScreenRecordingModel: ObservableObject {
     /// Releases windows, monitors and preview surfaces that outlive a single
     /// recording. Shared by the disable path and app termination.
     private func closeAuxiliaryCaptureSurfaces() {
+        selectedCameraName = ""
         cameraOverlay.close()
         ScreenRecordingFloatingController.shared.close()
-        ScreenRecordingPrepareBarController.shared.close()
-        ScreenRecordingCountdownPanel.shared.close()
+        cancelPendingStart()
         ScreenRecordingMouseHighlighter.shared.stopMonitoring()
         ScreenRecordingMagnifier.shared.stop()
         mobileRecorder.closePreview()
+    }
+
+    private func cancelPendingStart() {
+        countdownID = nil
         isPreparingRecording = false
+        ScreenRecordingPrepareBarController.shared.close()
+        ScreenRecordingCountdownPanel.shared.close()
     }
 
     func suspendShortcut() {
@@ -463,9 +499,11 @@ final class ScreenRecordingModel: ObservableObject {
             return
         }
         let deviceName = device.localizedName
+        let generation = runtimeGeneration
         Task { [weak self] in
             guard let self else { return }
             let authorized = await Self.requestCameraAccess()
+            guard self.runtimeGeneration == generation else { return }
             guard authorized else {
                 self.errorMessage = self.localized(ScreenRecordingError.cameraPermissionRequired)
                 return
@@ -499,13 +537,16 @@ final class ScreenRecordingModel: ObservableObject {
         }
         errorMessage = nil
         let settings = self.settings
+        let generation = runtimeGeneration
         Task { [weak self] in
-            guard let self else { return }
+            guard let self, self.runtimeGeneration == generation else { return }
             var cameraAuthorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
                 || AVCaptureDevice.authorizationStatus(for: .muxed) == .authorized
             if !cameraAuthorized {
                 cameraAuthorized = await Self.requestCameraAccess()
             }
+            guard self.runtimeGeneration == generation, self.state == .idle,
+                  !self.isDeviceRecording, !self.isCountingDown, !self.isPreparingRecording else { return }
             guard cameraAuthorized else {
                 self.errorMessage = self.localized(ScreenRecordingError.cameraPermissionRequired)
                 return
@@ -518,7 +559,7 @@ final class ScreenRecordingModel: ObservableObject {
                 self.isDeviceRecording = false
                 self.selectedDeviceName = ""
                 self.lastRecordingURL = url
-                if self.settings.showPreviewAfterRecord { self.onCompleted?(url) }
+                if self.runtimeGeneration == generation, self.settings.showPreviewAfterRecord { self.onCompleted?(url) }
             }
             if started {
                 self.isDeviceRecording = true
@@ -555,35 +596,28 @@ final class ScreenRecordingModel: ObservableObject {
     /// Starts a recording immediately with a selection in global AppKit coordinates.
     /// Passing `nil` from the public `start()` path requests the pre-record
     /// area selector for the configured area/application modes.
-    func start(captureRect: CGRect?) {
+    func start(captureRect: CGRect?, captureMode: ScreenRecordingCaptureMode? = nil) {
         enableForExplicitStart()
         guard state == .idle, !isDeviceRecording else {
             errorMessage = localized(ScreenRecordingError.alreadyRecording)
             return
         }
         guard !isCountingDown, !isPreparingRecording else { return }
-        if captureRect == nil, settings.captureMode != .fullscreen {
+        let mode = captureMode ?? settings.captureMode
+        if mode == .audio {
+            startAudioRecording()
+            return
+        }
+        if captureRect == nil, mode == .area || mode == .application {
             guard let onRequestSelection else {
                 errorMessage = localized(ScreenRecordingError.noDisplayFound)
                 return
             }
-            onRequestSelection(settings.captureMode)
+            onRequestSelection(mode)
             return
         }
-        if settings.captureMode == .audio {
-            startAudioRecording()
-            return
-        }
-        let countdown = settings.countdownSeconds
-        if countdown > 0 {
-            isCountingDown = true
-            ScreenRecordingCountdownPanel.shared.show(seconds: countdown) { [weak self] in
-                guard let self else { return }
-                self.isCountingDown = false
-                self.beginStart(captureRect: captureRect, directWindow: false)
-            }
-        } else {
-            beginStart(captureRect: captureRect, directWindow: false)
+        beginCountdownOr { [weak self] in
+            self?.beginStart(captureRect: captureRect, directWindow: false, overrideCaptureMode: mode)
         }
     }
 
@@ -591,11 +625,12 @@ final class ScreenRecordingModel: ObservableObject {
     /// bar pinned to the region for audio toggles and 16:9/9:16 framing
     /// before actually starting. Confirm hands the (possibly reframed) rect
     /// to `start(captureRect:)`, which still honors the countdown setting.
-    func prepareRecording(captureRect: CGRect) {
+    func prepareRecording(captureRect: CGRect, captureMode: ScreenRecordingCaptureMode? = nil) {
         guard state == .idle, !isDeviceRecording else { return }
         guard !isCountingDown, !isPreparingRecording else { return }
+        let mode = captureMode ?? settings.captureMode
         guard settings.showsPrepareBar else {
-            start(captureRect: captureRect)
+            start(captureRect: captureRect, captureMode: mode)
             return
         }
         isPreparingRecording = true
@@ -603,9 +638,9 @@ final class ScreenRecordingModel: ObservableObject {
             captureRect: captureRect,
             model: self,
             onStart: { [weak self] rect in
-                guard let self else { return }
+                guard let self, self.isPreparingRecording else { return }
                 self.isPreparingRecording = false
-                self.start(captureRect: rect)
+                self.start(captureRect: rect, captureMode: mode)
             },
             onCancel: { [weak self] in
                 self?.isPreparingRecording = false
@@ -622,7 +657,7 @@ final class ScreenRecordingModel: ObservableObject {
             errorMessage = localized(ScreenRecordingError.alreadyRecording)
             return
         }
-        guard !isCountingDown else { return }
+        guard !isCountingDown, !isPreparingRecording else { return }
         beginCountdownOr { [weak self] in
             self?.beginStart(captureRect: nil, directWindow: false, overrideCaptureMode: .fullscreen)
         }
@@ -631,10 +666,11 @@ final class ScreenRecordingModel: ObservableObject {
     private func beginCountdownOr(_ action: @escaping () -> Void) {
         let countdown = settings.countdownSeconds
         if countdown > 0 {
-            isCountingDown = true
-            ScreenRecordingCountdownPanel.shared.show(seconds: countdown) { [weak self] in
-                guard let self else { return }
-                self.isCountingDown = false
+            let id = UUID()
+            countdownID = id
+            presentCountdown(countdown) { [weak self] in
+                guard let self, self.countdownID == id else { return }
+                self.countdownID = nil
                 action()
             }
         } else {
@@ -651,7 +687,7 @@ final class ScreenRecordingModel: ObservableObject {
             errorMessage = localized(ScreenRecordingError.alreadyRecording)
             return
         }
-        guard !isCountingDown else { return }
+        guard !isCountingDown, !isPreparingRecording else { return }
         beginCountdownOr { [weak self] in
             self?.beginStart(captureRect: nil, directWindow: true, overrideCaptureMode: .application)
         }
@@ -664,7 +700,7 @@ final class ScreenRecordingModel: ObservableObject {
             errorMessage = localized(ScreenRecordingError.alreadyRecording)
             return
         }
-        guard !isCountingDown else { return }
+        guard !isCountingDown, !isPreparingRecording else { return }
         beginCountdownOr { [weak self] in
             self?.beginStart(captureRect: nil, directWindow: false, overrideCaptureMode: .audio)
         }
@@ -675,7 +711,7 @@ final class ScreenRecordingModel: ObservableObject {
             errorMessage = localized(ScreenRecordingError.alreadyRecording)
             return
         }
-        guard CGPreflightScreenCaptureAccess() else {
+        guard hasCaptureAccess() else {
             errorMessage = localized(ScreenRecordingError.permissionRequired)
             return
         }
@@ -742,17 +778,11 @@ final class ScreenRecordingModel: ObservableObject {
             }
             session.encoderFallbackHandler = sessionConfigurationHooks?.onEncoderFallback
             session.presenterOverlayActivityHandler = sessionConfigurationHooks?.onPresenterOverlayChanged
-            self.session = session
             pendingSession = nil
-            startedAt = Date()
-            pauseStartedAt = nil
-            accumulatedPauseDuration = 0
-            elapsedTime = 0
-            state = .recording
+            adoptStartedSession(session)
             if let rect = session.capturedScreenRect {
                 ScreenRecordingRangeBorder.shared.show(rect: rect)
             }
-            startTimer()
             recordingSessionBegan()
         } catch {
             pendingSession?.cancelImmediately()
@@ -761,6 +791,16 @@ final class ScreenRecordingModel: ObservableObject {
             errorMessage = localized(error)
             Self.logger.error("Could not start recording: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    func adoptStartedSession(_ session: any ScreenRecordingSession) {
+        self.session = session
+        startedAt = Date()
+        pauseStartedAt = nil
+        accumulatedPauseDuration = 0
+        elapsedTime = 0
+        state = .recording
+        startTimer()
     }
 
     /// Called once the engine is streaming: raises the floating controller,
@@ -822,7 +862,7 @@ final class ScreenRecordingModel: ObservableObject {
         case .startWindow:
             if state == .idle { startFrontmostWindowRecording() }
         case .startArea:
-            if state == .idle { start() }
+            if state == .idle { start(captureRect: nil, captureMode: .area) }
         case .saveFrame:
             saveFrame()
         case .toggleMagnifier:
@@ -913,11 +953,7 @@ final class ScreenRecordingModel: ObservableObject {
                 self.startedAt = nil
                 self.errorMessage = self.localized(error)
                 Self.logger.error("Could not finish recording: \(error.localizedDescription, privacy: .public)")
-                ScreenRecordingNotifications.show(
-                    titleKey: "scRecordingSaveFailedTitle",
-                    bodyKey: "scRecordingSaveFailedBody",
-                    arguments: [self.errorMessage ?? ""]
-                )
+                self.showNotification("scRecordingSaveFailedTitle", "scRecordingSaveFailedBody", [self.errorMessage ?? ""])
             }
         }
     }
@@ -931,15 +967,12 @@ final class ScreenRecordingModel: ObservableObject {
         microphoneLevel = 0
         state = .idle
         errorMessage = nil
-        ScreenRecordingNotifications.show(
-            titleKey: "scRecordingCompletedTitle",
-            bodyKey: "scRecordingCompletedBody",
-            arguments: [url.lastPathComponent]
-        )
-        if settings.showPreviewAfterRecord { onCompleted?(url) }
+        showNotification("scRecordingCompletedTitle", "scRecordingCompletedBody", [url.lastPathComponent])
+        if isRuntimeActive, settings.showPreviewAfterRecord { onCompleted?(url) }
     }
 
     func cancel() {
+        cancelPendingStart()
         startGeneration = UUID()
         startTask?.cancel()
         startTask = nil
@@ -1003,6 +1036,7 @@ final class ScreenRecordingModel: ObservableObject {
 
     func shutdown() {
         isRuntimeActive = false
+        runtimeGeneration = UUID()
         startGeneration = UUID()
         startTask?.cancel()
         startTask = nil
@@ -1014,8 +1048,6 @@ final class ScreenRecordingModel: ObservableObject {
         ScreenRecordingRangeBorder.shared.close()
         timerTask?.cancel()
         timerTask = nil
-        ScreenRecordingPrepareBarController.shared.close()
-        isPreparingRecording = false
         if let session {
             self.session = nil
             // Must be synchronous: `shutdown()` runs inside `willTerminate`, so a
@@ -1041,7 +1073,7 @@ final class ScreenRecordingModel: ObservableObject {
         timerTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
-                guard let self, self.state == .recording else { return }
+                guard !Task.isCancelled, let self, self.state == .recording else { return }
                 let elapsed = self.elapsedDuration(at: Date())
                 self.elapsedTime = elapsed
                 // Timed auto stop: the configured minute value ends the

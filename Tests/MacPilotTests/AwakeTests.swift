@@ -495,6 +495,31 @@ struct AwakeTests {
         #expect(warnings == [15])
     }
 
+    @Test func disabledAwakeIgnoresReconnectAtStartupAndAfterStopping() throws {
+        let power = TriggerTestPowerStateProvider()
+        let manager = AwakeSessionManager(
+            assertionController: TestAssertionController(), powerStateProvider: power
+        )
+        defer { manager.shutdown() }
+        var settings = manager.settings
+        settings.defaultSession.restartOnPowerReconnect = true
+        manager.applyLoadedSettings(settings, activate: false)
+        #expect(!power.isMonitoring)
+        manager.start()
+        let stale = try #require(power.firstObserver)
+        manager.stop()
+        #expect(!power.isMonitoring)
+        power.setState(PowerState(batteryLevel: 80, charging: true, onExternalPower: true))
+        stale()
+        #expect(!manager.isActive)
+        #expect(!manager.isKeepingAwake)
+        manager.start()
+        #expect(power.isMonitoring)
+        power.setState(PowerState(batteryLevel: 80, charging: false, onExternalPower: false))
+        power.setState(PowerState(batteryLevel: 80, charging: true, onExternalPower: true))
+        #expect(manager.activeSessionCount == 1)
+    }
+
     @Test func powerReconnectStartsDefaultSessionFromDisconnectedState() {
         let powerProvider = TriggerTestPowerStateProvider()
         let manager = AwakeSessionManager(
@@ -974,6 +999,7 @@ private final class TriggerTestPowerStateProvider: @MainActor AwakePowerStatePro
     private var observers: [UUID: @MainActor () -> Void] = [:]
 
     var isMonitoring: Bool { !observers.isEmpty }
+    var firstObserver: (@MainActor () -> Void)? { observers.values.first }
 
     func currentPowerState() -> PowerState { state }
 

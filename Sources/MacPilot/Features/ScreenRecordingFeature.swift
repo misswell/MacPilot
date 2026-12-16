@@ -14,5 +14,5 @@ final class ScreenRecordingFeature: ManagedFeature {
     }
 
     func start() { recorder.activateFromConfiguration() }
-    func stop() { recorder.shutdown() }
+    func stop() { recorder.deactivate() }
 }

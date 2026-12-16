@@ -283,6 +283,7 @@ public struct DockGroup: Codable, Identifiable, Equatable, Sendable {
 
 /// 分组 ID 与 Helper Bundle ID / 文件名的唯一换算入口。
 public enum DockGroupIdentifier {
+    private static let maximumIDLength = 64
     /// MacPilot 自己的 Bundle ID 前缀。Helper 使用 `com.misswell.macpilot.dockgroup.<id>`。
     public static let helperBundleIdentifierPrefix = "com.misswell.macpilot.dockgroup."
 
@@ -301,11 +302,16 @@ public enum DockGroupIdentifier {
             }
         }
         while result.hasSuffix("-") { result.removeLast() }
-        return result.isEmpty ? "group" : String(result.prefix(64))
+        return result.isEmpty ? "group" : String(result.prefix(maximumIDLength))
     }
 
     public static func helperBundleIdentifier(forGroupID id: String) -> String {
-        helperBundleIdentifierPrefix + sanitizedID(id)
+        // 旧版截断后才追加序号。保留已落盘且合法的长 ID，否则两个入口仍会打开同一组。
+        if id.utf8.count >= maximumIDLength, id.utf8.count <= maximumIDLength + 20,
+           id.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-") }) {
+            return helperBundleIdentifierPrefix + id
+        }
+        return helperBundleIdentifierPrefix + sanitizedID(id)
     }
 
     /// 从 Helper 的 Bundle ID 还原分组 ID；非本功能生成的 Bundle ID 返回 nil。
@@ -320,8 +326,13 @@ public enum DockGroupIdentifier {
         let base = sanitizedID(name)
         guard existing.contains(base) else { return base }
         var index = 2
-        while existing.contains("\(base)-\(index)") { index += 1 }
-        return "\(base)-\(index)"
+        while true {
+            let suffix = "-\(index)"
+            let stem = sanitizedID(String(base.prefix(maximumIDLength - suffix.count)))
+            let candidate = stem + suffix
+            if !existing.contains(candidate) { return candidate }
+            index += 1
+        }
     }
 }
 

@@ -59,7 +59,8 @@ struct ImageViewerWindowTests {
         #expect(animation.completedLoops == 0)
     }
 
-    @Test func decodedPhotoAndRotationInvalidateTheNativeCanvas() async throws {
+    @Test(.timeLimit(.minutes(2)))
+    func decodedPhotoAndRotationInvalidateTheNativeCanvas() async throws {
         _ = NSApplication.shared
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -77,8 +78,9 @@ struct ImageViewerWindowTests {
         // Observe the AppKit invalidation request without showing a window.
         canvas.requestedRedraw = false
 
-        let deadline = ContinuousClock.now + .seconds(5)
-        while document.loading && ContinuousClock.now < deadline {
+        // Wait for the render callback, even if another suite occupies the
+        // main actor. The test time limit cancels the sleep on a stuck decode.
+        while document.loading {
             try await Task.sleep(for: .milliseconds(10))
         }
         let rendered = try #require(document.frame)

@@ -103,6 +103,23 @@ public struct ClickEventPayload: Codable {
         self.target = target
         self.trigger = trigger
     }
+
+    /// 只有明确选中的项目才能直接删除。工具栏可能只返回正在浏览的目录，
+    /// 因此把有选择的工具栏操作按项目处理，不让目录回退值进入写操作。
+    public static func finderAction(
+        _ id: String, trigger: MenuTrigger, selected: [String], targeted: String?
+    ) -> ClickEventPayload {
+        let folder = targeted.map { [$0] } ?? []
+        let items = selected.filter { !$0.isEmpty }
+        if id == "delete-direct" || id == "hide" || id == "unhide" {
+            if trigger == .contextualItems || trigger == .toolbar {
+                return Self(itemId: id, itemType: .action, target: items, trigger: .contextualItems)
+            }
+            let targets = trigger == .contextualContainer && id != "delete-direct" ? folder : []
+            return Self(itemId: id, itemType: .action, target: targets, trigger: trigger)
+        }
+        return Self(itemId: id, itemType: .action, target: items.isEmpty ? folder : items, trigger: trigger)
+    }
 }
 
 // MARK: - 辅助类型

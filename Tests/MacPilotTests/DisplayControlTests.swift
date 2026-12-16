@@ -421,7 +421,7 @@ struct DisplayControlIntegrationTests {
         // Simulate the user approving the already-registered helper in System Settings.
         service.status = .enabled
         await model.prepareHelperAndRefresh()
-        for _ in 0..<200 where model.uuObservation.status != .connected { await Task.yield() }
+        await waitForInitialUUObservation(model)
 
         #expect(model.uuObservation.status == .connected)
         #expect(client.requests.contains { $0.command == .status })
@@ -444,7 +444,7 @@ struct DisplayControlIntegrationTests {
         settings.uuPolicy = .virtualOnly
         model.applyLoadedSettings(settings)
         model.start()
-        for _ in 0..<200 where model.uuObservation.status != .connected { await Task.yield() }
+        await waitForInitialUUObservation(model)
         #expect(model.uuObservation.status == .connected)
 
         await model.poll()
@@ -482,7 +482,7 @@ struct DisplayControlIntegrationTests {
         settings.uuPolicy = .virtualOnly
         model.applyLoadedSettings(settings)
         model.start()
-        for _ in 0..<200 where model.uuObservation.status != .connected { await Task.yield() }
+        await waitForInitialUUObservation(model)
         #expect(model.uuObservation.status == .connected)
 
         await model.poll()
@@ -511,7 +511,7 @@ struct DisplayControlIntegrationTests {
         settings.uuPolicy = .virtualOnly
         model.applyLoadedSettings(settings)
         model.start()
-        for _ in 0..<200 where model.uuObservation.status != .connected { await Task.yield() }
+        await waitForInitialUUObservation(model)
 
         await model.poll()
         for _ in 0..<200 where model.isBusy { await Task.yield() }
@@ -542,7 +542,7 @@ struct DisplayControlIntegrationTests {
         settings.uuPolicy = .virtualOnly
         model.applyLoadedSettings(settings)
         model.start()
-        for _ in 0..<200 where model.uuObservation.status != .connected { await Task.yield() }
+        await waitForInitialUUObservation(model)
         await model.poll()
         for _ in 0..<200 where model.isBusy { await Task.yield() }
         #expect(model.holdsControl)
@@ -606,6 +606,16 @@ struct DisplayControlIntegrationTests {
             let pending = pendingUnregister
             pendingUnregister = nil
             pending?.resume()
+        }
+    }
+
+    // The initial read runs on a utility queue. Yielding the main actor a
+    // fixed number of times does not guarantee that queue has been scheduled.
+    private func waitForInitialUUObservation(_ model: DisplayControlModel) async {
+        let deadline = ContinuousClock.now + .milliseconds(900)
+        while model.uuObservation.status != .connected && ContinuousClock.now < deadline {
+            do { try await Task.sleep(for: .milliseconds(5)) }
+            catch { return }
         }
     }
 

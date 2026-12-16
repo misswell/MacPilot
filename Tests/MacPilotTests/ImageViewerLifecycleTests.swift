@@ -4,6 +4,35 @@ import Testing
 
 @MainActor
 struct ImageViewerLifecycleTests {
+    @Test func explicitlyReopeningFolderRefreshesTheSharedFileList() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let session = ImageViewerSession(observePressure: false)
+        defer { session.close() }
+        let first = try ImageViewerFixture.image(in: folder, named: "first.png")
+        let renamed = folder.appendingPathComponent("renamed.png")
+        var updates: [[String]] = []
+        session.subscribe(to: folder, id: UUID()) { result in
+            if let index = try? result.get() { updates.append(index.files.map(\.lastPathComponent)) }
+        }
+        func files(refresh: Bool) async throws -> [String] {
+            let id = UUID()
+            defer { session.unsubscribe(from: folder, id: id) }
+            let index: ImageViewerFolderIndex = try await withCheckedThrowingContinuation { continuation in
+                session.subscribe(to: folder, id: id, refresh: refresh) { continuation.resume(with: $0) }
+            }
+            return index.files.map(\.lastPathComponent)
+        }
+        let before = try await files(refresh: false)
+        #expect(before == ["first.png"])
+        try FileManager.default.moveItem(at: first, to: renamed)
+        let after = try await files(refresh: true)
+        #expect(after == ["renamed.png"])
+        #expect(updates == [["first.png"], ["renamed.png"]])
+        #expect(session.folderCount == 1)
+    }
+
     @Test func prefetchSkipsDocumentsAndAnimatedImageFormats() {
         #expect(ImageViewerSession.canPrefetch(URL(fileURLWithPath: "/test/image.png")))
         #expect(!ImageViewerSession.canPrefetch(URL(fileURLWithPath: "/test/document.pdf")))

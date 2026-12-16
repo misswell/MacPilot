@@ -49,6 +49,7 @@ final class AwakeSessionManager: ObservableObject, ManagedFeature {
     private let observers = ObserverBag()
     private var powerMonitoringToken: UUID?
     private var powerReconnectToken: UUID?
+    private var powerReconnectGeneration = 0
     private var lastOnExternalPower: Bool?
     private var sleepStartedAt: Date?
     private var isDisplayAsleep = false
@@ -747,11 +748,16 @@ final class AwakeSessionManager: ObservableObject, ManagedFeature {
     /// Keeps a power observer alive even without active sessions when the
     /// power-reconnect auto-start is enabled.
     private func updatePowerReconnectMonitoring() {
-        let required = settings.defaultSession.restartOnPowerReconnect && !isShutdown
+        // Home can stop the runtime without changing the user's saved options.
+        let required = isRunning && settings.isEnabled && settings.defaultSession.restartOnPowerReconnect && !isShutdown
         if required, powerReconnectToken == nil {
             lastOnExternalPower = powerStateProvider.currentPowerState().onExternalPower
+            powerReconnectGeneration &+= 1
+            let generation = powerReconnectGeneration
             powerReconnectToken = powerStateProvider.addMonitoringObserver { [weak self] in
-                self?.handlePowerSourceChange()
+                guard let self, self.powerReconnectGeneration == generation,
+                      self.powerReconnectToken != nil else { return }
+                self.handlePowerSourceChange()
             }
         } else if !required, let token = powerReconnectToken {
             powerReconnectToken = nil
@@ -769,7 +775,7 @@ final class AwakeSessionManager: ObservableObject, ManagedFeature {
         applySafetyPolicy()
         applyAssertions()
         deferScreenSaverIfEnabled()
-        if settings.defaultSession.restartOnPowerReconnect,
+        if isRunning, settings.isEnabled, settings.defaultSession.restartOnPowerReconnect,
            !wasOnExternalPower, powerState.onExternalPower,
            activeSessions.isEmpty {
             logger.notice("Power adapter reconnected; starting default session")

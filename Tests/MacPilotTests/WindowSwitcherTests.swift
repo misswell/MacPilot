@@ -603,6 +603,19 @@ struct WindowSwitcherTests {
         #expect(decoded == settings)
     }
 
+    @Test @MainActor func changingMergeListInvalidatesInventoryEvenWithoutWindowServerChanges() {
+        let model = WindowSwitcherModel(isTrusted: { false })
+        let original = model.inventoryRevision
+        model.setMergeApplication("com.example.editor", enabled: true)
+        let merged = model.inventoryRevision
+        #expect(merged > original)
+        model.setMergeApplication("com.example.editor", enabled: true)
+        #expect(model.inventoryRevision == merged)
+        model.setMergeApplication("com.example.editor", enabled: false)
+        #expect(model.inventoryRevision > merged)
+        #expect(model.diagnosticTaskCount == 0)
+    }
+
     @Test func mergedApplicationsDisplayOnlyOneRepresentativeWindow() {
         var settings = WindowSwitcherSettings()
         settings.mergeApplicationBundleIdentifiers = ["com.cmuxterm.app"]

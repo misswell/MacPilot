@@ -1,5 +1,23 @@
 # 问题与修复速记
 
+## 2026-12-16：日常操作、停用与数据保护
+
+| 现象与根因 | 修复与不变量 | 回归入口 |
+|---|---|---|
+| 落盘内容只比大小，固定记录被同长度的新内容替换；隐藏搜索框仍按旧词筛选 | 同类型同大小后核对文件字节，匹配全部有效内容；隐藏搜索即清除过滤，不加载闲置历史 | `ClipboardHistoryTests` |
+| 配置坏节或分片缺失后启动写回默认值 | 先隔离原始文件，备份失败拒绝写入；优先恢复可读分片，未知启动模式仅回退该项 | `ConfigStoreTests`、`LaunchRuleCodingTests` |
+| 启动任务排队前丢失取消句柄，编辑后仍显示过期待启动状态 | 统一持有到启动动作结束，取消可移出队列；按原计划起点重算编辑后的截止时间 | `LaunchRuleCodingTests` |
+| 停用保持唤醒后接电监听仍可重建会话 | 仅在运行期间监听，拒绝上次订阅的回调 | `AwakeTests` |
+| 停用录屏误走退出清理，倒计时回调可重启采集；文件移动失败仍报告完成 | 停用时完成现有写入，撤销待启动操作；混音先写独立文件，交付失败保留已完成的原片且不覆盖目标 | `ScreenRecordingTests`、`RecordingEngineTests` |
+| 仅录音误进区域选择，区域快捷键继承上次全屏设置 | 仅录音跳过框选，快捷键请求携带实际模式直到开始录制 | `ScreenRecordingTests` |
+| 切换图床后复用旧令牌草稿 | 切换时清空输入，保存时再次验证草稿所属平台 | `ImageHostingTests` |
+| Spotlight 探测无结论误报无匹配；窗口合并和重新打开看图目录复用旧清单 | 未确认时单独提示；窗口筛选变化使缓存失效；显式重开目录刷新共享索引 | `QuickSearchSpotlightHonestyTests`、`WindowSwitcherTests`、`ImageViewerLifecycleTests` |
+| Finder 工具栏无选择时存在将目录作为删除目标的风险，多选显示只处理首项 | 删除只接收明确的选择，拒绝旧工具栏回退目标；对所选项目逐个更改可见性 | `RightClickOpenWithTests` |
+| Dock 分组名称净化或截断后使用同一路径 | 按实际文件名去重，在锁内为已有冲突分组加序号，保留 ID 和成员 | `DockGroupsCoreTests` |
+| 并行测试占用主线程或后台读取尚未调度时，画布和 UU 监听测试提前断言 | 等待解码完成并保留测试超时，模拟监听在首次轮询前等待初次读取，保留状态断言 | `ImageViewerWindowTests`、`DisplayControlIntegrationTests` |
+
+待实机验收：Finder 工具栏和多选、Dock 图标、图床切换、Spotlight 隐私目录、窗口切换和看图、录制与混音、接电、登录启动及跨版本配置恢复。自动化不操作用户文件或电源。
+
 ## 2026-12-16：磁盘写满时诊断日志导致崩溃
 
 数据卷空间耗尽（ENOSPC）时，`DiagnosticLog.append` 通过 `FileHandle.write(Data)` 写日志，旧 API 抛出的 `NSFileHandleOperationException` 无法被 Swift `do/catch` 捕获，诊断线程直接终止整个 App → 改用可抛错的 `seekToEnd()` / `write(contentsOf:)`，所有日志 I/O 失败只写系统日志兜底，不终止业务进程；保留原有异步队列、24 小时清理和日志路径 → `DiagnosticLogTests.fileHandleAppendAddsDataAfterExistingContent`、`DiagnosticLogTests.fileHandleWriteFailureIsThrownInsteadOfTerminating`；完整安全回归门禁。

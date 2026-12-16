@@ -98,6 +98,13 @@ private final class RecordingUploadURLProtocol: URLProtocol {
 }
 
 struct ImageHostingTests {
+    @Test func aDraftCannotBeSavedUnderAnotherProvider() {
+        let draft = ImageHostingCredentialDraft(provider: .github, text: "  draft  ")
+        #expect(draft.credential(for: .github) == "draft")
+        #expect(draft.credential(for: .gitee) == nil)
+        #expect(ImageHostingCredentialDraft(provider: .gitee, text: " ").credential(for: .gitee) == nil)
+    }
+
     @Test func imageHostingDefaultsToDisabledGitHub() {
         let settings = ImageHostingSettings()
 

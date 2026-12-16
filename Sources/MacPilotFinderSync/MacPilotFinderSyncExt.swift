@@ -417,16 +417,12 @@ class MacPilotFinderSyncExt: FIFinderSync, @unchecked Sendable {
 
         logger.debug("Action clicked: \(action.name) (id: \(action.id))")
 
-        // 获取选中的文件/目录
-        let itemPaths = actionTargetPaths()
-        logger.info("[Action] action target paths: \(itemPaths)")
-
-        // 发送点击事件到主程序
-        let event = ClickEventPayload(
-            itemId: action.id,
-            itemType: .action,
-            target: itemPaths,
-            trigger: getTriggerForMenuKind()
+        let controller = FIFinderSyncController.default()
+        let event = ClickEventPayload.finderAction(
+            action.id,
+            trigger: getTriggerForMenuKind(),
+            selected: controller.selectedItemURLs()?.map(\.path) ?? [],
+            targeted: controller.targetedURL()?.path
         )
         messager.sendClickEvent(event)
     }
@@ -529,18 +525,4 @@ class MacPilotFinderSyncExt: FIFinderSync, @unchecked Sendable {
         return []
     }
 
-    /// Context-menu actions need the targeted folder when the user clicks the
-    /// blank area of a Finder window (there are no selected item URLs then).
-    private func actionTargetPaths() -> [String] {
-        let selectedItems = FIFinderSyncController.default().selectedItemURLs() ?? []
-        if !selectedItems.isEmpty {
-            return selectedItems.map { $0.path }
-        }
-
-        if let targetURL = FIFinderSyncController.default().targetedURL() {
-            return [targetURL.path]
-        }
-
-        return []
-    }
 }

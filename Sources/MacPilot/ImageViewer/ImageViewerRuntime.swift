@@ -82,7 +82,7 @@ final class ImageViewerRuntime: ObservableObject {
         guard pendingFolders[folder] == nil else { return }
         let id = UUID()
         pendingFolders[folder] = id
-        activeSession().subscribe(to: folder, id: id) { [weak self] result in
+        activeSession().subscribe(to: folder, id: id, refresh: true) { [weak self] result in
             guard let self, !self.isClosed, self.pendingFolders.removeValue(forKey: folder) == id else { return }
             var message: String?
             switch result {

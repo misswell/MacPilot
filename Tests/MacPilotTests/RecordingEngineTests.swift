@@ -8,6 +8,30 @@ import VideoToolbox
 @testable import MacPilot
 
 struct RecordingEngineTests {
+    @Test func publicationCollisionPreservesExistingFileAndRecoverableRecording() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let work = root.appendingPathComponent("video.recpart")
+        let mixed = root.appendingPathComponent("mixed.mov")
+        let final = root.appendingPathComponent("video.mov")
+        try Data([1]).write(to: work)
+        try Data([2]).write(to: mixed)
+        try Data([3]).write(to: final)
+        for staged in [nil, mixed] as [URL?] {
+            #expect(throws: ScreenRecordingError.self) {
+                try ScreenRecordingEngine.moveWorkFileToFinal(work, to: final, mixedURL: staged)
+            }
+            #expect(try Data(contentsOf: final) == Data([3]))
+            #expect(try Data(contentsOf: work) == Data([1]))
+        }
+        let other = root.appendingPathComponent("other.mov")
+        let delivered = try ScreenRecordingEngine.moveWorkFileToFinal(work, to: other, mixedURL: mixed)
+        #expect(delivered == other)
+        #expect(try Data(contentsOf: other) == Data([2]))
+        #expect(!FileManager.default.fileExists(atPath: work.path))
+    }
+
     @Test func videoEncodersOfferH264AndHEVCWithStableLabels() throws {
         #expect(ScreenRecordingVideoEncoder.allCases == [.h264, .hevc])
         #expect(ScreenRecordingVideoEncoder.h264.titleKey == "scRecordingEncoderH264")

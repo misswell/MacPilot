@@ -63,6 +63,8 @@ struct QuickSearchFileHit: Sendable, Equatable {
 enum QuickSearchIndexIssue: Equatable, Sendable {
     /// 探测结果显示这片范围里 Spotlight 给不出任何东西（索引关闭或被排除）。
     case spotlightDisabled
+    /// 范围可能为空，也可能无法查询。没有正面证据时不能声称已经搜遍了。
+    case indexUnconfirmed
     /// 选定的目录不存在或读不到。
     case selectedScopeNotIndexed([String])
     /// 一个可用范围都没选上（例如选了「指定目录」却还没添加）。
@@ -73,6 +75,7 @@ enum QuickSearchIndexIssue: Equatable, Sendable {
     var messageKey: String {
         switch self {
         case .spotlightDisabled: "quickSearchIndexDisabled"
+        case .indexUnconfirmed: "quickSearchIndexUnconfirmed"
         case .selectedScopeNotIndexed: "quickSearchIndexScopeMissing"
         case .noScopeSelected: "quickSearchIndexNoScope"
         case .queryUnavailable: "quickSearchIndexUnavailable"
@@ -279,6 +282,11 @@ final class SpotlightEmptyResultProbe: SpotlightEmptyResultProbing {
     private var activeQueryIdentity: ObjectIdentifier?
     private var completion: (@MainActor (Bool?) -> Void)?
     private var timeoutTask: BackgroundTask?
+    private let queryFactory: @MainActor () -> NSMetadataQuery
+
+    init(queryFactory: @escaping @MainActor () -> NSMetadataQuery = { NSMetadataQuery() }) {
+        self.queryFactory = queryFactory
+    }
 
     var trackedObserverCount: Int { observers.count }
 
@@ -288,7 +296,7 @@ final class SpotlightEmptyResultProbe: SpotlightEmptyResultProbing {
             completion(nil)
             return
         }
-        let query = NSMetadataQuery()
+        let query = queryFactory()
         query.predicate = SpotlightQueryPlan.anyIndexedItemPredicate()
         query.searchScopes = scopes
         query.sortDescriptors = []
@@ -302,7 +310,7 @@ final class SpotlightEmptyResultProbe: SpotlightEmptyResultProbing {
             queue: .main
         ) { [weak self] notification in
             let identity = SpotlightNotificationSource.identity(of: notification)
-            MainActor.assumeIsolated { self?.deliver(fromQueryIdentifiedBy: identity) }
+            MainActor.assumeIsolated { self?.deliver(fromQueryIdentifiedBy: identity, isFinal: true) }
         }
         let updateToken = NotificationCenter.default.addObserver(
             forName: .NSMetadataQueryDidUpdate,
@@ -310,7 +318,7 @@ final class SpotlightEmptyResultProbe: SpotlightEmptyResultProbing {
             queue: .main
         ) { [weak self] notification in
             let identity = SpotlightNotificationSource.identity(of: notification)
-            MainActor.assumeIsolated { self?.deliver(fromQueryIdentifiedBy: identity) }
+            MainActor.assumeIsolated { self?.deliver(fromQueryIdentifiedBy: identity, isFinal: false) }
         }
         observers.add(finishToken)
         observers.add(updateToken)
@@ -319,6 +327,7 @@ final class SpotlightEmptyResultProbe: SpotlightEmptyResultProbing {
             settle(nil)
             return
         }
+        guard self.query === query else { return }
         let timeoutTask = BackgroundTask()
         timeoutTask.startOnce(after: Self.timeout) { [weak self] in
             self?.settle(nil)
@@ -328,11 +337,14 @@ final class SpotlightEmptyResultProbe: SpotlightEmptyResultProbing {
 
     func cancelProbe() { cancel() }
 
-    private func deliver(fromQueryIdentifiedBy identity: ObjectIdentifier?) {
+    private func deliver(fromQueryIdentifiedBy identity: ObjectIdentifier?, isFinal: Bool) {
         guard let sender = query, activeQueryIdentity == identity else { return }
-        // 只要看到任何东西，就够回答「这片范围有索引」了。
-        guard sender.resultCount > 0 else { return }
-        settle(true)
+        if sender.resultCount > 0 {
+            settle(true)
+        } else if isFinal {
+            // 空目录和未索引目录都会返回零项。到达终态后无需再等超时。
+            settle(nil)
+        }
     }
 
     private func settle(_ verdict: Bool?) {
@@ -518,7 +530,7 @@ final class SpotlightFileSearchController: QuickSearchFileQuerying {
     }
 
     /// 空结果时区分「真的没有」和「索引不可用」：索引一旦被关掉，前一种说法
-    /// 就是在骗用户。探测没有结论时不下断言，只报「没有匹配」。
+    /// 就是在骗用户。探测没有结论时明确提示无法确认，且不缓存这个结果。
     private func diagnoseEmptyResult(
         scopes: [String],
         generation: Int,
@@ -532,12 +544,12 @@ final class SpotlightFileSearchController: QuickSearchFileQuerying {
         emptyResultProber.probe(scopes: scopes) { [weak self] verdict in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if let verdict { self.indexVerdicts[key] = verdict }
-                completion(generation, .results(
-                    hits: [],
-                    isFinal: true,
-                    issue: verdict == false ? .spotlightDisabled : nil
-                ))
+                guard let verdict else {
+                    completion(generation, .results(hits: [], isFinal: true, issue: .indexUnconfirmed))
+                    return
+                }
+                self.indexVerdicts[key] = verdict
+                completion(generation, .results(hits: [], isFinal: true, issue: verdict ? nil : .spotlightDisabled))
             }
         }
     }

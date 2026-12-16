@@ -86,12 +86,18 @@ struct CountdownPanelView: View {
                 .animation(.snappy(duration: 0.25), value: remainingSeconds)
         }
         .task {
-            while remainingSeconds > 1 {
-                try? await Task.sleep(for: .seconds(1))
-                remainingSeconds -= 1
+            do {
+                while remainingSeconds > 1 {
+                    try await Task.sleep(for: .seconds(1))
+                    remainingSeconds -= 1
+                }
+                try await Task.sleep(for: .seconds(1))
+                try Task.checkCancellation()
+                atEnd()
+            } catch {
+                // Dismissing the panel cancels the pending start.
+                return
             }
-            try? await Task.sleep(for: .seconds(1))
-            atEnd()
         }
     }
 }
@@ -116,8 +122,9 @@ final class ScreenRecordingCountdownPanel {
         panel.isMovableByWindowBackground = false
         panel.backgroundColor = .clear
         panel.contentView = NSHostingView(
-            rootView: CountdownPanelView(remainingSeconds: max(1, seconds)) { [weak panel] in
-                panel?.close()
+            rootView: CountdownPanelView(remainingSeconds: max(1, seconds)) { [weak self, weak panel] in
+                guard let self, let panel, self.panel === panel else { return }
+                self.close()
                 atEnd()
             }
         )
@@ -133,8 +140,9 @@ final class ScreenRecordingCountdownPanel {
     }
 
     func close() {
-        panel?.close()
+        let dismissed = panel
         panel = nil
+        dismissed?.close()
     }
 }
 

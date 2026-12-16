@@ -103,11 +103,37 @@ public enum DockGroupDocumentEditor {
     }
 
     public static func uniqueName(_ name: String, excludingGroupID: String?, in document: DockGroupsDocument) -> String {
-        let taken = Set(document.groups.filter { $0.id != excludingGroupID }.map { $0.name.lowercased() })
-        guard taken.contains(name.lowercased()) else { return name }
+        let taken = Set(document.groups.filter { $0.id != excludingGroupID }.map { helperNameKey($0.name) })
+        guard taken.contains(helperNameKey(name)) else { return name }
         var index = 2
-        while taken.contains("\(name) \(index)".lowercased()) { index += 1 }
-        return "\(name) \(index)"
+        while true {
+            // 先给序号留位置，否则文件名截断会丢掉序号，生成的路径仍然相同。
+            let suffix = " \(index)"
+            let candidate = String(name.prefix(DockGroupPaths.maximumFileNameLength - suffix.count)) + suffix
+            if !taken.contains(helperNameKey(candidate)) { return candidate }
+            index += 1
+        }
+    }
+
+    private static func helperNameKey(_ name: String) -> String {
+        DockGroupPaths.sanitizedFileName(name).lowercased()
+    }
+
+    /// 旧版只比较显示名。保留第一个成员的名字，也为后面原本不冲突的分组保留路径。
+    @discardableResult
+    public static func repairHelperNameCollisions(in document: inout DockGroupsDocument) -> Bool {
+        var seen = Set<String>()
+        var changed = false
+        for index in document.groups.indices {
+            let group = document.groups[index]
+            guard !seen.insert(helperNameKey(group.name)).inserted else { continue }
+            let name = uniqueName(group.name, excludingGroupID: group.id, in: document)
+            document.groups[index].name = name
+            document.groups[index].updatedAt = DockGroupTimestamp.now()
+            seen.insert(helperNameKey(name))
+            changed = true
+        }
+        return changed
     }
 
     /// 需求第 6 节：优先 bundleIdentifier 判断是否同一个 App，路径作为 fallback。

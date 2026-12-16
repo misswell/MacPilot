@@ -4,6 +4,69 @@ import Testing
 
 @Suite @MainActor
 struct ConfigStoreTests {
+    @Test(arguments: ["config.json", "features.json", "shortcuts.json", "clipboard.json", "window.json", "section"])
+    func startupPreservesOriginalBytesBeforeRepair(_ damaged: String) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("config.json")
+        let writer = ConfigStore(url: url)
+        func writeConfiguration(_ json: String) throws {
+            let value = try JSONDecoder().decode(MacPilotModel.StoredConfiguration.self, from: Data(json.utf8))
+            writer.markDirty(try JSONEncoder().encode(value))
+            writer.finish()
+        }
+        try writeConfiguration(#"{"language":"english","enabledFeatures":["awake"]}"#)
+        // The migration backup predates later edits. Healthy files must win.
+        try writeConfiguration(#"{"language":"simplifiedChinese","enabledFeatures":["launch"]}"#)
+        let healthy = ConfigStore(url: url)
+        let baseline = try #require(healthy.loadConfiguration())
+        #expect(baseline.unreadableSections.isEmpty)
+        #expect(healthy.quarantineDirectory == nil)
+        if damaged == "section" {
+            try Data(#"{"awake":"broken", "enabledFeatures":["awake"]}"#.utf8)
+                .write(to: directory.appendingPathComponent("features.json"))
+        } else {
+            try Data([0x7b, 0xff, 0x00]).write(to: directory.appendingPathComponent(damaged))
+        }
+        let originals = try writer.snapshotFileURLs.map { ($0.lastPathComponent, try Data(contentsOf: $0)) }
+        let store = ConfigStore(url: url)
+        let configuration = store.loadConfiguration()
+        if damaged == "section" {
+            #expect(configuration?.unreadableSections == ["awake"])
+        }
+        if damaged != "config.json" {
+            #expect(configuration?.language == .simplifiedChinese)
+        }
+        if damaged != "features.json", damaged != "section" {
+            #expect(configuration?.enabledFeatures == ["launch"])
+        }
+        let backup = try #require(store.quarantineDirectory)
+        store.markDirty(Data("{}".utf8))
+        store.finish()
+        for (name, data) in originals {
+            #expect(try Data(contentsOf: backup.appendingPathComponent(name)) == data)
+        }
+    }
+
+    @Test func quarantineFailurePreventsSubsequentWrites() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("config.json")
+        let original = Data("{broken".utf8)
+        try original.write(to: url)
+        try Data().write(to: directory.appendingPathComponent("Quarantine"))
+        let store = ConfigStore(url: url)
+        var reported = false
+        store.onError = { _ in reported = true }
+        #expect(store.loadConfiguration() == nil)
+        #expect(reported)
+        store.markDirty(Data("{}".utf8))
+        store.finish()
+        #expect(try Data(contentsOf: url) == original)
+        #expect(!store.isDirty)
+    }
+
     @Test func legacyConfigurationMigratesAndShortcutEditTouchesOnlyItsFile() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("config-store-\(UUID().uuidString)", isDirectory: true)

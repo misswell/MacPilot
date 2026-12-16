@@ -83,10 +83,8 @@ final class RightClickFileOperations {
             openTerminal(target)
         case "delete-direct":
             await deleteFoldorFile(target, trigger)
-        case "unhide":
-            await unhideFilesAndDirs(target, trigger)
-        case "hide":
-            await hideFilesAndDirs(target, trigger)
+        case "unhide", "hide":
+            await setHidden(rcitem.id == "hide", target: target, trigger: trigger)
         case "airdrop":
             await showAirDrop(target, trigger)
         default:
@@ -282,108 +280,49 @@ final class RightClickFileOperations {
         }
     }
 
-    func unhideFilesAndDirs(_ target: [String], _ trigger: String) async {
-        logger.info("开始取消隐藏文件和目录，目标路径：\(target)")
-        if let dirPath = target.first {
-            let fileManager = FileManager.default
-            let path = RightClickIPCPath.fileSystemPath(dirPath)
-            logger.info("处理主目录：\(path)")
-            let url = URL(fileURLWithPath: path)
-
-            guard await ensureAccess(to: url, skipLog: "用户取消授权，跳过取消隐藏：\(path)") else {
-                return
-            }
-
-            do {
-                let contents = try fileManager.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isHiddenKey], options: [.skipsPackageDescendants])
-                for case var fileURL in contents {
-                    do {
-                        var resourceValues = URLResourceValues()
-                        resourceValues.isHidden = false
-                        try fileURL.setResourceValues(resourceValues)
-                        logger.info("成功取消隐藏：\(fileURL.path)")
-                    } catch {
-                        logger.error("取消隐藏失败：\(fileURL.path): \(error)")
-                    }
-                }
-            } catch {
-                logger.error("获取目录内容失败：\(error)")
-            }
-
-            do {
-                var resourceValues = URLResourceValues()
-                resourceValues.isHidden = false
-                var targetURL = url
-                try targetURL.setResourceValues(resourceValues)
-                logger.info("成功取消隐藏主目录：\(path)")
-            } catch {
-                logger.error("取消隐藏主目录失败：\(path): \(error)")
-            }
-            logger.info("取消隐藏操作完成，共处理目录：\(path)")
+    /// 选中文件夹只改它自身。只有在空白处执行动作，才处理当前目录的直接子项。
+    static func visibilityTargets(
+        _ target: [String], trigger: String, contentsOfDirectory: (URL) throws -> [URL]
+    ) rethrows -> [URL] {
+        let urls = target.filter { !$0.isEmpty }.map { URL(fileURLWithPath: RightClickIPCPath.fileSystemPath($0)) }
+        if trigger == MenuTrigger.contextualContainer.rawValue, let directory = urls.first {
+            return try contentsOfDirectory(directory)
         }
+        return trigger == MenuTrigger.contextualItems.rawValue ? urls : []
     }
 
-    func hideFilesAndDirs(_ target: [String], _ trigger: String) async {
-        logger.info("开始隐藏文件和目录，目标路径：\(target), 触发器：\(trigger)")
-        let fileManager = FileManager.default
-
-        if trigger == "ctx-container", let dirPath = target.first {
-            let path = RightClickIPCPath.fileSystemPath(dirPath)
-            logger.info("处理主目录：\(path)")
-            let url = URL(fileURLWithPath: path)
-
-            guard await ensureAccess(to: url, skipLog: "用户取消授权，跳过隐藏：\(path)") else {
-                return
+    private func setHidden(_ hidden: Bool, target: [String], trigger: String) async {
+        let isContainer = trigger == MenuTrigger.contextualContainer.rawValue
+        if isContainer {
+            guard let path = target.first, !path.isEmpty else { return }
+            let directory = URL(fileURLWithPath: RightClickIPCPath.fileSystemPath(path))
+            guard await ensureAccess(to: directory, skipLog: "用户取消授权，跳过目录：\(path)") else { return }
+        }
+        do {
+            let urls = try Self.visibilityTargets(target, trigger: trigger) { directory in
+                try FileManager.default.contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: nil, options: [.skipsPackageDescendants]
+                )
             }
-
-            do {
-                let contents = try fileManager.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsPackageDescendants])
-                for case var fileURL in contents {
-                    if Utils.isProtectedFolder(fileURL.path) {
-                        logger.warning("跳过受保护的文件路径：\(fileURL.path)")
+            for var url in urls {
+                guard !Utils.isProtectedFolder(url.path) else { continue }
+                if !isContainer {
+                    let parent = url.deletingLastPathComponent()
+                    guard await ensureAccess(to: parent, skipLog: "用户取消授权，跳过项目：\(url.path)") else {
                         continue
                     }
-                    do {
-                        var resourceValues = URLResourceValues()
-                        resourceValues.isHidden = true
-                        try fileURL.setResourceValues(resourceValues)
-                        logger.info("成功隐藏：\(fileURL.path)")
-                    } catch {
-                        logger.error("隐藏失败：\(fileURL.path): \(error)")
-                    }
                 }
-            } catch {
-                logger.error("获取目录内容失败：\(error)")
-            }
-        } else if trigger == "ctx-items" {
-            for dirPath in target {
-                let path = RightClickIPCPath.fileSystemPath(dirPath)
-                logger.info("处理路径：\(path)")
-                let url = URL(fileURLWithPath: path)
-
-                if Utils.isProtectedFolder(path) {
-                    logger.warning("跳过受保护的文件路径：\(path)")
-                    continue
-                }
-
-                // 确保有文件所在目录的访问权限
-                let dirURL = url.deletingLastPathComponent()
-                guard await ensureAccess(to: dirURL, skipLog: "用户取消授权，跳过隐藏：\(path)") else {
-                    continue
-                }
-
                 do {
-                    var resourceValues = URLResourceValues()
-                    resourceValues.isHidden = true
-                    var targetURL = url
-                    try targetURL.setResourceValues(resourceValues)
-                    logger.info("成功隐藏：\(path)")
+                    var values = URLResourceValues()
+                    values.isHidden = hidden
+                    try url.setResourceValues(values)
                 } catch {
-                    logger.error("隐藏失败：\(path): \(error)")
+                    logger.error("无法更改项目可见性：\(url.path): \(error)")
                 }
             }
+        } catch {
+            logger.error("获取目录内容失败：\(error)")
         }
-        logger.info("隐藏操作完成")
     }
 
     func copyPath(_ target: [String]) {
@@ -454,7 +393,8 @@ final class RightClickFileOperations {
         logger.info("---- deleteFoldorFile trigger:\(trigger)")
         let fm = FileManager.default
 
-        if trigger == "ctx-container" {
+        // 旧版扩展发来的 toolbar 载荷无法区分选中项目与当前目录，拒绝删除。
+        guard trigger == MenuTrigger.contextualItems.rawValue, !target.isEmpty else {
             showAlert(style: .warning, titleKey: "Warning", formatKey: "The current folder cannot be deleted. Please select files or subfolders instead.")
             return
         }

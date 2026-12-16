@@ -38,6 +38,22 @@ struct ClipboardContent: Codable, Hashable, Sendable {
 
     /// 是否为磁盘引用（真实数据不在内存中）。
     var isExternal: Bool { file != nil }
+
+    func hasSamePayload(as other: ClipboardContent) -> Bool {
+        guard type == other.type, size == other.size else { return false }
+        if let file, let otherFile = other.file {
+            // Only touch disk after matching metadata. Do not retain full images
+            // in history or treat two unavailable payloads as equal.
+            let lhs = ClipboardContentStore.fileURL(for: file)
+            let rhs = ClipboardContentStore.fileURL(for: otherFile)
+            let manager = FileManager.default
+            return manager.isReadableFile(atPath: lhs.path)
+                && manager.isReadableFile(atPath: rhs.path)
+                && manager.contentsEqual(atPath: lhs.path, andPath: rhs.path)
+        }
+        guard !isExternal, !other.isExternal, let value else { return false }
+        return value == other.value
+    }
 }
 
 /// 一条剪贴板历史记录。使用值语义，便于 SwiftUI 观察与 Codable 持久化。
@@ -81,19 +97,16 @@ struct ClipboardItem: Codable, Hashable, Identifiable, Sendable {
 
     static let imageTypeRawValues: Set<String> = Set(imageTypes.map(\.rawValue))
 
-    /// 新条目是否完全包含既有条目的内容（用于合并重复复制）。
-    /// 磁盘引用（value 均为 nil）的内容退化为按 (type, size) 比较：
-    /// 大小相同的文件/图片内容会被视为重复合并。
+    /// 忽略临时类型，其余内容必须逐一匹配，避免丢失多选中的其他文件。
     func supersedes(_ item: ClipboardItem) -> Bool {
-        item.contents
-            .filter { content in !Self.transientTypes.contains(content.type) }
-            .allSatisfy { content in
-                contents.contains {
-                    $0.type == content.type
-                        && $0.size == content.size
-                        && $0.value == content.value
-                }
-            }
+        let incoming = item.contents.filter { !Self.transientTypes.contains($0.type) }
+        var available = contents.filter { !Self.transientTypes.contains($0.type) }
+        guard !incoming.isEmpty, incoming.count == available.count else { return false }
+        for content in incoming {
+            guard let index = available.firstIndex(where: { $0.hasSamePayload(as: content) }) else { return false }
+            available.remove(at: index)
+        }
+        return true
     }
 
     /// 生成用于列表展示的标题。

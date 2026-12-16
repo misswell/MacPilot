@@ -107,6 +107,7 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
         settings = loaded
         historyStorage?.storageLimit = loaded.storageLimit
         historyStorage?.pinsAtTop = loaded.pinsAtTop
+        if !loaded.showSearch { historyStorage?.searchQuery = "" }
         refreshPermissionStatus()
         if activate && settings.isEnabled {
             start()
@@ -176,6 +177,7 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
     func setShowSearch(_ enabled: Bool) {
         guard settings.showSearch != enabled else { return }
         settings.showSearch = enabled
+        if !enabled { historyStorage?.searchQuery = "" }
         persist?()
     }
 
@@ -269,7 +271,7 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
     func performActionOnSelection() {
         guard let item = history.selectedItem else {
             // 没有选中项时把当前搜索词复制进系统剪贴板。
-            if !history.searchQuery.isEmpty {
+            if settings.showSearch, !history.searchQuery.isEmpty {
                 monitor.copy(history.searchQuery)
                 history.searchQuery = ""
                 closePanel()

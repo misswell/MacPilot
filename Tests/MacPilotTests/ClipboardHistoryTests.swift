@@ -260,6 +260,45 @@ struct ClipboardHistoryTests {
         #expect(content.file.flatMap(ClipboardContentStore.read(file:)) == data)
     }
 
+    @Test func hidingSearchRestoresAllItemsWithoutLoadingAnIdleHistory() {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let model = ClipboardModel(historyStorageURL: url)
+        defer { model.shutdown() }
+        model.setShowSearch(false)
+        #expect(!model.hasLoadedHistory)
+        model.setShowSearch(true)
+        model.history.add(makeItem("keep"))
+        model.history.searchQuery = "missing"
+        #expect(model.history.items.isEmpty)
+        model.setShowSearch(false)
+        #expect(model.history.searchQuery.isEmpty)
+        #expect(model.history.selectedItem?.title == "keep")
+    }
+
+    @Test func sameLengthDifferentFilesKeepTheirHistoryAndPin() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let contentStore = ClipboardContentStoreIsolation.isolate()
+        defer { ClipboardContentStoreIsolation.restore(contentStore) }
+        let history = makeHistory(url: url)
+        defer { history.flush() }
+        for type in [NSPasteboard.PasteboardType.string, .png] {
+            let firstBytes = Data(repeating: 0x41, count: 70 * 1024)
+            var secondBytes = firstBytes
+            secondBytes[secondBytes.count - 1] = 0x42
+            var first = ClipboardItem(contents: [.init(type: type.rawValue, value: firstBytes)])
+            first.pin = "p"
+            let saved = history.add(first)
+            let file = try #require(saved.contents.first?.file)
+            let second = history.add(ClipboardItem(contents: [.init(type: type.rawValue, value: secondBytes)]))
+            #expect(!second.isPinned)
+            #expect(history.allItems.contains { $0.id == first.id && $0.isPinned })
+            #expect(ClipboardContentStore.read(file: file) == firstBytes)
+        }
+        #expect(history.allItems.count == 4)
+    }
+
     @Test func mergingDuplicateRemovesDiscardedFileBackedContent() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("clipboard-\(UUID().uuidString).json")
@@ -275,7 +314,7 @@ struct ClipboardHistoryTests {
             index: 0
         ))
         let secondFile = try #require(ClipboardContentStore.write(
-            Data(repeating: 0x22, count: 4 * 1024),
+            Data(repeating: 0x11, count: 4 * 1024),
             itemID: secondID,
             index: 0
         ))
@@ -303,6 +342,8 @@ struct ClipboardHistoryTests {
         history.add(first)
         history.add(second)
 
+        #expect(history.allItems.count == 1)
+        #expect(history.allItems.first?.numberOfCopies == 2)
         #expect(ClipboardContentStore.read(file: firstFile) == nil)
         #expect(ClipboardContentStore.read(file: secondFile) != nil)
     }

@@ -858,8 +858,33 @@ struct QuickSearchSpotlightHonestyTests {
         fake.signalFinishGathering()
 
         await expectEventually { !box.isEmpty }
-        // 探测没结论时不下断言：宁可只说「没有匹配」，也不冤枉系统索引。
-        #expect(box.last == .results(hits: [], isFinal: true, issue: nil))
+        // 不能断言索引已关闭，也不能断言文件不存在。
+        #expect(box.last == .results(hits: [], isFinal: true, issue: .indexUnconfirmed))
+        for language: AppLanguage in [.simplifiedChinese, .english] {
+            let key = QuickSearchIndexIssue.indexUnconfirmed.messageKey
+            #expect(AppText.value(key, language: language).contains("Spotlight"))
+        }
+    }
+
+    @Test func aFinishedEmptyProbeIsInconclusiveAndDoesNotLeaveObservers() async {
+        let query = FakeMetadataQuery()
+        let probeQuery = FakeMetadataQuery()
+        let probe = SpotlightEmptyResultProbe(queryFactory: { probeQuery })
+        let controller = SpotlightFileSearchController(
+            scopeProbe: FakeScopeProbe(), emptyResultProber: probe, queryFactory: { query }
+        )
+        let box = OutcomeBox()
+        controller.start(generation: 7, request: queryRequest("zzz")) { generation, outcome in
+            box.append(generation: generation, outcome: outcome)
+        }
+        query.signalFinishGathering()
+        probeQuery.signalDidUpdate()
+        #expect(box.isEmpty)
+        probeQuery.signalFinishGathering()
+        await expectEventually { !box.isEmpty }
+        #expect(box.last == .results(hits: [], isFinal: true, issue: .indexUnconfirmed))
+        #expect(probeQuery.stopCount == 1)
+        #expect(probe.trackedObserverCount == 0)
     }
 
     @Test func theProbeAsksAboutTheSameScopesTheQueryUsed() async {

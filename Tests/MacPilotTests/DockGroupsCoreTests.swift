@@ -206,6 +206,38 @@ struct DockGroupsCoreTests {
         #expect(document.groups.count == 2)
     }
 
+    @Test func helperNamesStayUniqueAfterSanitizingTruncatingAndRenaming() {
+        var document = DockGroupsDocument()
+        let first = DockGroupDocumentEditor.createGroup(named: "工作/开发", in: &document)
+        let second = DockGroupDocumentEditor.createGroup(named: "工作-开发", in: &document)
+        #expect(first.name == "工作/开发")
+        #expect(second.name == "工作-开发 2")
+        let renamed = DockGroupDocumentEditor.rename(groupID: second.id, to: "工作:开发", in: &document)
+        #expect(renamed == "工作:开发 2")
+        let long = String(repeating: "a", count: 81)
+        _ = DockGroupDocumentEditor.createGroup(named: long + "b", in: &document)
+        _ = DockGroupDocumentEditor.createGroup(named: long + "c", in: &document)
+        let names = document.groups.map { DockGroupPaths.sanitizedFileName($0.name).lowercased() }
+        #expect(Set(names).count == document.groups.count)
+        #expect(Set(document.groups.map(\.helperBundleIdentifier)).count == document.groups.count)
+        // 老版本直接在 64 字符 ID 后追加序号。入口必须能找回原 ID，不能改写用户引用。
+        let legacyID = String(repeating: "a", count: 64) + "-2"
+        let bundle = DockGroupIdentifier.helperBundleIdentifier(forGroupID: legacyID)
+        #expect(DockGroupIdentifier.groupID(fromHelperBundleIdentifier: bundle) == legacyID)
+    }
+
+    @Test func existingHelperCollisionsAreRepairedOnceWithoutStealingAnotherGroupsName() {
+        var document = DockGroupsDocument(groups: [
+            DockGroup(id: "a", name: "Dev/Tools"),
+            DockGroup(id: "b", name: "dev-tools"),
+            DockGroup(id: "c", name: "dev-tools 2")
+        ])
+        #expect(DockGroupDocumentEditor.repairHelperNameCollisions(in: &document))
+        #expect(document.groups.map(\.name) == ["Dev/Tools", "dev-tools 3", "dev-tools 2"])
+        #expect(document.groups.map(\.id) == ["a", "b", "c"])
+        #expect(!DockGroupDocumentEditor.repairHelperNameCollisions(in: &document))
+    }
+
     @Test func relocatingAnAppKeepsItsIdentityButUpdatesTheReference() {
         var document = DockGroupsDocument(groups: [
             DockGroup(id: "dev", name: "Dev", apps: [

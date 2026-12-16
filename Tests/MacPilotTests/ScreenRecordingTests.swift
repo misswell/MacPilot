@@ -6,7 +6,90 @@ import QuartzCore
 import Testing
 @testable import MacPilot
 
+private struct SaveOnlyRecording: ScreenRecordingSession {
+    let result: URL?
+    func pause() {}
+    func resume() {}
+    func stop() async throws -> URL {
+        guard let result else { throw ScreenRecordingError.streamFailed("delivery failed") }
+        return result
+    }
+    func cancel() async { Issue.record("Disabling recording must not discard the session") }
+    func cancelImmediately() { Issue.record("Saving was interrupted") }
+    func requestFrameSave(completion: @escaping (URL?) -> Void) {}
+}
+
 struct ScreenRecordingTests {
+    @Test @MainActor func disablingWhileRecordingPausedOrSavingFinishesTheExistingWriter() async throws {
+        for phase in [ScreenRecordingState.recording, .paused, .stopping] {
+            let model = ScreenRecordingModel()
+            let destination = URL(fileURLWithPath: "/fixture/movie.mov")
+            var notices: [String] = []
+            model.showNotification = { key, _, _ in notices.append(key) }
+            model.adoptStartedSession(SaveOnlyRecording(result: destination))
+            if phase == .paused { model.pause() }
+            if phase == .stopping { model.stop() }
+            let feature = ScreenRecordingFeature(recorder: model)
+            feature.stop()
+            feature.stop()
+            let task = try #require(model.stopTask)
+            await task.value
+            #expect(model.state == .idle)
+            #expect(model.lastRecordingURL == destination)
+            #expect(notices == ["scRecordingCompletedTitle"])
+            #expect(!feature.isRunning)
+        }
+    }
+
+    @Test @MainActor func failedDeliveryDoesNotPublishACompletedRecording() async throws {
+        let model = ScreenRecordingModel()
+        var notices: [String] = []
+        model.showNotification = { key, _, _ in notices.append(key) }
+        model.adoptStartedSession(SaveOnlyRecording(result: nil))
+        model.stop()
+        let task = try #require(model.stopTask)
+        await task.value
+        #expect(model.state == .idle)
+        #expect(model.errorMessage != nil)
+        #expect(model.lastRecordingURL == nil)
+        #expect(notices == ["scRecordingSaveFailedTitle"])
+    }
+
+    @Test @MainActor func audioSkipsSelectionAndDisabledCountdownCannotStartANewSession() throws {
+        let model = ScreenRecordingModel()
+        model.applyLoadedSettings(.init(captureMode: .audio, countdownSeconds: 3), activate: false)
+        var completions: [() -> Void] = []
+        var checks = 0
+        model.onRequestSelection = { _ in Issue.record("Audio must not request an area") }
+        model.hasCaptureAccess = { checks += 1; return false }
+        model.presentCountdown = { _, done in completions.append(done) }
+        model.start()
+        let old = try #require(completions.first)
+        model.deactivate()
+        old()
+        #expect(checks == 0)
+        model.start()
+        try #require(completions.count == 2)
+        old()
+        #expect(checks == 0)
+        completions[1]()
+        #expect(checks == 1)
+        #expect(model.state == .idle)
+    }
+
+    @Test @MainActor func areaShortcutIgnoresFullscreenDefaultWithoutReplacingIt() {
+        let model = ScreenRecordingModel()
+        var settings = ScreenRecordingSettings(captureMode: .fullscreen)
+        settings.hotkeys = [ScreenRecordingHotKeyPurpose.startArea.rawValue: settings.shortcut]
+        model.applyLoadedSettings(settings, activate: false)
+        model.hasCaptureAccess = { Issue.record("Started before a selection"); return false }
+        var mode: ScreenRecordingCaptureMode?
+        model.onRequestSelection = { mode = $0 }
+        model.handleHotKey(index: 1)
+        #expect(mode == .area)
+        #expect(model.settings.captureMode == .fullscreen)
+    }
+
     @Test @MainActor func recordingCallbacksKeepAppKitScreenCoordinates() throws {
         let capture = ScreenCaptureModel()
         let controller = capture.testMakeSmartCaptureController()

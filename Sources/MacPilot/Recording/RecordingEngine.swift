@@ -414,12 +414,12 @@ final class ScreenRecordingEngine: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
 
     func stop() async throws -> URL {
-        guard beginTermination() else { return deliverWorkFile() }
+        guard beginTermination() else { throw ScreenRecordingError.notRecording }
         stopMicrophoneCapture()
         try? await stream.stopCapture()
         sleepAssertion.release()
         let writtenURL = try await finalizeWriting()
-        return await assembleOutput(writtenURL: writtenURL)
+        return try await assembleOutput(writtenURL: writtenURL)
     }
 
     func cancel() async {
@@ -429,8 +429,7 @@ final class ScreenRecordingEngine: NSObject, SCStreamOutput, SCStreamDelegate, @
             try? await stream.stopCapture()
         }
         sleepAssertion.release()
-        if writer.status == .writing { writer.cancelWriting() }
-        try? FileManager.default.removeItem(at: workURL)
+        discardIncompleteRecording()
     }
 
     /// Synchronous best-effort teardown for app termination. `willTerminate`
@@ -446,6 +445,13 @@ final class ScreenRecordingEngine: NSObject, SCStreamOutput, SCStreamDelegate, @
             Task { try? await stream.stopCapture() }
         }
         sleepAssertion.release()
+        discardIncompleteRecording()
+    }
+
+    private func discardIncompleteRecording() {
+        // A completed writer may still have a recoverable file after a
+        // delivery error. Only discard unfinished work during teardown.
+        guard writer.status != .completed else { return }
         if writer.status == .writing { writer.cancelWriting() }
         try? FileManager.default.removeItem(at: workURL)
     }
@@ -458,22 +464,16 @@ final class ScreenRecordingEngine: NSObject, SCStreamOutput, SCStreamDelegate, @
         return true
     }
 
-    /// Moves the working file to its final name without a mixdown.
-    private func deliverWorkFile() -> URL {
-        moveWorkFileToFinal()
-        return finalURL
-    }
-
-    @discardableResult
-    private func moveWorkFileToFinal() -> Bool {
-        try? FileManager.default.removeItem(at: finalURL)
+    /// The chosen name may have been taken while we were recording.
+    /// Publish without replacing it, keeping the original for recovery.
+    static func moveWorkFileToFinal(_ workURL: URL, to finalURL: URL, mixedURL: URL? = nil) throws -> URL {
         do {
-            try FileManager.default.moveItem(at: workURL, to: finalURL)
-            return true
+            try FileManager.default.moveItem(at: mixedURL ?? workURL, to: finalURL)
         } catch {
-            Self.logger.error("Could not move the recording into place: \(error.localizedDescription, privacy: .public)")
-            return false
+            throw ScreenRecordingError.streamFailed("\(error.localizedDescription) (\(workURL.path))")
         }
+        if mixedURL != nil { try? FileManager.default.removeItem(at: workURL) }
+        return finalURL
     }
 
     // MARK: - Frame saving
@@ -913,37 +913,39 @@ final class ScreenRecordingEngine: NSObject, SCStreamOutput, SCStreamDelegate, @
     // MARK: - Output assembly
 
     /// Delivers the finished recording. With mixing enabled the working
-    /// file's audio tracks are blended and re-muxed straight into the final
+    /// file's audio tracks are blended and re-muxed into a private staging
     /// name; otherwise the working file is renamed. Native mixdown presets
     /// only produce AAC/M4A, so lossless audio-only files skip the mixdown
     /// and keep their two-track container.
-    private func assembleOutput(writtenURL: URL) async -> URL {
+    private func assembleOutput(writtenURL: URL) async throws -> URL {
         let wantsMixdown = settings.capturesMicrophone
             && settings.capturesSystemAudio
             && settings.remuxAudio
             && !(isAudioOnly && settings.audioFormat != .aac)
         if !wantsMixdown {
-            moveWorkFileToFinal()
-            return finalURL
+            return try Self.moveWorkFileToFinal(writtenURL, to: finalURL)
         }
         ScreenRecordingNotifications.show(
             titleKey: "scRecordingMixingTitle",
             bodyKey: "scRecordingMixingBody"
         )
         let container: AVFileType = isAudioOnly ? .m4a : settings.effectiveFormat.fileType
+        let mixedURL = finalURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(UUID().uuidString)")
+            .appendingPathExtension(finalURL.pathExtension)
+        defer { try? FileManager.default.removeItem(at: mixedURL) }
         let result = await ScreenRecordingAudioMixer.mixAndRemux(
             inputURL: writtenURL,
-            outputURL: finalURL,
+            outputURL: mixedURL,
             container: container
         )
         switch result {
         case .success:
-            try? FileManager.default.removeItem(at: writtenURL)
+            return try Self.moveWorkFileToFinal(writtenURL, to: finalURL, mixedURL: mixedURL)
         case .failure(let error):
             Self.logger.error("Audio mixdown failed, delivering the unmixed recording: \(error.localizedDescription, privacy: .public)")
-            moveWorkFileToFinal()
+            return try Self.moveWorkFileToFinal(writtenURL, to: finalURL)
         }
-        return finalURL
     }
 }
 

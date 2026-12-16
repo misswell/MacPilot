@@ -30,6 +30,8 @@ final class ConfigStore {
     private var requiresMigration: Bool
     private var pendingData: Data?
     private var pendingTask: Task<Void, Never>?
+    private var writesBlocked = false
+    private(set) var quarantineDirectory: URL?
     var onError: ((Error) -> Void)?
     /// True while a version switch transaction owns the configuration surface.
     /// New writes are refused so a protection snapshot can never capture files
@@ -66,8 +68,44 @@ final class ConfigStore {
 
     func load() -> Data? { Self.loadMergedData(at: url) }
 
+    /// Decode at startup before the model can enqueue its normalized settings.
+    /// A readable legacy fallback does not prove that the current files are healthy.
+    func loadConfiguration() -> MacPilotModel.StoredConfiguration? {
+        let core = Self.readObject(at: url)
+        let files = snapshotFileURLs
+        let damagedFiles = core == nil ? !files.isEmpty
+            : core?[Self.splitVersionKey] != nil && !Self.sidecarsAreReadable(at: url)
+        let data = Self.loadMergedData(at: url, recoverDamagedFiles: damagedFiles)
+        let configuration = data.flatMap { try? JSONDecoder().decode(MacPilotModel.StoredConfiguration.self, from: $0) }
+        let damagedSections = configuration.map { !$0.unreadableSections.isEmpty } ?? (data != nil)
+        guard damagedFiles || damagedSections else { return configuration }
+
+        let backup = url.deletingLastPathComponent()
+            .appendingPathComponent("Quarantine", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: backup, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+            )
+            for file in files {
+                let original = try Data(contentsOf: file)
+                try original.write(to: backup.appendingPathComponent(file.lastPathComponent), options: .atomic)
+            }
+            quarantineDirectory = backup
+        } catch {
+            // Do not let a later preferences edit or termination flush destroy
+            // the only surviving copy during this run.
+            writesBlocked = true
+            pendingTask?.cancel()
+            pendingTask = nil
+            pendingData = nil
+            onError?(error)
+        }
+        return configuration
+    }
+
     func markDirty(_ data: Data) {
-        guard !isVersionSwitching else { return }
+        guard !isVersionSwitching, !writesBlocked else { return }
         if pendingData == data || (pendingData == nil && lastQueuedData == data && !requiresMigration) { return }
         pendingData = data
         pendingTask?.cancel()
@@ -174,27 +212,49 @@ final class ConfigStore {
         ].mapValues { try JSONSerialization.data(withJSONObject: $0, options: [.prettyPrinted, .sortedKeys]) }
     }
 
-    private static func loadMergedData(at url: URL) -> Data? {
-        guard var core = readObject(at: url) else { return nil }
-        guard core[splitVersionKey] != nil else { return try? Data(contentsOf: url) }
+    private static func loadMergedData(at url: URL, recoverDamagedFiles: Bool = false) -> Data? {
         let directory = url.deletingLastPathComponent()
+        let legacyURL = directory.appendingPathComponent("config-legacy.json")
+        // The legacy copy can be years behind the active files. At startup,
+        // use only the corresponding domain for each missing or broken file.
+        var fallback: [String: Data] = [:]
+        if recoverDamagedFiles, let legacy = try? Data(contentsOf: legacyURL) {
+            fallback = (try? partition(legacy, preserveLegacyClipboard: true)) ?? [:]
+        }
+        func domain(_ name: String) -> [String: Any]? {
+            if let object = readObject(at: directory.appendingPathComponent(name)) { return object }
+            guard let data = fallback[name] else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+        var core: [String: Any]
+        if let manifest = domain("config.json") {
+            core = manifest
+        } else if recoverDamagedFiles, domain("features.json") != nil {
+            core = [splitVersionKey: 2]
+        } else {
+            return nil
+        }
+        guard core[splitVersionKey] != nil else { return try? Data(contentsOf: url) }
         for name in ["features.json", "window.json"] {
-            guard let fields = readObject(at: directory.appendingPathComponent(name)) else {
-                return try? Data(contentsOf: directory.appendingPathComponent("config-legacy.json"))
+            guard let fields = domain(name) else {
+                if recoverDamagedFiles {
+                    if name == "features.json" { core["enabledFeatures"] = [String]() }
+                    continue
+                }
+                return try? Data(contentsOf: legacyURL)
             }
             core.merge(fields) { _, sidecar in sidecar }
         }
         if (core[splitVersionKey] as? Int) ?? 0 >= 2 {
-            if let clipboard = readObject(at: directory.appendingPathComponent("clipboard.json")) {
+            if let clipboard = domain("clipboard.json") {
                 core["clipboard"] = clipboard
-            } else if core["clipboard"] == nil {
-                return try? Data(contentsOf: directory.appendingPathComponent("config-legacy.json"))
+            } else if core["clipboard"] == nil && !recoverDamagedFiles {
+                return try? Data(contentsOf: legacyURL)
             }
         }
-        guard let shortcuts = readObject(at: directory.appendingPathComponent("shortcuts.json")) else {
-            return try? Data(contentsOf: directory.appendingPathComponent("config-legacy.json"))
-        }
-        for (featureKey, value) in shortcuts {
+        let shortcuts = domain("shortcuts.json")
+        if shortcuts == nil && !recoverDamagedFiles { return try? Data(contentsOf: legacyURL) }
+        for (featureKey, value) in shortcuts ?? [:] {
             guard let overrides = value as? [String: Any] else { continue }
             var feature = core[featureKey] as? [String: Any] ?? [:]
             feature.merge(overrides) { _, sidecar in sidecar }

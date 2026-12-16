@@ -25,6 +25,7 @@ enum ScreenRecordingAudioMixer {
         let asset = AVURLAsset(url: inputURL)
         let audioOnlyURL = outputURL.deletingPathExtension().appendingPathExtension("mixaudio")
         let remuxedURL = outputURL
+        defer { try? FileManager.default.removeItem(at: audioOnlyURL) }
 
         do {
             let audioTracks = try await asset.loadTracks(withMediaType: .audio)
@@ -63,7 +64,6 @@ enum ScreenRecordingAudioMixer {
             mixSession.audioMix = audioMix
             await mixSession.export()
             guard mixSession.status == .completed else {
-                try? FileManager.default.removeItem(at: audioOnlyURL)
                 return .failure(mixSession.error ?? mixerError("Audio mix export failed."))
             }
 
@@ -109,7 +109,6 @@ enum ScreenRecordingAudioMixer {
                 return .failure(remuxSession.error ?? mixerError("Remux export failed."))
             }
 
-            try? FileManager.default.removeItem(at: audioOnlyURL)
             return .success(remuxedURL)
         } catch {
             return .failure(error)

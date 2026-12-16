@@ -605,7 +605,7 @@ struct LaunchRule: Identifiable, Codable, Hashable {
         bundlePath = try container.decode(String.self, forKey: .bundlePath)
         delaySeconds = try container.decodeIfPresent(Int.self, forKey: .delaySeconds) ?? 30
         isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
-        if let storedMode = try container.decodeIfPresent(LaunchVisibilityMode.self, forKey: .visibilityMode) {
+        if let storedMode = try? container.decode(LaunchVisibilityMode.self, forKey: .visibilityMode) {
             visibilityMode = storedMode
         } else {
             visibilityMode = try container.decodeIfPresent(Bool.self, forKey: .activateOnLaunch) == true ? .foreground : .hidden
@@ -634,45 +634,106 @@ enum LaunchRuntimeState: Equatable {
     case failed(String)
 }
 
-private actor LaunchGate {
-    private let minimumStartInterval: TimeInterval
+/// Own each launch through its timer, FIFO wait, workspace call and post-launch
+/// actions. An edited rule keeps its original plan start, not the edit time.
+@MainActor
+final class LaunchPlanScheduler {
+    private struct Entry {
+        let start: Date
+        let operation: @MainActor () async -> LaunchRuntimeState
+        let task: Task<Void, Never>
+    }
+
+    @Published private(set) var states: [UUID: LaunchRuntimeState] = [:]
+    private var entries: [UUID: Entry] = [:]
     private var isOccupied = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+    var waitingCount: Int { waiters.count }
+    var isRunning: Bool { !entries.isEmpty }
 
-    init(minimumStartInterval: TimeInterval) {
-        self.minimumStartInterval = minimumStartInterval
-    }
-
-    func run(_ operation: @escaping @Sendable () async -> Void) async {
-        await acquire()
-        let startedAt = Date()
-        await operation()
-
-        if !Task.isCancelled {
-            let remaining = minimumStartInterval - Date().timeIntervalSince(startedAt)
-            if remaining > 0 {
-                try? await Task.sleep(for: .seconds(remaining))
+    @discardableResult
+    func schedule(
+        _ rule: LaunchRule, from start: Date,
+        operation: @escaping @MainActor () async -> LaunchRuntimeState
+    ) -> Task<Void, Never> {
+        let id = rule.id
+        cancel(id)
+        let deadline = start.addingTimeInterval(Double(rule.delaySeconds))
+        states[id] = .pending(deadline)
+        let task = Task { [weak self] in
+            let delay = deadline.timeIntervalSinceNow
+            if delay > 0 {
+                do { try await Task.sleep(for: .seconds(delay)) }
+                catch { return }
             }
+            guard let self, !Task.isCancelled, await self.acquire(id) else { return }
+            defer { self.release() }
+            guard !Task.isCancelled else { return }
+            self.states[id] = .launching
+            let startedAt = Date()
+            let result = await operation()
+            // Cancellation has already removed this entry. A replacement can
+            // share its rule ID, so the old task must not publish or remove it.
+            guard !Task.isCancelled else { return }
+            self.states[id] = result
+            let remaining = 3 - Date().timeIntervalSince(startedAt)
+            if remaining > 0 { try? await Task.sleep(for: .seconds(remaining)) }
+            if !Task.isCancelled { self.entries[id] = nil }
         }
-        release()
+        entries[id] = Entry(start: start, operation: operation, task: task)
+        return task
     }
 
-    private func acquire() async {
+    func edit(_ rule: LaunchRule) {
+        if rule.isEnabled, case .pending = states[rule.id], let entry = entries[rule.id] {
+            schedule(rule, from: entry.start, operation: entry.operation)
+        } else {
+            remove(rule.id)
+        }
+    }
+
+    func skip(_ id: UUID) {
+        cancel(id)
+        states[id] = .skippedAlreadyRunning
+    }
+
+    func remove(_ id: UUID) {
+        cancel(id)
+        states[id] = nil
+    }
+
+    func cancelAll(pendingOnly: Bool = false) {
+        for id in Array(entries.keys) {
+            if pendingOnly {
+                guard case .pending = states[id] else { continue }
+            }
+            cancel(id)
+        }
+    }
+
+    func cancel(_ id: UUID) {
+        guard let entry = entries.removeValue(forKey: id) else { return }
+        entry.task.cancel()
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            waiters.remove(at: index).continuation.resume(returning: false)
+        }
+        switch states[id] {
+        case .pending, .launching: states[id] = .cancelled
+        default: break
+        }
+    }
+
+    private func acquire(_ id: UUID) async -> Bool {
         if !isOccupied {
             isOccupied = true
-            return
+            return true
         }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
-        }
+        return await withCheckedContinuation { waiters.append((id, $0)) }
     }
 
     private func release() {
-        if waiters.isEmpty {
-            isOccupied = false
-        } else {
-            waiters.removeFirst().resume()
-        }
+        if waiters.isEmpty { isOccupied = false }
+        else { waiters.removeFirst().continuation.resume(returning: true) }
     }
 }
 
@@ -1884,6 +1945,7 @@ enum AppText {
         "quickSearchIndexScopeMissing": "所选目录没有被 Spotlight 索引，这部分查不出结果。",
         "quickSearchIndexNoScope": "还没有可搜索的范围，请在下方选择主目录、整台 Mac 或自定义目录。",
         "quickSearchIndexUnavailable": "这次文件查询没能启动，应用结果不受影响。",
+        "quickSearchIndexUnconfirmed": "无法确认 Spotlight 是否能搜索所选位置。请稍后重试，或在访达中继续搜索。",
         "quickSearchStatusDisabled": "未启用",
         "quickSearchStatusStarting": "启动中",
         "quickSearchStatusReady": "就绪",
@@ -1958,6 +2020,7 @@ enum AppText {
         "quickSearchIndexScopeMissing": "The selected folders are not indexed by Spotlight, so they can't be searched.",
         "quickSearchIndexNoScope": "No searchable scope is selected. Choose Home, the whole Mac, or a custom folder below.",
         "quickSearchIndexUnavailable": "This file query couldn't start. App results are unaffected.",
+        "quickSearchIndexUnconfirmed": "Couldn’t verify Spotlight search for the selected locations. Try again later or continue in Finder.",
         "quickSearchStatusDisabled": "Disabled",
         "quickSearchStatusStarting": "Starting",
         "quickSearchStatusReady": "Ready",
@@ -2924,11 +2987,11 @@ final class MacPilotModel: ObservableObject {
     )
     lazy var launchFeature = ClosureManagedFeature(
         identifier: "launch",
-        isRunning: { [weak self] in !(self?.launchTasks.isEmpty ?? true) },
+        isRunning: { [weak self] in self?.launchPlan.isRunning ?? false },
         start: { [weak self] in self?.scheduleLaunchPlanForCurrentBootIfNeeded() },
         stop: { [weak self] in
             self?.lastScheduledBootSession = nil
-            self?.cancelScheduledLaunches()
+            self?.launchPlan.cancelAll()
         }
     )
     lazy var rightClickFeature = ClosureManagedFeature(
@@ -2980,8 +3043,7 @@ final class MacPilotModel: ObservableObject {
     /// Set by the menu bar/deep-link shortcut entry so the capture settings
     /// can present the recorder immediately after the main window is opened.
     @Published var requestedCaptureShortcutEditor = false
-    private var launchTasks: [UUID: Task<Void, Never>] = [:]
-    private let launchGate = LaunchGate(minimumStartInterval: 3)
+    private let launchPlan = LaunchPlanScheduler()
     @Published private(set) var launchStates: [UUID: LaunchRuntimeState] = [:]
     @Published private(set) var quitDeadlines: [UUID: Date] = [:]
     private var quitRuntimeStates: [UUID: QuitRuntimeState] = [:]
@@ -3041,6 +3103,7 @@ final class MacPilotModel: ObservableObject {
         awakeTriggers = AwakeTriggerEngine(sessionManager: awake, activateImmediately: false)
         configurationURL = Self.defaultConfigurationURL()
         configurationStore = ConfigStore(url: configurationURL)
+        launchPlan.$states.assign(to: &$launchStates)
         configurationStore.onError = { [weak self] error in
             guard let self else { return }
             self.showAlert(self.t("configSaveError", error.localizedDescription))
@@ -3206,14 +3269,15 @@ final class MacPilotModel: ObservableObject {
         screenRecording.onRequestSelection = { [weak self] mode in
             self?.screenCapture.startRecordingSelection(mode: mode)
         }
-        screenCapture.onRecordingSelection = { [weak self] rect, _ in
-            self?.screenRecording.prepareRecording(captureRect: rect)
+        screenCapture.onRecordingSelection = { [weak self] rect, mode in
+            guard let self, self.isFeatureEnabled(.screenRecording) else { return }
+            self.screenRecording.prepareRecording(captureRect: rect, captureMode: mode)
         }
-        screenCapture.onRecordingSelectionAction = { [weak self] rect, _, action in
-            guard let self else { return }
+        screenCapture.onRecordingSelectionAction = { [weak self] rect, mode, action in
+            guard let self, self.isFeatureEnabled(.screenRecording) else { return }
             switch action {
             case .recordingStart:
-                self.screenRecording.start(captureRect: rect)
+                self.screenRecording.start(captureRect: rect, captureMode: mode)
             case .recordingToggleMicrophone:
                 self.screenRecording.setCapturesMicrophone(!self.screenRecording.settings.capturesMicrophone)
             case .recordingToggleSystemAudio:
@@ -3570,22 +3634,21 @@ final class MacPilotModel: ObservableObject {
 
     func updateLaunchRule(_ rule: LaunchRule) {
         guard let index = launchRules.firstIndex(where: { $0.id == rule.id }) else { return }
-        cancelLaunchTask(for: rule.id, markCancelled: false)
         launchRules[index] = rule
+        launchPlan.edit(rule)
         save()
     }
 
     func removeLaunchRule(_ rule: LaunchRule) {
-        cancelLaunchTask(for: rule.id, markCancelled: false)
+        launchPlan.remove(rule.id)
         launchRules.removeAll { $0.id == rule.id }
-        launchStates[rule.id] = nil
         save()
     }
 
     func toggleLaunchRule(_ rule: LaunchRule) {
         guard let index = launchRules.firstIndex(where: { $0.id == rule.id }) else { return }
         launchRules[index].isEnabled.toggle()
-        if !launchRules[index].isEnabled { cancelLaunchTask(for: rule.id, markCancelled: true) }
+        if !launchRules[index].isEnabled { launchPlan.cancel(rule.id) }
         save()
     }
 
@@ -3595,7 +3658,7 @@ final class MacPilotModel: ObservableObject {
     }
 
     func cancelScheduledLaunches() {
-        for id in Array(launchTasks.keys) { cancelLaunchTask(for: id, markCancelled: true) }
+        launchPlan.cancelAll(pendingOnly: true)
     }
 
     func remove(_ rule: QuitRule) {
@@ -4011,6 +4074,7 @@ final class MacPilotModel: ObservableObject {
         inputSourceSaveTask?.cancel()
         inputSourceSaveTask = nil
 
+        screenRecording.shutdown()
         featureLifecycle.stopAll()
         ble.shutdown()
         DisplayPower.shutdown()
@@ -4066,8 +4130,7 @@ final class MacPilotModel: ObservableObject {
     }
 
     private func load() {
-        if let data = configurationStore.load(),
-           let configuration = try? JSONDecoder().decode(StoredConfiguration.self, from: data) {
+        if let configuration = configurationStore.loadConfiguration() {
             apply(configuration)
             return
         }
@@ -4275,7 +4338,7 @@ final class MacPilotModel: ObservableObject {
 
     private func launchSchedulingChanged() {
         guard !isLoading else { return }
-        if !isLaunchSchedulingEnabled { cancelScheduledLaunches() }
+        if !isLaunchSchedulingEnabled { launchPlan.cancelAll() }
         save()
     }
 
@@ -4290,60 +4353,39 @@ final class MacPilotModel: ObservableObject {
 
     private func scheduleLaunchPlan() {
         guard isFeatureEnabled(.launch), isLaunchSchedulingEnabled else { return }
-        cancelScheduledLaunches()
+        launchPlan.cancelAll()
         let now = Date()
         for rule in launchRules where rule.isEnabled {
             if NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == rule.bundleIdentifier }) {
-                launchStates[rule.id] = .skippedAlreadyRunning
+                launchPlan.skip(rule.id)
                 continue
             }
-            let dueDate = now.addingTimeInterval(Double(rule.delaySeconds))
-            launchStates[rule.id] = .pending(dueDate)
-            launchTasks[rule.id] = Task { [weak self] in
-                do {
-                    try await Task.sleep(for: .seconds(rule.delaySeconds))
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled else { return }
-                await self?.launch(ruleID: rule.id)
+            launchPlan.schedule(rule, from: now) { [weak self, id = rule.id] in
+                guard let self else { return .cancelled }
+                return await self.performLaunch(ruleID: id)
             }
         }
     }
 
-    private func launch(ruleID: UUID) async {
-        launchTasks[ruleID] = nil
-        await launchGate.run { [weak self] in
-            await self?.performLaunch(ruleID: ruleID)
-        }
-    }
-
-    private func performLaunch(ruleID: UUID) async {
-        guard !Task.isCancelled else {
-            launchStates[ruleID] = .cancelled
-            return
-        }
+    private func performLaunch(ruleID: UUID) async -> LaunchRuntimeState {
         guard isFeatureEnabled(.launch),
               isLaunchSchedulingEnabled,
               let rule = launchRules.first(where: { $0.id == ruleID }), rule.isEnabled else {
-            launchStates[ruleID] = .cancelled
-            return
+            return .cancelled
         }
         if NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == rule.bundleIdentifier }) {
-            launchStates[ruleID] = .skippedAlreadyRunning
-            return
+            return .skippedAlreadyRunning
         }
         let url = URL(fileURLWithPath: rule.bundlePath)
         guard FileManager.default.fileExists(atPath: url.path) else {
-            launchStates[ruleID] = .failed("App not found")
-            return
+            return .failed("App not found")
         }
-        launchStates[ruleID] = .launching
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = rule.visibilityMode == .foreground
         let previousFrontmostApplication = NSWorkspace.shared.frontmostApplication
         do {
             let launchedApplication = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+            guard !Task.isCancelled else { return .cancelled }
             switch rule.visibilityMode {
             case .foreground:
                 break
@@ -4351,13 +4393,12 @@ final class MacPilotModel: ObservableObject {
                 await hideAfterLaunch(launchedApplication, restoring: previousFrontmostApplication)
             case .closeWindows:
                 guard await closeWindowsAfterLaunch(launchedApplication, restoring: previousFrontmostApplication) else {
-                    launchStates[ruleID] = .failed(t("launchCloseFailed"))
-                    return
+                    return .failed(t("launchCloseFailed"))
                 }
             }
-            launchStates[ruleID] = .launched
+            return .launched
         } catch {
-            launchStates[ruleID] = .failed(error.localizedDescription)
+            return .failed(error.localizedDescription)
         }
     }
 
@@ -4373,7 +4414,7 @@ final class MacPilotModel: ObservableObject {
         } catch {
             return false
         }
-        guard !application.isTerminated else { return false }
+        guard !Task.isCancelled, !application.isTerminated else { return false }
         // 先把目标应用切到前台再模拟点击关闭按钮，使其更接近"用户在前台手动关闭"，
         // 从而让"关闭即缩到菜单栏、移除 Dock 图标"的应用（如 OpenVPN）更可能触发自身逻辑。
         application.activate(options: [])
@@ -4398,7 +4439,7 @@ final class MacPilotModel: ObservableObject {
                     return completed
                 }
             }
-            guard !application.isTerminated else { return false }
+            guard !Task.isCancelled, !application.isTerminated else { return false }
             let stoleFocus = application.isActive
             if let result = action() { completed = result }
             if stoleFocus,
@@ -4409,12 +4450,6 @@ final class MacPilotModel: ObservableObject {
             }
         }
         return !application.isTerminated && completed
-    }
-
-    private func cancelLaunchTask(for id: UUID, markCancelled: Bool) {
-        launchTasks[id]?.cancel()
-        launchTasks[id] = nil
-        if markCancelled { launchStates[id] = .cancelled }
     }
 
     private static func defaultConfigurationURL() -> URL {

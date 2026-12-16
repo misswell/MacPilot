@@ -86,6 +86,7 @@ final class ImageViewerWindowController: NSWindowController, NSWindowDelegate, N
             guard let self, !self.isClosed else { return }
             switch result {
             case .success(let index):
+                self.indexError = false
                 self.browser.install(index)
                 self.prefetch()
             case .failure: self.indexError = true

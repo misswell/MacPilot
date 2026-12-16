@@ -2299,7 +2299,7 @@ struct ScreenCaptureView: View {
     @State private var showingShortcutListEditor = false
     @State private var editingShortcutKind: ScreenCaptureShortcutKind = .smartElement
     @State private var resetFailureMessage: String?
-    @State private var imageHostingCredential = ""
+    @State private var imageHostingCredential: ImageHostingCredentialDraft?
     @State private var imageHostingCredentialMessage: String?
     @State private var postCaptureMode: CaptureMode = .area
 
@@ -2635,11 +2635,17 @@ struct ScreenCaptureView: View {
             .toggleStyle(.switch)
 
             if capture.settings.imageHosting.isEnabled {
+                let provider = capture.settings.imageHosting.provider
                 Divider()
 
                 Picker(t("scImageHostingProvider"), selection: Binding(
                     get: { capture.settings.imageHosting.provider },
-                    set: { capture.setImageHostingProvider($0) }
+                    set: {
+                        guard $0 != capture.settings.imageHosting.provider else { return }
+                        imageHostingCredential = nil
+                        imageHostingCredentialMessage = nil
+                        capture.setImageHostingProvider($0)
+                    }
                 )) {
                     ForEach(ImageHostingProvider.allCases) { provider in
                         Text(t(provider.titleKey)).tag(provider)
@@ -2731,18 +2737,26 @@ struct ScreenCaptureView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 8) {
-                        SecureField(t("scImageHostingTokenPlaceholder"), text: $imageHostingCredential)
+                        SecureField(t("scImageHostingTokenPlaceholder"), text: Binding(
+                            get: { imageHostingCredential?.provider == provider ? imageHostingCredential?.text ?? "" : "" },
+                            set: {
+                                guard capture.settings.imageHosting.provider == provider else { return }
+                                imageHostingCredential = ImageHostingCredentialDraft(provider: provider, text: $0)
+                            }
+                        ))
+                            .id(provider)
                             .textFieldStyle(.roundedBorder)
                         Button(t("scImageHostingTokenSave")) {
-                            if cloudManager.storeCredential(imageHostingCredential) {
-                                imageHostingCredential = ""
+                            guard let draft = imageHostingCredential else { return }
+                            if cloudManager.storeCredential(draft) {
+                                imageHostingCredential = nil
                                 imageHostingCredentialMessage = nil
                             } else {
                                 imageHostingCredentialMessage = t("scImageHostingCredentialSaveFailed")
                             }
                         }
                         .buttonStyle(.bordered)
-                        .disabled(imageHostingCredential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(imageHostingCredential?.credential(for: provider) == nil)
                     }
                     HStack(spacing: 8) {
                         Label(

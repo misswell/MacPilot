@@ -59,6 +59,18 @@ enum ImageHostingProvider: String, CaseIterable, Codable, Identifiable, Sendable
     }
 }
 
+/// Only the provider whose field accepted this text may save it.
+struct ImageHostingCredentialDraft {
+    let provider: ImageHostingProvider
+    let text: String
+
+    func credential(for destination: ImageHostingProvider) -> String? {
+        guard destination == provider else { return nil }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+}
+
 struct ImageHostingSettings: Codable, Equatable, Sendable {
     var isEnabled: Bool
     var provider: ImageHostingProvider
@@ -849,10 +861,9 @@ final class CloudManager: ObservableObject {
     }
 
     @discardableResult
-    func storeCredential(_ credential: String) -> Bool {
-        let value = credential.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return false }
-        let stored = ImageHostingCredentialStore.save(value, for: settings.provider)
+    func storeCredential(_ draft: ImageHostingCredentialDraft) -> Bool {
+        guard let value = draft.credential(for: settings.provider) else { return false }
+        let stored = ImageHostingCredentialStore.save(value, for: draft.provider)
         hasCredential = stored
         if !stored {
             lastError = AppText.value("scImageHostingCredentialSaveFailed", language: .system)

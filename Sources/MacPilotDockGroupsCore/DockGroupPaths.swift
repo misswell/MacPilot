@@ -62,6 +62,8 @@ public enum DockGroupPaths {
             .appendingPathComponent(sanitizedFileName(fileName))
     }
 
+    static let maximumFileNameLength = 80
+
     /// 文件名净化：去掉路径分隔符与 `..`，避免路径穿越。
     public static func sanitizedFileName(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -71,7 +73,7 @@ public enum DockGroupPaths {
             .replacingOccurrences(of: "\0", with: "")
         let collapsed = replaced.replacingOccurrences(of: "..", with: "-")
         let result = collapsed.isEmpty ? "DockGroup" : collapsed
-        return String(result.prefix(80))
+        return String(result.prefix(maximumFileNameLength))
     }
 }
 
