@@ -349,7 +349,10 @@ enum ImageHostingRequestFactory {
             repository: repository,
             remotePath: remotePath
         ))
-        request.httpMethod = "PUT"
+        // GitHub creates and updates with PUT; Gitee requires POST to create a
+        // new file and only accepts PUT (with a sha) when updating an existing
+        // one. Every upload uses a fresh path, so Gitee always creates.
+        request.httpMethod = provider == .gitee ? "POST" : "PUT"
         request.timeoutInterval = timeoutInterval
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -749,6 +752,14 @@ struct ImageHostingUploadClient: @unchecked Sendable {
                     let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty { return String(trimmed.prefix(300)) }
                 }
+            }
+            // Gitee reports validation failures as `{"messages":["...","..."]}`.
+            if let messages = object["messages"] as? [String] {
+                let joined = messages
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "; ")
+                if !joined.isEmpty { return String(joined.prefix(300)) }
             }
         }
         if let message = String(data: body, encoding: .utf8) {

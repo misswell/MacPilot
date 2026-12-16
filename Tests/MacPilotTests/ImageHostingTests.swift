@@ -57,16 +57,19 @@ private final class RecordingUploadURLProtocol: URLProtocol {
         }
 
         let isFailure = url.path.contains("MacPilot-failure-")
+        let isGiteeFailure = url.path.contains("MacPilot-gitee-failure-")
         let response = HTTPURLResponse(
             url: url,
-            statusCode: isFailure ? 403 : 201,
+            statusCode: isGiteeFailure ? 400 : (isFailure ? 403 : 201),
             httpVersion: nil,
             headerFields: ["Content-Type": "application/json"]
         )!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
 
         let responseBody: Data
-        if isFailure {
+        if isGiteeFailure {
+            responseBody = Data(#"{"messages":["sha is missing","sha can't be empty"]}"#.utf8)
+        } else if isFailure {
             responseBody = Data(#"{"message":"permission denied"}"#.utf8)
         } else if url.path.contains("MacPilot-fallback-") {
             responseBody = Data(#"{}"#.utf8)
@@ -186,6 +189,7 @@ struct ImageHostingTests {
             timeoutInterval: 30
         )
         #expect(giteeRequest.url?.path == "/api/v5/repos/octo/images/contents/screenshots/test.png")
+        #expect(giteeRequest.httpMethod == "POST")
         #expect(giteeRequest.value(forHTTPHeaderField: "Authorization") == "token gitee-secret")
     }
 
@@ -297,8 +301,41 @@ struct ImageHostingTests {
 
         let snapshotPath = "/api/v5/repos/octo/images/contents/\(result.key)"
         let snapshot = try #require(RecordingUploadURLProtocol.state.snapshot(forPath: snapshotPath))
+        #expect(snapshot.request.httpMethod == "POST")
         #expect(snapshot.request.value(forHTTPHeaderField: "Authorization") == "token gitee-secret")
         #expect(result.publicURL.host == "gitee.com")
+    }
+
+    @Test func giteeValidationMessagesAreSurfacedWithoutRawJSON() async throws {
+        let sourceURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacPilot-gitee-failure-\(UUID().uuidString).png")
+        try Data("gitee-image".utf8).write(to: sourceURL)
+        defer { try? FileManager.default.removeItem(at: sourceURL) }
+
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [RecordingUploadURLProtocol.self]
+        let settings = ImageHostingSettings(
+            isEnabled: true,
+            provider: .gitee,
+            repositoryOwner: "octo",
+            repositoryName: "images"
+        )
+
+        do {
+            _ = try await ImageHostingUploadClient(
+                session: URLSession(configuration: sessionConfiguration)
+            ).upload(
+                fileURL: sourceURL,
+                configuration: settings,
+                credential: "gitee-secret"
+            )
+            Issue.record("a rejected Gitee upload should fail")
+        } catch let error as ImageHostingError {
+            #expect(error == .serverRejected(
+                statusCode: 400,
+                message: "sha is missing; sha can't be empty"
+            ))
+        }
     }
 
     @Test func successfulUploadFallsBackToProviderRawURLWhenResponseOmitsIt() async throws {
