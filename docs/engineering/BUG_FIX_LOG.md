@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-16：磁盘写满时诊断日志导致崩溃
+
+数据卷空间耗尽（ENOSPC）时，`DiagnosticLog.append` 通过 `FileHandle.write(Data)` 写日志，旧 API 抛出的 `NSFileHandleOperationException` 无法被 Swift `do/catch` 捕获，诊断线程直接终止整个 App → 改用可抛错的 `seekToEnd()` / `write(contentsOf:)`，所有日志 I/O 失败只写系统日志兜底，不终止业务进程；保留原有异步队列、24 小时清理和日志路径 → `DiagnosticLogTests.fileHandleAppendAddsDataAfterExistingContent`、`DiagnosticLogTests.fileHandleWriteFailureIsThrownInsteadOfTerminating`；完整安全回归门禁。
+
 ## 2026-12-09：最小化窗口未进入切换器
 
 DeepSeek 主窗口被最小化后，`AXMinimized=true`、`isOnScreen=false`；采集层先按可见记录筛应用，随后只匹配当前 Space 记录，导致默认开启的「包含最小化窗口」完全失效 → 应用候选保留潜在屏幕外记录，仅当 AX 明确证明该窗口最小化且设置允许时才匹配它，普通其他 Space 窗口仍排除，隐藏应用改由自己的设置控制 → `win-004-offscreen-window-settings`、`WindowSwitcherTests`、`WindowSwitcherFirstPressTests`。真实置前切换待发布后验收。

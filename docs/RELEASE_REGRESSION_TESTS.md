@@ -28,5 +28,6 @@
 | macOS 保护键盘输入时停止向监听器发送按键 | `WindowSwitcherFirstPressTests`、`CarbonHotKeyRoutingTests`、`HomeAttentionTests`、`MenuBarOwnedMenuTests`。验证系统注册的 ⌥Tab/⇧⌥Tab 直接切换、正常情况下释放 Option 提交、部分注册失败、停用注销和鼠标入口。隔离桌面验收保护期间真实按键、菜单鼠标入口及保护解除后的第一次按住 Option 浏览。 |
 | 其他应用占用窗口切换快捷键 | `WindowSwitcherFirstPressTests`、`HomeAttentionTests`。验证抢回动作重新注册和监听，区分仍占用、等待按键确认与已成功。真实冲突使用隔离桌面及测试应用验证。 |
 | 发布包签名身份不一致，升级或权限失效 | `SigningRequirementTests`，并对最终下载包执行项目指定签名要求、strict codesign、公证、stapler、Gatekeeper 和摘要验证。 |
+| 磁盘写满时写诊断日志导致 App 崩溃 | `DiagnosticLogTests`（验证文件句柄写入失败抛可捕获错误而不终止进程）；完整安全套件与 Release 构建。 |
 
 真实显示、电源、锁屏、键盘注入及 Finder/权限状态操作不得在用户当前会话自动执行。未获得授权或缺少安全设备时只运行安全测试，并明确列出未验证的实机项。

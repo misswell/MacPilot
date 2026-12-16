@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import MacPilot
@@ -66,5 +67,38 @@ struct DiagnosticLogTests {
         #expect(retained.contains("recent"))
         #expect(!retained.contains("legacy line without a timestamp"))
         #expect(retained.hasSuffix("\n"))
+    }
+
+    @Test func fileHandleAppendAddsDataAfterExistingContent() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DiagnosticLogTests-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        try Data("existing\n".utf8).write(to: url)
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+
+        try DiagnosticLog.append(Data("new\n".utf8), to: handle)
+
+        let contents = try String(contentsOf: url, encoding: .utf8)
+        #expect(contents == "existing\nnew\n")
+    }
+
+    @Test func fileHandleWriteFailureIsThrownInsteadOfTerminating() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DiagnosticLogTests-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        try Data("readonly\n".utf8).write(to: url)
+        let descriptor = open(url.path, O_RDONLY)
+        #expect(descriptor >= 0)
+        guard descriptor >= 0 else { return }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+
+        _ = withExtendedLifetime(handle) {
+            #expect(throws: (any Error).self) {
+                try DiagnosticLog.append(Data("line\n".utf8), to: handle)
+            }
+        }
     }
 }

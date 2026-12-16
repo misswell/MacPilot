@@ -88,18 +88,23 @@ enum DiagnosticLog {
             let now = Date()
             cleanExpired(now: now)
             let line = "[\(timestamp(for: now))] [\(category)] \(message)\n"
+            let data = Data(line.utf8)
             if let handle = try? FileHandle(forWritingTo: fileURL) {
-                handle.seekToEndOfFile()
-                handle.write(Data(line.utf8))
-                try? handle.close()
+                defer { try? handle.close() }
+                try append(data, to: handle)
             } else {
-                try line.data(using: .utf8)?.write(to: fileURL)
+                try data.write(to: fileURL)
             }
         } catch {
             // 日志失败不阻塞业务；写系统日志兜底
             Logger(subsystem: "com.misswell.macpilot", category: "DiagnosticLog")
                 .error("Failed to write diagnostic log: \(error.localizedDescription)")
         }
+    }
+
+    static func append(_ data: Data, to handle: FileHandle) throws {
+        try handle.seekToEnd()
+        try handle.write(contentsOf: data)
     }
 
     /// 删除超过 24 小时的日志行和日志文件，保证保留近期诊断上下文。
