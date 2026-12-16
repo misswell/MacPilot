@@ -1,5 +1,11 @@
 # 问题与修复速记
 
+## 2026-12-16：本地复现 CI 门禁（本地预检脚本）
+
+| 现象 / 根因 | 修复与不变量 | 回归入口 |
+|---|---|---|
+| `v1.2.5-beta.4` 的 `Regression Gate (macos-15)` 在 GitHub 排队 15 分钟未分配 Runner 被取消，连带 Release Beta 的 release-gate 阻断；此前本地已通过回归与 Release 构建，但推送前没有一个命令覆盖全部本地可复现 CI 步骤 | 新增 `Scripts/preflight-ci.sh`，在推送/打 tag 前依次复现 release 脚本测试、完整安全回归、`build.yml` 测试过滤与协议/Quick Search 套件、`build-app.sh` 打包与签名/DR 校验、PilotNest 的 xcodegen、模拟器单测和无签名 Release 归档；iOS 运行时优先匹配当前 Xcode 的模拟器 SDK 并显式启动等待 bootstatus。本机若因 CoreSimulator 服务异常（DTServiceHubClient）无法连接测试 Runner，可用 `--skip-ios` 跳过并在说明中标注，由 CI 的 PilotNest job 验证。不代替 GitHub 侧 Runner 分配、macOS 15/26 运行镜像、Apple 公证与密钥导入，这些仍以流水线结果为准 | `bash Scripts/preflight-ci.sh` |
+
 ## 2026-12-16：日常操作、停用与数据保护
 
 | 现象与根因 | 修复与不变量 | 回归入口 |

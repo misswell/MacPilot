@@ -24,6 +24,10 @@ bash Scripts/run-regressions.sh
 # 强制完整安全套件（合并 main / 发版前）
 bash Scripts/run-regressions.sh --force-full
 
+# 推送或打 tag 前：在本地依次跑完 CI 可复现的门禁
+# （Release 脚本测试、完整安全套件、build.yml 测试与打包校验、PilotNest 单测与归档）
+bash Scripts/preflight-ci.sh
+
 # 校验索引引用的测试套件都真实存在（CI 每次都跑）
 python3 Scripts/regression-plan.py --validate
 
