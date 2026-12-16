@@ -1,5 +1,13 @@
 # 问题与修复速记
 
+## 2026-12-16：快速搜索多词查询与 Spotlight 探测（待实机验收）
+
+访达能搜到 `千问办公与 WorkBuddy …md`，快速搜索却显示「无法确认 Spotlight 是否能搜索所选位置」→ 查询谓词把整段输入（含空格）当成连续子串 `*term*`，而真实文件名是 `千问办公与WorkBuddy…md` 没有空格；空结果后的探测又只等 `DidUpdate`，初次 gathering 期间 `resultCount` 已增长但通知迟到，拖到 1.2 秒超时误报未确认 → 按空白把搜索词拆成 token，每个 token 在显示名或真实文件名命中且全部 token 为 AND（与访达一致）；探测在 gathering 期间每 50ms 轮询 `resultCount`，有结果立即确认索引可用并照常释放在飞探测与观察者；查询谓词仍用常量表达式防注入 → `QuickSearchSpotlightPlanTests`、`QuickSearchSpotlightHonestyTests`、完整安全回归门禁。真实面板中文多词搜索与索引关闭提示待实机验收。
+
+## 2026-12-16：Gitee 图床上传报 `sha is missing`
+
+Gitee 新建文件必须 `POST /contents/{path}`，`PUT` 只用于带 `sha` 的更新；原实现沿用 GitHub 的 `PUT` 新建，Gitee 对每个新路径返回 HTTP 400 `sha is missing` → 按平台选择方法：GitHub `PUT`、Gitee `POST`（每次上传仍用唯一路径，不会覆盖旧图）；同时把 Gitee 的 `messages` 数组解析为可读错误，不再直接显示原始 JSON → `ImageHostingTests`（含新用例 `giteeValidationMessagesAreSurfacedWithoutRawJSON`，`giteeUploadUsesGiteeAPIAndAuthenticationScheme` 断言 POST）、完整安全回归门禁。真实 Gitee 仓库上传待实机验收。
+
 ## 2026-12-16：本地复现 CI 门禁（本地预检脚本）
 
 | 现象 / 根因 | 修复与不变量 | 回归入口 |

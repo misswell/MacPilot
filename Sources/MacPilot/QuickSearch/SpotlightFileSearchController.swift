@@ -162,8 +162,21 @@ enum SpotlightQueryPlan {
         ]
     }
 
+    /// 与访达一致：输入里的空白把搜索词分成多个 token，每个 token 都必须
+    /// 出现在显示名或真实文件名之一（token 之间是 AND，不是整串子串）。
+    /// 真实文件名可能没有用户输入里的空格（`千问办公与 WorkBuddy` 对
+    /// `千问办公与WorkBuddy...md`），按整串匹配会得到零结果。
     static func queryPredicate(matching term: String) -> NSPredicate {
-        NSCompoundPredicate(orPredicateWithSubpredicates: namePredicates(matching: term))
+        let tokens = searchTokens(in: term)
+        guard !tokens.isEmpty else { return NSPredicate(value: false) }
+        let clauses = tokens.map { token in
+            NSCompoundPredicate(orPredicateWithSubpredicates: namePredicates(matching: token))
+        }
+        return clauses.count == 1 ? clauses[0] : NSCompoundPredicate(andPredicateWithSubpredicates: clauses)
+    }
+
+    static func searchTokens(in term: String) -> [String] {
+        term.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
     }
 
     /// 探测用的「什么都匹配」谓词：只用来判断这片范围有没有索引，
@@ -282,10 +295,16 @@ final class SpotlightEmptyResultProbe: SpotlightEmptyResultProbing {
     private var activeQueryIdentity: ObjectIdentifier?
     private var completion: (@MainActor (Bool?) -> Void)?
     private var timeoutTask: BackgroundTask?
+    private var pollTask: BackgroundTask?
+    private let pollInterval: Duration
     private let queryFactory: @MainActor () -> NSMetadataQuery
 
-    init(queryFactory: @escaping @MainActor () -> NSMetadataQuery = { NSMetadataQuery() }) {
+    init(
+        queryFactory: @escaping @MainActor () -> NSMetadataQuery = { NSMetadataQuery() },
+        pollInterval: Duration = .milliseconds(50)
+    ) {
         self.queryFactory = queryFactory
+        self.pollInterval = pollInterval
     }
 
     var trackedObserverCount: Int { observers.count }
@@ -328,6 +347,18 @@ final class SpotlightEmptyResultProbe: SpotlightEmptyResultProbing {
             return
         }
         guard self.query === query else { return }
+        // 初次 gathering 期间 `resultCount` 已经增长，但 `DidUpdate` 往往要到
+        // gathering 结束才派发；只看通知会让一个有索引的范围拖到超时被误判为
+        // 「无法确认」。轮询只读结果计数，有结果立刻收摊。
+        if query.resultCount > 0 {
+            settle(true)
+            return
+        }
+        let pollTask = BackgroundTask()
+        pollTask.start(interval: pollInterval) { [weak self] in
+            self?.pollForResults()
+        }
+        self.pollTask = pollTask
         let timeoutTask = BackgroundTask()
         timeoutTask.startOnce(after: Self.timeout) { [weak self] in
             self?.settle(nil)
@@ -336,6 +367,13 @@ final class SpotlightEmptyResultProbe: SpotlightEmptyResultProbing {
     }
 
     func cancelProbe() { cancel() }
+
+    private func pollForResults() {
+        guard let sender = query, activeQueryIdentity != nil else { return }
+        if sender.resultCount > 0 {
+            settle(true)
+        }
+    }
 
     private func deliver(fromQueryIdentifiedBy identity: ObjectIdentifier?, isFinal: Bool) {
         guard let sender = query, activeQueryIdentity == identity else { return }
@@ -358,6 +396,8 @@ final class SpotlightEmptyResultProbe: SpotlightEmptyResultProbing {
         query?.stop()
         query = nil
         activeQueryIdentity = nil
+        pollTask?.stop()
+        pollTask = nil
         timeoutTask?.stop()
         timeoutTask = nil
         completion = nil

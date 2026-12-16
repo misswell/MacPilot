@@ -887,6 +887,27 @@ struct QuickSearchSpotlightHonestyTests {
         #expect(probe.trackedObserverCount == 0)
     }
 
+    @Test func aProbeWithGrowingResultsSettlesBeforeGatheringFinishes() async {
+        // 初次 gathering 期间没有 DidUpdate 通知，但 resultCount 已经大于零：
+        // 有索引的范围不能被拖到超时误报「无法确认」。
+        let probeQuery = FakeMetadataQuery()
+        probeQuery.load(hits: [
+            QuickSearchFileHit(url: URL(fileURLWithPath: "/Users/me/Notes.md"), isFolder: false)
+        ])
+        let probe = SpotlightEmptyResultProbe(
+            queryFactory: { probeQuery },
+            pollInterval: .milliseconds(5)
+        )
+        var verdict: Bool?
+        probe.probe(scopes: [NSMetadataQueryUserHomeScope]) { result in
+            verdict = result
+        }
+
+        await expectEventually { verdict == true }
+        #expect(probe.trackedObserverCount == 0)
+        #expect(probeQuery.stopCount == 1)
+    }
+
     @Test func theProbeAsksAboutTheSameScopesTheQueryUsed() async {
         let scopes = [NSMetadataQueryUserHomeScope, "/Users/me/Documents"]
         let fake = FakeMetadataQuery()

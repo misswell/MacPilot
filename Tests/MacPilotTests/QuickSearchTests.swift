@@ -423,6 +423,32 @@ struct QuickSearchSpotlightPlanTests {
         #expect(!predicate.evaluate(with: ["kMDItemDisplayName": "notes.txt", "kMDItemFSName": "notes.txt"]))
     }
 
+    @Test func splitsInputOnSpacesAndRequiresEveryTokenLikeFinder() {
+        // 真实文件名没有输入里的空格：`千问办公与WorkBuddy...md`。
+        // 访达按空白分词后要求每个词都命中，整串子串匹配会得到零结果。
+        let predicate = SpotlightQueryPlan.queryPredicate(
+            matching: "千问办公与 WorkBuddy 自定义模型接入测试要点.md"
+        )
+
+        #expect(predicate.evaluate(with: [
+            "kMDItemDisplayName": "测试 - 千问办公与WorkBuddy自定义模型接入测试要点.md",
+            "kMDItemFSName": "测试 - 千问办公与WorkBuddy自定义模型接入测试要点.md"
+        ]))
+        // 少一个 token 就不能算命中。
+        let missingToken = SpotlightQueryPlan.queryPredicate(matching: "千问办公 不存在xyz")
+        #expect(!missingToken.evaluate(with: [
+            "kMDItemDisplayName": "测试 - 千问办公与WorkBuddy自定义模型接入测试要点.md",
+            "kMDItemFSName": "测试 - 千问办公与WorkBuddy自定义模型接入测试要点.md"
+        ]))
+        // 不同 token 可以分别落在显示名与真实文件名上；全角空格同样分隔。
+        let mixed = SpotlightQueryPlan.queryPredicate(matching: "报告\u{3000}annual")
+        #expect(mixed.evaluate(with: [
+            "kMDItemDisplayName": "年度报告",
+            "kMDItemFSName": "annual-report.pdf"
+        ]))
+        #expect(SpotlightQueryPlan.searchTokens(in: "  千问办公\t WorkBuddy  ").count == 2)
+    }
+
     @Test func treatsQuotedInputAsTextRatherThanAPredicateFragment() {
         // 注入尝试：把输入当成字面量，不能因此放宽匹配。
         let predicate = SpotlightQueryPlan.queryPredicate(matching: "\" or \"kMDItemDisplayName\" LIKE \"*")
