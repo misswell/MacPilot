@@ -70,6 +70,40 @@ struct DisplayTopologyLifecycleTests {
         #expect(f.controller.response().state == .recoveryRequired)
     }
 
+    @Test func explicitReleaseKeepsDisconnectedDisplayRecoveryPendingUntilReconnect() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        let originals = f.driver.current
+        f.driver.current.removeAll { $0.uuid == "two" }
+        f.driver.failEnableUUID = "two"
+        var journal = DisplayRecoveryJournal(generation: UUID(), policy: .localPhysical,
+            originalDisplays: originals)
+        journal.disabledDisplayUUIDs = ["two"]
+        journal.pendingRestoreUUIDs = ["two"]
+        journal.phase = .restoringDisplays
+        try f.store.save(journal)
+
+        f.controller.recoverAtStartup()
+        #expect(f.controller.response().state == .recoveryRequired)
+
+        f.controller.handle(.init(command: .restore))
+        #expect(f.controller.response().state == .idle)
+        #expect(f.controller.response().message == DisplayControlMessageCode.recoveryIncomplete.rawValue)
+        #expect(try f.store.load()?.pendingRestoreUUIDs == ["two"])
+        #expect(try f.store.load()?.manualOverride == true)
+
+        f.controller.expireLeases(now: Date().addingTimeInterval(1.1))
+        #expect(f.controller.response().state == .idle)
+        #expect(try f.store.load()?.pendingRestoreUUIDs == ["two"])
+
+        f.driver.failEnableUUID = nil
+        f.controller.expireLeases(now: Date())
+        f.controller.expireLeases(now: Date().addingTimeInterval(1.1))
+        #expect(f.driver.current.contains { $0.uuid == "two" && $0.isUsable })
+        #expect(f.controller.response().state == .idle)
+        #expect(try f.store.load() == nil)
+    }
+
     @Test func virtualConfirmationCapturesDisplaysAttachedAfterPreparation() throws {
         let f = LifecycleFixture()
         defer { f.removeFiles() }

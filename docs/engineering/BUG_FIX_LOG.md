@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-19：解除屏幕控制被已断开的屏幕卡住（待随 v1.2.5-beta.8 发布，待实机验收）
+
+外接屏被本功能停用后拔掉 → 恢复状态机把“断开待恢复”误当成“仍持有控制”，`recoveryRequired` 每秒重试却永不结束，手动「解除屏幕控制」无效 → 显式解除与紧急恢复立即释放控制（`state=idle`），持久保留 `manualOverride` 和待恢复 journal；断开屏幕重连后由助手自动恢复并清除记录，自动租约失败仍保持 `recoveryRequired` → `explicitReleaseKeepsDisconnectedDisplayRecoveryPendingUntilReconnect`、`display-recovery` 回归套件。
+
 ## 2026-12-16：快速搜索多词查询与 Spotlight 探测（待实机验收）
 
 访达能搜到 `千问办公与 WorkBuddy …md`，快速搜索却显示「无法确认 Spotlight 是否能搜索所选位置」→ 查询谓词把整段输入（含空格）当成连续子串 `*term*`，而真实文件名是 `千问办公与WorkBuddy…md` 没有空格；空结果后的探测又只等 `DidUpdate`，初次 gathering 期间 `resultCount` 已增长但通知迟到，拖到 1.2 秒超时误报未确认 → 按空白把搜索词拆成 token，每个 token 在显示名或真实文件名命中且全部 token 为 AND（与访达一致）；探测在 gathering 期间每 50ms 轮询 `resultCount`，有结果立即确认索引可用并照常释放在飞探测与观察者；查询谓词仍用常量表达式防注入 → `QuickSearchSpotlightPlanTests`、`QuickSearchSpotlightHonestyTests`、完整安全回归门禁。真实面板中文多词搜索与索引关闭提示待实机验收。

@@ -141,7 +141,7 @@ final class DisplayRecoveryAgent: NSObject, NSXPCListenerDelegate, @unchecked Se
 
     func emergencyRestore() {
         operations.async {
-            self.controller.restoreAll()
+            self.controller.releaseControl()
         }
     }
 

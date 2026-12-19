@@ -19,6 +19,19 @@ public protocol DisplayTopologyDriving: Sendable {
 }
 
 public final class DisplayTopologyController: @unchecked Sendable {
+    private enum DisplayRestorationOutcome {
+        case complete
+        case pendingPhysicalDisplays
+        case pendingPhysicalDisplaysWithVirtualRetained
+        case failed
+    }
+
+    private enum DisplayEnableOutcome {
+        case restored
+        case pending
+        case failed
+    }
+
     private let store: DisplayRecoveryJournalStore
     private let overrideStore: DisplaySessionOverrideStore
     private let driver: any DisplayTopologyDriving
@@ -92,7 +105,14 @@ public final class DisplayTopologyController: @unchecked Sendable {
                 return
             }
             state = .recovering
-            guard restore(journal: journal) else {
+            switch restore(journal: journal) {
+            case .complete:
+                break
+            case .pendingPhysicalDisplays where journal.manualOverride:
+                state = .idle
+                messageCode = .recoveryIncomplete
+                return
+            case .pendingPhysicalDisplays, .pendingPhysicalDisplaysWithVirtualRetained, .failed:
                 state = .recoveryRequired
                 if messageCode != .orphanVirtualDisplay { messageCode = .recoveryIncomplete }
                 return
@@ -148,7 +168,7 @@ public final class DisplayTopologyController: @unchecked Sendable {
                     messageCode = .staleGeneration
                     return
                 }
-                restoreAll()
+                releaseControl()
             }
         case .disable:
             disableOne(request, now: now)
@@ -202,13 +222,26 @@ public final class DisplayTopologyController: @unchecked Sendable {
     }
 
     public func restoreAll() {
+        restoreAll(releasingControl: false)
+    }
+
+    public func releaseControl() {
+        restoreAll(releasingControl: true)
+    }
+
+    private func restoreAll(releasingControl: Bool) {
         do {
-            guard let journal = try uncommittedRecovery ?? store.load() else {
+            guard var journal = try uncommittedRecovery ?? store.load() else {
                 _ = revokeControl(for: lease.sessionID)
                 state = .idle
                 generation = UUID()
                 if messageCode != .recoveryIncomplete { messageCode = .userOverride }
                 return
+            }
+            if releasingControl && !journal.isComplete && !journal.manualOverride {
+                journal.manualOverride = true
+                journal.updatedAt = Date()
+                try store.save(journal)
             }
             _ = revokeControl(for: journal.remoteSessionID ?? lease.sessionID)
             state = .recovering
@@ -216,7 +249,14 @@ public final class DisplayTopologyController: @unchecked Sendable {
                 _ = finalizeRestorationIfStable(journal, now: Date())
                 return
             }
-            guard restore(journal: journal) else {
+            switch restore(journal: journal) {
+            case .complete:
+                break
+            case .pendingPhysicalDisplays:
+                state = releasingControl || journal.manualOverride ? .idle : .recoveryRequired
+                messageCode = .recoveryIncomplete
+                return
+            case .pendingPhysicalDisplaysWithVirtualRetained, .failed:
                 state = .recoveryRequired
                 if messageCode != .orphanVirtualDisplay { messageCode = .recoveryIncomplete }
                 return
@@ -848,7 +888,7 @@ public final class DisplayTopologyController: @unchecked Sendable {
             journal.phase = .restoringDisplays
             journal.updatedAt = Date()
             try store.save(journal)
-            guard restoreDisplay(original, journal: journal) else {
+            guard case .restored = restoreDisplay(original, journal: journal) else {
                 state = .recoveryRequired
                 messageCode = .recoveryIncomplete
                 return
@@ -874,7 +914,7 @@ public final class DisplayTopologyController: @unchecked Sendable {
         }
     }
 
-    private func restore(journal originalJournal: DisplayRecoveryJournal) -> Bool {
+    private func restore(journal originalJournal: DisplayRecoveryJournal) -> DisplayRestorationOutcome {
         var journal = originalJournal
         journal.phase = .restoringDisplays
         journal.confirmationDeadline = nil
@@ -884,7 +924,7 @@ public final class DisplayTopologyController: @unchecked Sendable {
             uncommittedRecovery = nil
             journalReadFailed = false
         }
-        catch { messageCode = .recoveryIncomplete; return false }
+        catch { messageCode = .recoveryIncomplete; return .failed }
 
         // A prior attempt may have successfully re-enabled a display, removed
         // it from the journal, and then failed while restoring the main screen
@@ -896,35 +936,40 @@ public final class DisplayTopologyController: @unchecked Sendable {
                 && !online.contains(where: { $0.uuid == original.uuid && $0.isUsable })
         }
         let toRestore = Set(journal.disabledDisplayUUIDs + journal.pendingRestoreUUIDs + missingOriginals.map(\.uuid))
-        var pendingFailure = false
+        var pendingPhysicalDisplays = false
+        var failed = false
         for uuid in toRestore.sorted() {
             guard let original = journal.originalDisplays.first(where: { $0.uuid == uuid }) else {
                 messageCode = .recoveryIncomplete
-                return false
+                return .failed
             }
             if !journal.pendingRestoreUUIDs.contains(uuid) {
                 journal.pendingRestoreUUIDs.append(uuid)
                 if !journal.disabledDisplayUUIDs.contains(uuid) { journal.disabledDisplayUUIDs.append(uuid) }
                 journal.updatedAt = Date()
                 do { try store.save(journal) }
-                catch { messageCode = .recoveryIncomplete; return false }
+                catch { messageCode = .recoveryIncomplete; return .failed }
             }
-            guard restoreDisplay(original, journal: journal) else {
-                pendingFailure = true
-                continue
+            switch restoreDisplay(original, journal: journal) {
+            case .restored:
+                journal.pendingRestoreUUIDs.removeAll { $0 == uuid }
+                journal.disabledDisplayUUIDs.removeAll { $0 == uuid }
+                journal.updatedAt = Date()
+                do { try store.save(journal) }
+                catch { messageCode = .recoveryIncomplete; return .failed }
+            case .pending:
+                pendingPhysicalDisplays = true
+            case .failed:
+                failed = true
             }
-            journal.pendingRestoreUUIDs.removeAll { $0 == uuid }
-            journal.disabledDisplayUUIDs.removeAll { $0 == uuid }
-            journal.updatedAt = Date()
-            do { try store.save(journal) }
-            catch { messageCode = .recoveryIncomplete; return false }
         }
 
-        let layoutRestored = restoreOriginalMainAndLayout(journal: journal)
-        guard !pendingFailure, layoutRestored,
+        let deferredUUIDs = Set(journal.pendingRestoreUUIDs)
+        let layoutRestored = restoreOriginalMainAndLayout(journal: journal, deferring: deferredUUIDs)
+        guard !failed, layoutRestored,
               journal.originalDisplays.allSatisfy({ identityCanCrossSession($0.uuid, journal: journal) }) else {
             messageCode = .recoveryIncomplete
-            return false
+            return .failed
         }
         if originalJournal.virtualSpec != nil, originalJournal.virtualDisplayUUID == nil {
             let originalUUIDs = Set(journal.originalDisplays.map(\.uuid))
@@ -933,20 +978,26 @@ public final class DisplayTopologyController: @unchecked Sendable {
                 // An unrecorded virtual output cannot be claimed or released by
                 // guessing ownership, nor may its durable creation intent vanish.
                 messageCode = .orphanVirtualDisplay
-                return false
+                return .failed
             }
+        }
+        if pendingPhysicalDisplays {
+            messageCode = .recoveryIncomplete
+            return journal.virtualDisplayUUID == nil
+                ? .pendingPhysicalDisplays
+                : .pendingPhysicalDisplaysWithVirtualRetained
         }
         if let virtualUUID = journal.virtualDisplayUUID {
             guard hasUsablePhysicalDisplay(), driver.destroyVirtual(uuid: virtualUUID, now: Date()) else {
                 let orphan = driver.displays().contains { $0.uuid == virtualUUID && !$0.isOwned }
                 messageCode = orphan ? .orphanVirtualDisplay : .recoveryIncomplete
-                return false
+                return .failed
             }
         }
         if let virtualUUID = journal.virtualDisplayUUID,
            snapshot().contains(where: { $0.uuid == virtualUUID }) {
             messageCode = .recoveryIncomplete
-            return false
+            return .failed
         }
 
         journal.systemSessionID = DisplayRecoverySession.identifier
@@ -957,9 +1008,9 @@ public final class DisplayTopologyController: @unchecked Sendable {
             try store.save(journal)
         } catch {
             messageCode = .recoveryIncomplete
-            return false
+            return .failed
         }
-        return true
+        return .complete
     }
 
     /// A completed journal is retained until a later helper tick verifies that
@@ -1018,47 +1069,57 @@ public final class DisplayTopologyController: @unchecked Sendable {
         }
     }
 
-    private func restoreDisplay(_ original: DisplayControlDisplay, journal: DisplayRecoveryJournal) -> Bool {
-        guard identityCanCrossSession(original.uuid, journal: journal) else { return false }
+    private func restoreDisplay(_ original: DisplayControlDisplay, journal: DisplayRecoveryJournal) -> DisplayEnableOutcome {
+        guard identityCanCrossSession(original.uuid, journal: journal) else { return .failed }
         let online = driver.displays()
         if let existing = online.first(where: { $0.uuid == original.uuid }) {
-            guard original.isActive else { return true }
-            if existing.isUsable { return true }
+            guard original.isActive else { return .restored }
+            if existing.isUsable { return .restored }
             // Resolve the current numeric ID from the stable UUID.
-            guard driver.setEnabled(existing, enabled: true) else { return false }
+            guard driver.setEnabled(existing, enabled: true) else { return .pending }
             for _ in 0..<20 {
                 Thread.sleep(forTimeInterval: 0.25)
                 if let restored = snapshot().first(where: { $0.uuid == original.uuid }) {
-                    if restored.isUsable { return true }
+                    if restored.isUsable { return .restored }
                 } else if snapshot().contains(where: { $0.displayID == original.displayID && $0.uuid != original.uuid }) {
-                    return false
+                    return .failed
                 }
             }
-            return false
+            return .pending
         }
         if online.contains(where: { $0.displayID == original.displayID && $0.uuid != original.uuid }) {
-            return false
+            return .failed
         }
-        guard original.isActive else { return true }
+        guard original.isActive else { return .restored }
         // A numeric display ID from a previous login may belong to a different
         // device. An absent UUID must wait for reconnection in that session.
-        guard journal.systemSessionID == DisplayRecoverySession.identifier else { return false }
+        guard journal.systemSessionID == DisplayRecoverySession.identifier else { return .failed }
         let configured = driver.setEnabled(original, enabled: true)
-        guard configured else { return false }
+        guard configured else { return .pending }
         for _ in 0..<20 {
             Thread.sleep(forTimeInterval: 0.25)
             if let restored = snapshot().first(where: { $0.uuid == original.uuid }) {
-                return restored.isUsable
+                return restored.isUsable ? .restored : .pending
             }
             if snapshot().contains(where: { $0.displayID == original.displayID && $0.uuid != original.uuid }) {
-                return false
+                return .failed
             }
         }
-        return false
+        return .pending
     }
 
-    private func restoreOriginalMainAndLayout(journal: DisplayRecoveryJournal) -> Bool {
+    private func restoreOriginalMainAndLayout(
+        journal: DisplayRecoveryJournal,
+        deferring deferredUUIDs: Set<String>
+    ) -> Bool {
         let current = driver.displays()
+        if let mainUUID = journal.originalMainDisplayUUID,
+           !current.contains(where: { $0.uuid == mainUUID && $0.isUsable }) {
+            // Layout cannot be verified without the original main display.
+            // Defer it when that display is disconnected; a real restore
+            // failure still keeps the transaction in recoveryRequired.
+            return deferredUUIDs.contains(mainUUID)
+        }
         let usableOriginals = journal.originalDisplays.filter { original in
             identityCanCrossSession(original.uuid, journal: journal) && current.contains { $0.uuid == original.uuid && $0.isUsable }
         }
@@ -1068,6 +1129,8 @@ public final class DisplayTopologyController: @unchecked Sendable {
            let main = current.first(where: { $0.uuid == mainUUID && $0.isUsable }) {
             mainRestored = (main.isMain || driver.setMain(main))
                 && driver.displays().contains { $0.uuid == mainUUID && $0.isMain && $0.isUsable }
+        } else if let mainUUID = journal.originalMainDisplayUUID {
+            mainRestored = deferredUUIDs.contains(mainUUID)
         }
         let layoutRestored = driver.restoreLayout(usableOriginals)
         return mainRestored && layoutRestored
