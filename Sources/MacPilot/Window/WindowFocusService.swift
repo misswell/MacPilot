@@ -36,7 +36,8 @@ enum WindowFocusVerificationPolicy {
         ownProcessID: pid_t,
         frontmostProcessID: pid_t?,
         ownApplicationIsActive: Bool,
-        focusedWindowMatchesTarget: Bool?
+        focusedWindowMatchesTarget: Bool?,
+        targetWindowNumber: CGWindowID? = nil
     ) -> Bool {
         guard frontmostProcessID == targetProcessID else { return false }
         if targetProcessID == ownProcessID {
@@ -44,11 +45,9 @@ enum WindowFocusVerificationPolicy {
             // does not prove its windows came forward, NSApp.isActive does.
             return ownApplicationIsActive
         }
-        // Frontmost is the strong signal. A focused-window probe that
-        // positively names a different window means the raise did not land
-        // even though the application activated. An inconclusive probe (no AX
-        // window element, or the target's AX server lagging) must not block
-        // acceptance.
+        // A WindowServer tile identifies a window even before the AX
+        // inventory is ready. Its PID alone cannot confirm the selection.
+        if targetWindowNumber != nil { return focusedWindowMatchesTarget == true }
         return focusedWindowMatchesTarget != false
     }
 }
@@ -97,6 +96,37 @@ struct WindowFocusTarget: @unchecked Sendable {
             isMinimized: item.isMinimized,
             ownProcessID: ownProcessID
         )
+    }
+
+    /// Fast path for a matching cached AX element. Cold-start tiles and
+    /// stale bindings resolve by number within the owning process only.
+    func externalWindow(
+        number: (AXUIElement) -> CGWindowID? = SwitcherWindowID.read,
+        windows: (pid_t) -> [AXUIElement] = WindowFocusTarget.applicationWindows
+    ) -> AXUIElement? {
+        guard let windowNumber else { return axWindow }
+        let cachedNumber = axWindow.flatMap(number)
+        if cachedNumber == windowNumber { return axWindow }
+        var liveBinding: AXUIElement?
+        for candidate in windows(processID) {
+            if let id = number(candidate) {
+                if id == windowNumber { return candidate }
+            } else if cachedNumber == nil, let axWindow, CFEqual(candidate, axWindow) {
+                // A title/frame binding is usable only while the same
+                // unnumbered AX element still belongs to this application.
+                liveBinding = candidate
+            }
+        }
+        return liveBinding
+    }
+
+    private static func applicationWindows(_ pid: pid_t) -> [AXUIElement] {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success
+        else { return [] }
+        return value as? [AXUIElement] ?? []
     }
 }
 
@@ -184,14 +214,13 @@ struct WindowFocusEnvironmentProbe: Sendable, Equatable {
     var focusedWindowMatchesTarget: Bool?
 
     @MainActor
-    static func read(_ target: WindowFocusTarget) -> WindowFocusEnvironmentProbe {
+    static func read(_ target: WindowFocusTarget) async -> WindowFocusEnvironmentProbe {
         let frontmostProcessID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var focusedWindowMatchesTarget: Bool?
-        if frontmostProcessID == target.processID, let axWindow = target.axWindow {
-            focusedWindowMatchesTarget = Self.focusedWindowMatches(
-                axWindow: axWindow,
-                processID: target.processID
-            )
+        if frontmostProcessID == target.processID, target.processID != target.ownProcessID {
+            focusedWindowMatchesTarget = await Task.detached(priority: .userInitiated) {
+                Self.focusedWindowMatches(target)
+            }.value
         }
         return WindowFocusEnvironmentProbe(
             frontmostProcessID: frontmostProcessID,
@@ -200,10 +229,8 @@ struct WindowFocusEnvironmentProbe: Sendable, Equatable {
         )
     }
 
-    /// Returns nil when the probe cannot name the focused window at all; only
-    /// a positive answer naming a different window counts as a mismatch.
-    private static func focusedWindowMatches(axWindow: AXUIElement, processID: pid_t) -> Bool? {
-        let appElement = AXUIElementCreateApplication(processID)
+    private static func focusedWindowMatches(_ target: WindowFocusTarget) -> Bool? {
+        let appElement = AXUIElementCreateApplication(target.processID)
         AXUIElementSetMessagingTimeout(appElement, 0.1)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(
@@ -211,7 +238,11 @@ struct WindowFocusEnvironmentProbe: Sendable, Equatable {
             kAXFocusedWindowAttribute as CFString,
             &value
         ) == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return CFEqual(value as! AXUIElement, axWindow)
+        let focused = value as! AXUIElement
+        if let expected = target.windowNumber, let actual = SwitcherWindowID.read(focused) {
+            return expected == actual
+        }
+        return target.axWindow.map { CFEqual(focused, $0) }
     }
 }
 
@@ -272,7 +303,7 @@ enum WindowFocusExecutor {
             window.makeKeyAndOrderFront(nil)
             outcome.ownWindowOrderedFront = true
         }
-        applyWindowFocus(target, to: &outcome)
+        applyWindowFocus(target.axWindow, isMinimized: target.isMinimized, to: &outcome)
         return outcome
     }
 
@@ -290,9 +321,9 @@ enum WindowFocusExecutor {
         if application.isHidden {
             outcome.unhidApplication = application.unhide()
         }
-        // .activateAllWindows is what keeps multi-window applications (Chrome,
-        // Electron) from activating without any window coming forward.
-        outcome.activatedApplication = actions.activate(application)
+        // Re-activating an already frontmost app can reorder sibling windows.
+        let window = target.externalWindow()
+        outcome.activatedApplication = (window != nil && application.isActive) || actions.activate(application)
         // A cooperative denial is not a dead end: the raise below only means
         // something once the owning application is frontmost.
         for step in WindowFocusActivationPolicy.steps(
@@ -305,19 +336,20 @@ enum WindowFocusExecutor {
             outcome.activatedThroughAccessibility = step == .accessibilityFrontmost
             break
         }
-        applyWindowFocus(target, to: &outcome)
+        applyWindowFocus(window, isMinimized: target.isMinimized, to: &outcome)
         return outcome
     }
 
     /// The AX half, shared by both executors. AX calls are safe from either
     /// executor as long as they target another process or a main-actor caller.
     private static func applyWindowFocus(
-        _ target: WindowFocusTarget,
+        _ axWindow: AXUIElement?,
+        isMinimized: Bool,
         to outcome: inout WindowFocusAttemptOutcome
     ) {
-        guard let axWindow = target.axWindow else { return }
+        guard let axWindow else { return }
         AXUIElementSetMessagingTimeout(axWindow, 0.1)
-        if target.isMinimized {
+        if isMinimized {
             outcome.restoredWindow = AXUIElementSetAttributeValue(
                 axWindow,
                 kAXMinimizedAttribute as CFString,
@@ -369,12 +401,13 @@ enum WindowFocusService {
         externalAttempt: @escaping @Sendable (WindowFocusTarget) -> WindowFocusAttemptOutcome = {
             WindowFocusExecutor.performExternal($0, actions: .live)
         },
-        environment: @escaping @MainActor (WindowFocusTarget) -> WindowFocusEnvironmentProbe = WindowFocusEnvironmentProbe.read,
+        environment: @escaping @MainActor (WindowFocusTarget) async -> WindowFocusEnvironmentProbe = WindowFocusEnvironmentProbe.read,
         verificationTimeout: Duration = WindowFocusService.verificationTimeout,
         pollInterval: Duration = WindowFocusService.verificationPollInterval,
         retryDelay: (Int) -> Duration = WindowFocusRetryPolicy.delayBeforeAttempt
     ) async -> Bool {
         for attempt in 0..<WindowFocusRetryPolicy.maximumAttempts {
+            guard !Task.isCancelled else { return false }
             if attempt > 0 {
                 try? await Task.sleep(for: retryDelay(attempt))
                 guard !Task.isCancelled else { return false }
@@ -426,19 +459,21 @@ enum WindowFocusService {
     /// immediately — the common case adds no perceptible latency.
     private static func verify(
         _ target: WindowFocusTarget,
-        environment: @MainActor (WindowFocusTarget) -> WindowFocusEnvironmentProbe,
+        environment: @MainActor (WindowFocusTarget) async -> WindowFocusEnvironmentProbe,
         timeout: Duration,
         pollInterval: Duration
     ) async -> Bool {
         let deadline = ContinuousClock.now.advanced(by: timeout)
         while true {
-            let probe = environment(target)
+            let probe = await environment(target)
+            guard !Task.isCancelled else { return false }
             if WindowFocusVerificationPolicy.isVerified(
                 targetProcessID: target.processID,
                 ownProcessID: target.ownProcessID,
                 frontmostProcessID: probe.frontmostProcessID,
                 ownApplicationIsActive: probe.ownApplicationIsActive,
-                focusedWindowMatchesTarget: probe.focusedWindowMatchesTarget
+                focusedWindowMatchesTarget: probe.focusedWindowMatchesTarget,
+                targetWindowNumber: target.windowNumber
             ) {
                 return true
             }

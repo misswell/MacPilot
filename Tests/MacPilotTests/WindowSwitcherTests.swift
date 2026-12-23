@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import MacPilot
@@ -184,6 +185,121 @@ struct WindowSwitcherTests {
             usedWindowIDs: [],
             allowsOffscreenWindow: true
         )?.windowID == record.windowID)
+    }
+
+    @Test func sameTitleChromeWindowsMatchTheRequestedFrameInsteadOfTheFirstRecord() {
+        let normalFrame = CGRect(x: 80, y: 90, width: 1_200, height: 800)
+        let incognitoFrame = CGRect(x: 180, y: 160, width: 1_000, height: 700)
+        let normalRecord = serverRecord(windowID: 301, title: "Google Chrome", frame: normalFrame)
+        let incognitoRecord = serverRecord(windowID: 302, title: "Google Chrome", frame: incognitoFrame, order: 1)
+        let records = [normalRecord, incognitoRecord]
+
+        #expect(WindowSwitcherInventory.matchingRecord(
+            title: "Google Chrome",
+            frame: incognitoFrame,
+            records: records,
+            usedWindowIDs: [],
+            allowsOffscreenWindow: false
+        )?.windowID == incognitoRecord.windowID)
+    }
+
+    @Test func knownWindowNumberWinsWhenTitleAndFrameMatchAnotherRecord() {
+        let frame = CGRect(x: 100, y: 120, width: 900, height: 640)
+        let first = serverRecord(windowID: 401, title: "Google Chrome", frame: frame, order: 0)
+        let second = serverRecord(windowID: 402, title: "Google Chrome", frame: frame, order: 1)
+
+        #expect(WindowSwitcherInventory.matchingRecord(
+            title: second.title,
+            frame: second.frame,
+            records: [first, second],
+            usedWindowIDs: [],
+            allowsOffscreenWindow: false
+        ) == nil, "Identical windows without an ID cannot be paired by list order")
+
+        #expect(WindowSwitcherInventory.matchingRecord(
+            title: second.title,
+            frame: second.frame,
+            windowNumber: second.windowID,
+            records: [first, second],
+            usedWindowIDs: [],
+            allowsOffscreenWindow: false
+        )?.windowID == second.windowID)
+    }
+
+    @Test func knownWindowNumberWinsWhenTitleIsEmpty() {
+        let firstFrame = CGRect(x: 100, y: 120, width: 900, height: 640)
+        let secondFrame = CGRect(x: 200, y: 180, width: 800, height: 600)
+        let first = serverRecord(windowID: 403, title: "", frame: firstFrame, order: 0)
+        let second = serverRecord(windowID: 404, title: "", frame: secondFrame, order: 1)
+
+        #expect(WindowSwitcherInventory.matchingRecord(
+            title: "",
+            frame: firstFrame,
+            windowNumber: second.windowID,
+            records: [first, second],
+            usedWindowIDs: [],
+            allowsOffscreenWindow: false
+        )?.windowID == second.windowID)
+    }
+
+    @Test func unavailableKnownWindowNumberDoesNotBorrowAnotherSameTitleRecord() {
+        let frame = CGRect(x: 100, y: 120, width: 900, height: 640)
+        let fallback = serverRecord(windowID: 501, title: "Google Chrome", frame: frame, order: 0)
+        let used = serverRecord(windowID: 502, title: "Google Chrome", frame: frame, order: 1)
+        let offscreen = serverRecord(
+            windowID: 503,
+            title: "Google Chrome",
+            frame: frame,
+            order: 2,
+            isOnScreen: false
+        )
+        let records = [fallback, used, offscreen]
+
+        #expect(WindowSwitcherInventory.matchingRecord(
+            title: fallback.title,
+            frame: fallback.frame,
+            windowNumber: used.windowID,
+            records: records,
+            usedWindowIDs: [used.windowID],
+            allowsOffscreenWindow: false
+        ) == nil)
+        #expect(WindowSwitcherInventory.matchingRecord(
+            title: fallback.title,
+            frame: fallback.frame,
+            windowNumber: offscreen.windowID,
+            records: records,
+            usedWindowIDs: [],
+            allowsOffscreenWindow: false
+        ) == nil)
+        #expect(WindowSwitcherInventory.matchingRecord(
+            title: fallback.title,
+            frame: fallback.frame,
+            windowNumber: 599,
+            records: records,
+            usedWindowIDs: [],
+            allowsOffscreenWindow: false
+        ) == nil)
+    }
+
+    @Test func allowedMinimizedWindowMatchesKnownWindowNumber() {
+        let frame = CGRect(x: 120, y: 140, width: 900, height: 640)
+        let visible = serverRecord(windowID: 600, title: "DeepSeek Harness", frame: frame, order: 0)
+        let minimized = serverRecord(
+            windowID: 601,
+            title: "DeepSeek Harness",
+            frame: frame,
+            order: 1,
+            isOnScreen: false
+        )
+
+        #expect(WindowSwitcherInventory.matchingRecord(
+            title: minimized.title,
+            frame: minimized.frame,
+            windowNumber: minimized.windowID,
+            records: [visible, minimized],
+            usedWindowIDs: [],
+            allowsOffscreenWindow: true
+        )?.windowID == minimized.windowID)
     }
 
     @Test func newlyOpenedWindowsSortBeforeNeverActivatedOnes() {
@@ -659,5 +775,22 @@ struct WindowSwitcherTests {
             from: Data(#"{"isEnabled":false}"#.utf8)
         )
         #expect(settings.mergeApplicationBundleIdentifiers.isEmpty)
+    }
+
+    private func serverRecord(
+        windowID: CGWindowID,
+        title: String,
+        frame: CGRect,
+        order: Int = 0,
+        isOnScreen: Bool = true
+    ) -> WindowSwitcherServerRecord {
+        WindowSwitcherServerRecord(
+            windowID: windowID,
+            processID: 4242,
+            title: title,
+            frame: frame,
+            order: order,
+            isOnScreen: isOnScreen
+        )
     }
 }

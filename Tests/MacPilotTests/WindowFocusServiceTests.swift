@@ -55,6 +55,60 @@ private final class WindowFocusActivationProbe: @unchecked Sendable {
 }
 
 struct WindowFocusServiceTests {
+    @Test func missingOrMismatchedAXBindingResolvesOnlyTheSelectedWindowNumber() {
+        // Local stand-ins only. The injected closures never send AX messages.
+        let normal = AXUIElementCreateApplication(1001)
+        let incognito = AXUIElementCreateApplication(1002)
+        func number(_ element: AXUIElement) -> CGWindowID? {
+            CFEqual(element, normal) ? 301 : 302
+        }
+        for cached in [nil, normal] {
+            let target = WindowFocusTarget(
+                processID: 4242, axWindow: cached, windowNumber: 302, isMinimized: false, ownProcessID: 4243
+            )
+            let resolved = target.externalWindow(number: number) { pid in
+                #expect(pid == 4242)
+                return [normal, incognito]
+            }
+            #expect(resolved.map(number) == 302)
+            #expect(target.externalWindow(number: number, windows: { _ in [normal] }) == nil)
+            let recovered = target.externalWindow(
+                number: { CFEqual($0, normal) ? nil : 302 },
+                windows: { _ in [incognito] }
+            )
+            #expect(recovered.map(number) == 302)
+        }
+    }
+
+    @Test @MainActor func numberedChromeTileWaitsForItsWindowEvenWhenChromeIsFrontmost() async {
+        let probe = WindowFocusAttemptProbe()
+        let target = WindowFocusTarget(
+            processID: 4242, axWindow: nil, windowNumber: 302, isMinimized: false, ownProcessID: 4243
+        )
+        let verified = await WindowFocusService.focus(
+            target,
+            externalAttempt: { _ in
+                probe.record()
+                return WindowFocusAttemptOutcome()
+            },
+            environment: { target in
+                // First only Chrome is known, then its ordinary window,
+                // finally the selected incognito window.
+                let matches: [Bool?] = [nil, false, true]
+                return WindowFocusEnvironmentProbe(
+                    frontmostProcessID: target.processID,
+                    ownApplicationIsActive: false,
+                    focusedWindowMatchesTarget: matches[probe.attemptCount - 1]
+                )
+            },
+            verificationTimeout: .zero,
+            pollInterval: .zero,
+            retryDelay: { _ in .zero }
+        )
+        #expect(verified)
+        #expect(probe.attemptCount == 3)
+    }
+
     @Test @MainActor func externalWindowFocusRunsOffMainActor() async {
         let probe = WindowFocusThreadProbe()
         let ownProcessID = ProcessInfo.processInfo.processIdentifier

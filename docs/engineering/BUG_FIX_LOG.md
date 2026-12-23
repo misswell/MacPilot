@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-23：切换器选中 Chrome 无痕窗口却打开普通窗口（待发布，待实机验收）
+
+同名或重叠窗口按枚举顺序配错缩略图，冷启动还可能只确认应用已激活 → 优先按系统窗口编号绑定、找回和核验目标，已知编号不得借用同进程窗口，保留当前空间与最小化筛选 → `WindowSwitcherTests`、`WindowSwitcherFirstPressTests`、`WindowFocusServiceTests`。
+
 ## 2026-12-19：解除屏幕控制被已断开的屏幕卡住（待随 v1.2.5-beta.8 发布，待实机验收）
 
 外接屏被本功能停用后拔掉 → 恢复状态机把“断开待恢复”误当成“仍持有控制”，`recoveryRequired` 每秒重试却永不结束，手动「解除屏幕控制」无效 → 显式解除与紧急恢复立即释放控制（`state=idle`），持久保留 `manualOverride` 和待恢复 journal；断开屏幕重连后由助手自动恢复并清除记录，自动租约失败仍保持 `recoveryRequired` → `explicitReleaseKeepsDisconnectedDisplayRecoveryPendingUntilReconnect`、`display-recovery` 回归套件。

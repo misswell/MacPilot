@@ -16,12 +16,36 @@ struct WindowSwitcherServerScan {
     let signature: Int
 }
 
+/// Chrome can omit AXWindowNumber even for two completely overlapping
+/// windows. Resolve the optional system bridge once, without hard-linking it.
+enum SwitcherWindowID {
+    private typealias GetWindow = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    private static let getWindow: GetWindow? = {
+        guard let handle = dlopen(nil, RTLD_LAZY),
+              let symbol = dlsym(handle, "_AXUIElementGetWindow") else { return nil }
+        return unsafeBitCast(symbol, to: GetWindow.self)
+    }()
+
+    static func read(_ element: AXUIElement) -> CGWindowID? {
+        if let id = systemNumber(element) { return id }
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, "AXWindowNumber" as CFString, &value) == .success,
+              let number = value as? NSNumber else { return nil }
+        return CGWindowID.identifiable(number.intValue)
+    }
+
+    static func systemNumber(_ element: AXUIElement) -> CGWindowID? {
+        var id = kCGNullWindowID
+        guard getWindow?(element, &id) == .success, id != kCGNullWindowID else { return nil }
+        return id
+    }
+}
+
 private struct WindowSwitcherAXAttributes {
     let role: String?
     let title: String
     let isMinimized: Bool
     let frame: CGRect?
-    /// Stable window number (kAXWindowNumberAttribute); nil when unavailable.
     let windowNumber: CGWindowID?
 }
 
@@ -65,11 +89,15 @@ enum WindowSwitcherInventory {
                 &windowsValue
             )
             let axWindows = axResult == .success ? (windowsValue as? [AXUIElement] ?? []) : []
-            var usedWindowIDs = Set<CGWindowID>()
+            var usedWindowIDs = excludedWindowIDs
             var appItems: [WindowSwitcherItem] = []
 
+            // A window without a number must never consume a numbered
+            // sibling's record just because AX returned it first.
+            let windows = axWindows.map { windowAttributes(of: $0) }
+            let reserved = Set(windows.compactMap(\.windowNumber))
             for (index, axWindow) in axWindows.enumerated() {
-                let attributes = windowAttributes(of: axWindow)
+                let attributes = windows[index]
                 guard attributes.role == kAXWindowRole as String else { continue }
                 // 跳过排除窗口（如切换器自身的面板），避免把自身显示出来。
                 if let windowNumber = attributes.windowNumber, excludedWindowIDs.contains(windowNumber) { continue }
@@ -85,8 +113,9 @@ enum WindowSwitcherInventory {
                 let record = matchingRecord(
                     title: title,
                     frame: frame,
+                    windowNumber: attributes.windowNumber,
                     records: records,
-                    usedWindowIDs: usedWindowIDs,
+                    usedWindowIDs: attributes.windowNumber == nil ? usedWindowIDs.union(reserved) : usedWindowIDs,
                     allowsOffscreenWindow: allowsOffscreenWindow
                 )
                 if let record { usedWindowIDs.insert(record.windowID) }
@@ -124,6 +153,7 @@ enum WindowSwitcherInventory {
             if appItems.isEmpty {
                 let allowHiddenFallback = application.isHidden && settings.includeHiddenApplications
                 for (index, record) in records.enumerated() where record.isOnScreen || allowHiddenFallback {
+                    guard !excludedWindowIDs.contains(record.windowID) else { continue }
                     appItems.append(makeItem(
                         application: application,
                         axWindow: nil,
@@ -253,6 +283,7 @@ enum WindowSwitcherInventory {
     static func matchingRecord(
         title: String,
         frame: CGRect?,
+        windowNumber: CGWindowID? = nil,
         records: [WindowSwitcherServerRecord],
         usedWindowIDs: Set<CGWindowID>,
         allowsOffscreenWindow: Bool
@@ -263,13 +294,25 @@ enum WindowSwitcherInventory {
         let available = records.filter {
             ($0.isOnScreen || allowsOffscreenWindow) && !usedWindowIDs.contains($0.windowID)
         }
-        if !title.isEmpty, let exact = available.first(where: { $0.title == title }) { return exact }
+        if let windowNumber {
+            // A stale, excluded or off-Space ID is never another window.
+            return available.first { $0.windowID == windowNumber }
+        }
+        let named = title.isEmpty ? [] : available.filter { $0.title == title }
+        if named.count == 1 { return named[0] }
+        let candidates = named.isEmpty ? available : named
         guard let frame else { return nil }
         guard let index = WindowSwitcherWindowMatching.matchingFrameIndex(
             windowFrame: frame,
-            candidateFrames: available.map(\.frame)
+            candidateFrames: candidates.map(\.frame)
         ) else { return nil }
-        return available[index]
+        // Same geometry and no distinguishing title or number: keep the
+        // server-only fallback instead of wiring a preview to a guessed AX window.
+        let match = candidates[index]
+        guard !candidates.contains(where: {
+            $0.windowID != match.windowID && $0.frame == match.frame
+        }) else { return nil }
+        return match
     }
 
     private static func windowAttributes(of element: AXUIElement) -> WindowSwitcherAXAttributes {
@@ -292,6 +335,7 @@ enum WindowSwitcherInventory {
                 isMinimized: (values[2] as? NSNumber)?.boolValue ?? false,
                 frame: position.flatMap { position in size.map { CGRect(origin: position, size: $0) } },
                 windowNumber: (values[5] as? NSNumber).flatMap { CGWindowID.identifiable($0.intValue) }
+                    ?? SwitcherWindowID.systemNumber(element)
             )
         }
         return WindowSwitcherAXAttributes(
@@ -299,14 +343,8 @@ enum WindowSwitcherInventory {
             title: stringAttribute(kAXTitleAttribute, from: element) ?? "",
             isMinimized: boolAttribute(kAXMinimizedAttribute, from: element),
             frame: frame(of: element),
-            windowNumber: intAttribute("AXWindowNumber", from: element).flatMap { CGWindowID.identifiable($0) }
+            windowNumber: SwitcherWindowID.read(element)
         )
-    }
-
-    private static func intAttribute(_ attribute: String, from element: AXUIElement) -> Int? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
-        return (value as? NSNumber)?.intValue
     }
 
     private static func stringAttribute(_ attribute: String, from element: AXUIElement) -> String? {
