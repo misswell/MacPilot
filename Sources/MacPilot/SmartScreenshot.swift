@@ -3,6 +3,7 @@ import AVKit
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import Combine
 import CoreGraphics
 import CoreImage
 import Darwin
@@ -432,6 +433,17 @@ struct SmartCaptureSelectionState: Equatable, Sendable {
 }
 
 enum SmartCaptureClipboard {
+    @MainActor private static let copies = PassthroughSubject<(board: NSPasteboard.Name, url: URL), Never>()
+
+    /// Deliver synchronously, before another capture can reuse the cache URL.
+    @MainActor
+    static func observeCopies(on pasteboard: NSPasteboard, receive: @escaping (URL) -> Void) -> AnyCancellable {
+        let name = pasteboard.name
+        return copies.sink { copy in
+            if copy.board == name { receive(copy.url) }
+        }
+    }
+
     /// Put a file-backed, lazy image provider on the pasteboard.
     ///
     /// The caller is expected to have written the capture bytes once already;
@@ -494,8 +506,8 @@ enum SmartCaptureClipboard {
             return false
         }
 
-        // ClipboardMonitor recognizes this marker and will not re-ingest
-        // MacPilot's own screenshot copy as a new history entry.
+        // History receives the original file after a successful write. Polling
+        // must not fetch the lazy PNG or record the same copy a second time.
         item.setString("", forType: .fromMacPilot)
 
         pasteboard.clearContents()
@@ -524,6 +536,7 @@ enum SmartCaptureClipboard {
             changeCount: pasteboard.changeCount,
             providedTypes: [.png]
         )
+        copies.send((board: pasteboard.name, url: imageURL))
         return true
     }
 
@@ -663,10 +676,12 @@ private final class FileBackedClipboardImageProvider: NSObject, NSPasteboardItem
         if sourceURL.pathExtension.caseInsensitiveCompare("png") == .orderedSame {
             return try? Data(contentsOf: sourceURL, options: .mappedIfSafe)
         }
-        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return nil
-        }
+        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil) else { return nil }
+        return Self.pngData(from: source)
+    }
+
+    static func pngData(from source: CGImageSource) -> Data? {
+        guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(
             data,
@@ -677,6 +692,22 @@ private final class FileBackedClipboardImageProvider: NSObject, NSPasteboardItem
         CGImageDestinationAddImage(destination, image, nil)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return data as Data
+    }
+}
+
+/// The pasteboard item owns the encoded bytes, so clearing history cannot
+/// break a later paste and the provider does not need to retain a second copy.
+final class HistoryClipboardPNGProvider: NSObject, NSPasteboardItemDataProvider {
+    func pasteboard(
+        _ pasteboard: NSPasteboard?,
+        item: NSPasteboardItem,
+        provideDataForType type: NSPasteboard.PasteboardType
+    ) {
+        guard type == .png,
+              let bytes = item.data(forType: .heic) ?? item.data(forType: .jpeg),
+              let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+              let png = FileBackedClipboardImageProvider.pngData(from: source) else { return }
+        item.setData(png, forType: .png)
     }
 }
 

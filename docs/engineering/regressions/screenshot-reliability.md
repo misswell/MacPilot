@@ -22,6 +22,7 @@
 - 每次复制向 `ClipboardArtifactLeaseManager` 记录一条与 `NSPasteboard.changeCount` 绑定的 lease；旧一代变更计数自动释放。
 - 延迟粘贴依赖这份文件：只要 pasteboard lease 或命名 consumer（标注编辑器、保存流程）仍持有 URL，临时文件不得回收。
 - 显式用户删除不受 lease 阻止，但自动清理必须查询 lease。
+- 截图写入成功后立即向同一粘贴板的活动历史监听器交付一次。保留 `.fromMacPilot` 以阻止轮询重复采集和历史回放自录。历史文件独立于截图缓存及其 lease，缓存覆盖或过期后仍可粘贴。关闭历史功能时取消订阅。
 
 ## 窗口与显示器解析
 

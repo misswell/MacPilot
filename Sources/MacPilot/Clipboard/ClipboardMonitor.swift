@@ -8,6 +8,7 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import Combine
 import CoreGraphics
 import OSLog
 
@@ -24,6 +25,8 @@ final class ClipboardMonitor {
     private let pasteboard: NSPasteboard
     private let pasteAction: @MainActor () -> Void
     private let pollingTask = BackgroundTask()
+    private var screenshotObservation: AnyCancellable?
+    var observerCount: Int { screenshotObservation == nil ? 0 : 1 }
     var isRunning: Bool { pollingTask.isRunning }
 
     /// 打开面板期间暂停记录（避免粘贴自身被再次记录）。
@@ -60,12 +63,25 @@ final class ClipboardMonitor {
     }
 
     func start() {
+        guard !isRunning else { return }
+        screenshotObservation = SmartCaptureClipboard.observeCopies(on: pasteboard) { [weak self] url in
+            guard let self, !self.isSuspended, let onNewCopyHook = self.onNewCopyHook else { return }
+            let id = UUID()
+            guard let content = ClipboardContentStore.importScreenshot(from: url, itemID: id) else {
+                Self.logger.error("Could not preserve screenshot in clipboard history")
+                return
+            }
+            var item = ClipboardItem(id: id, contents: [content])
+            item.application = Bundle.main.bundleIdentifier
+            onNewCopyHook(item)
+        }
         pollingTask.start(interval: .seconds(Self.pollingInterval)) { [weak self] in
             self?.checkForChangesInPasteboard()
         }
     }
 
     func stop() {
+        screenshotObservation = nil
         pollingTask.stop()
     }
 
@@ -83,6 +99,22 @@ final class ClipboardMonitor {
     /// 把历史条目写回系统剪贴板。
     func copy(_ item: ClipboardItem) {
         pasteboard.clearContents()
+
+        // A screenshot can be stored as HEIC/JPEG even though the original
+        // paste offered PNG. Keep the native bytes and offer PNG on demand.
+        if item.contents.count == 1, let content = item.contents.first,
+           [NSPasteboard.PasteboardType.heic, .jpeg].contains(NSPasteboard.PasteboardType(content.type)),
+           let bytes = item.resolvedData(for: content) {
+            let image = NSPasteboardItem()
+            image.setData(bytes, forType: NSPasteboard.PasteboardType(content.type))
+            image.setDataProvider(HistoryClipboardPNGProvider(), forTypes: [.png])
+            image.setString("", forType: .fromMacPilot)
+            image.setString(item.application ?? "", forType: .source)
+            if pasteboard.writeObjects([image]) {
+                checkForChangesInPasteboard()
+                return
+            }
+        }
 
         for content in item.contents where content.type != NSPasteboard.PasteboardType.fileURL.rawValue {
             guard let value = item.resolvedData(for: content) else { continue }

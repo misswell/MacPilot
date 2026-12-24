@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 
 /// 剪切板内容文件的磁盘存储。
 ///
@@ -35,6 +36,26 @@ enum ClipboardContentStore {
 
     static func read(file: String) -> Data? {
         try? Data(contentsOf: fileURL(for: file))
+    }
+
+    /// Keep the encoded image independently of the screenshot cache and its
+    /// pasteboard lease. Copying the file avoids decoding or re-encoding it.
+    static func importScreenshot(from url: URL, itemID: UUID) -> ClipboardContent? {
+        let source = url.resolvingSymlinksInPath()
+        guard let image = CGImageSourceCreateWithURL(source as CFURL, nil),
+              let type = CGImageSourceGetType(image).map({ $0 as String }),
+              ClipboardItem.imageTypeRawValues.contains(type),
+              let size = try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size > 0 else { return nil }
+        let name = "\(itemID.uuidString)-0.bin"
+        let destination = fileURL(for: name)
+        do {
+            try FileManager.default.copyItem(at: source, to: destination)
+            return ClipboardContent(type: type, file: name, size: size)
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            return nil
+        }
     }
 
     static func fileURL(for file: String) -> URL {

@@ -1,10 +1,117 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 @testable import MacPilot
 
 struct ScreenCaptureClipboardRegressionTests {
+    @Test @MainActor func screenshotCopiesReachHistoryImmediatelyAndSurviveCacheReplacement() throws {
+        let directory = ClipboardContentStoreIsolation.isolate()
+        defer { ClipboardContentStoreIsolation.restore(directory) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let cache = directory.appendingPathComponent("LastScreenCapture.png")
+        let storage = directory.appendingPathComponent("history.json")
+        let monitor = ClipboardMonitor(pasteboard: board, pasteAction: { Issue.record("Unexpected paste") })
+        let model = ClipboardModel(historyStorageURL: storage, monitor: monitor)
+        defer { model.shutdown() }
+        monitor.start()
+        #expect(model.diagnosticObserverCount == 1)
+        let blue = try makeImage(width: 20, height: 10, color: NSColor.blue.cgColor)
+        #expect(SmartCaptureClipboard.copy(image: blue, to: board, cacheURL: cache))
+        let bytes = try #require(board.data(forType: .png))
+        let first = try #require(model.history.items.first)
+        #expect(first.isImage)
+        #expect(first.contents.first?.isExternal == true)
+        #expect(first.imageData == bytes)
+        monitor.checkForChangesInPasteboard()
+        #expect(model.history.items.first?.numberOfCopies == 1)
+
+        let red = try makeImage(width: 20, height: 10, color: NSColor.red.cgColor)
+        #expect(SmartCaptureClipboard.copy(image: red, to: board, cacheURL: cache))
+        #expect(model.history.items.count == 2)
+        #expect(model.history.items.first?.imageData == board.data(forType: .png))
+        monitor.copy(first)
+        #expect(board.data(forType: .png) == bytes)
+        #expect(model.history.items.count == 2)
+        #expect(model.history.allItems.first(where: { $0.id == first.id })?.numberOfCopies == 1)
+        try FileManager.default.removeItem(at: cache)
+        model.history.flush()
+        let reloaded = ClipboardHistory(storageURL: storage)
+        #expect(reloaded.items.count == 2)
+        #expect(reloaded.items.first(where: { $0.id == first.id })?.imageData == bytes)
+        model.shutdown()
+        #expect(model.diagnosticObserverCount == 0)
+    }
+
+    @Test(arguments: [ScreenCaptureImageFormat.jpeg, .heic])
+    @MainActor func historyKeepsEncodedBytesAndReplaysPNG(format: ScreenCaptureImageFormat) throws {
+        let directory = ClipboardContentStoreIsolation.isolate()
+        defer { ClipboardContentStoreIsolation.restore(directory) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let monitor = ClipboardMonitor(pasteboard: board)
+        var received: ClipboardItem?
+        monitor.onNewCopy { received = $0 }
+        monitor.start()
+        defer { monitor.stop() }
+        let image = try makeImage(width: 64, height: 64, color: NSColor.red.cgColor)
+        let source = directory.appendingPathComponent("shot.\(format.fileExtension)")
+        let destination = try #require(CGImageDestinationCreateWithURL(
+            source as CFURL, format.utType.identifier as CFString, 1, nil
+        ))
+        CGImageDestinationAddImage(destination, image, nil)
+        try #require(CGImageDestinationFinalize(destination))
+        let bytes = try Data(contentsOf: source)
+        #expect(SmartCaptureClipboard.copy(imageURL: source, to: board))
+        let item = try #require(received)
+        #expect(item.contents.first?.type == format.utType.identifier)
+        #expect(item.imageData == bytes)
+        #expect(item.thumbnailImage != nil)
+        let originalPNG = try #require(board.data(forType: .png))
+        try FileManager.default.removeItem(at: source)
+        received = nil
+        monitor.copy(item)
+        ClipboardContentStore.delete(itemID: item.id)
+        #expect(board.data(forType: .png) == originalPNG)
+        #expect(board.data(forType: NSPasteboard.PasteboardType(format.utType.identifier)) == bytes)
+        #expect(received == nil)
+    }
+
+    @Test @MainActor func screenshotHistoryOnlyObservesSuccessfulCopiesWhileRunningOnItsBoard() throws {
+        let directory = ClipboardContentStoreIsolation.isolate()
+        defer { ClipboardContentStoreIsolation.restore(directory) }
+        let board = NSPasteboard.withUniqueName()
+        let other = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); other.releaseGlobally() }
+        let cache = directory.appendingPathComponent("shot.png")
+        let monitor = ClipboardMonitor(pasteboard: board)
+        var received = [ClipboardItem]()
+        monitor.onNewCopy { received.append($0) }
+        defer { monitor.stop() }
+        let image = try makeImage(width: 4, height: 5, color: NSColor.blue.cgColor)
+        #expect(SmartCaptureClipboard.copy(image: image, to: board, cacheURL: cache))
+        monitor.start()
+        monitor.start()
+        monitor.isSuspended = true
+        #expect(SmartCaptureClipboard.copy(imageURL: cache, to: board))
+        monitor.isSuspended = false
+        #expect(!SmartCaptureClipboard.copy(imageURL: directory.appendingPathComponent("missing.png"), to: board))
+        #expect(SmartCaptureClipboard.copy(imageURL: cache, to: other))
+        monitor.checkForChangesInPasteboard()
+        #expect(received.isEmpty)
+        #expect(SmartCaptureClipboard.copy(imageURL: cache, to: board))
+        #expect(received.count == 1)
+        monitor.stop()
+        #expect(SmartCaptureClipboard.copy(imageURL: cache, to: board))
+        #expect(received.count == 1)
+        monitor.start()
+        #expect(SmartCaptureClipboard.copy(imageURL: cache, to: board))
+        #expect(received.count == 2)
+    }
+
     private func makeImage(width: Int, height: Int, color: CGColor) throws -> CGImage {
         let context = try #require(CGContext(
             data: nil,

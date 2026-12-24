@@ -75,7 +75,7 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
     private let monitor: ClipboardMonitor
     private let retentionTask = BackgroundTask()
     var diagnosticTaskCount: Int { (monitor.isRunning ? 1 : 0) + (retentionTask.isRunning ? 1 : 0) }
-    var diagnosticObserverCount: Int { 0 }
+    var diagnosticObserverCount: Int { monitor.observerCount }
     private lazy var hotKeyCenter = ClipboardHotKeyCenter()
 
     var persist: (() -> Void)?
