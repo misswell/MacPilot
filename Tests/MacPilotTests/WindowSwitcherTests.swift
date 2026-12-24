@@ -23,6 +23,54 @@ struct WindowSwitcherTests {
         #expect(WindowSwitcherSelection.initialIndex(count: 0, currentIndex: nil, reverse: false) == nil)
     }
 
+    @Test func quickOptionTabKeepsThePreviousWindowWhenThePointerCrossesAnotherTile() throws {
+        let start = ContinuousClock.now
+        var hover = WindowSwitcherHoverGate(at: .zero, manual: false, now: start)
+        let windows = (1...10).map { "window-\($0)" }
+        var selection = try #require(WindowSwitcherSelection.initialIndex(
+            count: windows.count, currentIndex: 0, reverse: false
+        ))
+        if hover.allowsSelection(at: CGPoint(x: 40, y: 10), now: start + .milliseconds(60)) {
+            selection = 9
+        }
+        let committed = WindowSwitcherRecentWindowIDs.afterCommittedSelection(
+            recentIDs: windows, windowID: windows[selection]
+        )
+        #expect(Array(committed.prefix(2)) == ["window-2", "window-1"])
+    }
+
+    @Test func heldOptionAllowsDeliberateMovementButNotLayoutCallbacksOrEarlierDrift() {
+        let start = ContinuousClock.now
+        var hover = WindowSwitcherHoverGate(at: .zero, manual: false, now: start)
+        let crossed = CGPoint(x: 100, y: 120)
+        let earlyMovement = hover.allowsSelection(at: crossed, now: start + .milliseconds(100))
+        #expect(!earlyMovement)
+        let stationaryPointer = hover.allowsSelection(at: crossed, now: start + .milliseconds(300))
+        #expect(!stationaryPointer)
+        let smallMovement = hover.allowsSelection(at: CGPoint(x: 110, y: 120), now: start + .milliseconds(310))
+        #expect(!smallMovement)
+        let next = CGPoint(x: 124, y: 120)
+        let deliberateMovement = hover.allowsSelection(at: next, now: start + .milliseconds(320))
+        #expect(deliberateMovement)
+        let layoutCallback = hover.allowsSelection(at: next, now: start + .milliseconds(330))
+        #expect(!layoutCallback)
+        let continuedMovement = hover.allowsSelection(at: CGPoint(x: 125, y: 120), now: start + .milliseconds(340))
+        #expect(continuedMovement)
+    }
+
+    @Test func mouseSwitcherAllowsImmediateMovementAndTabTakesBackSelection() {
+        let start = ContinuousClock.now
+        var hover = WindowSwitcherHoverGate(at: .zero, manual: true, now: start)
+        let moved = CGPoint(x: 30, y: 0)
+        let stationaryAtOpen = hover.allowsSelection(at: .zero, now: start)
+        #expect(!stationaryAtOpen)
+        let manualMovement = hover.allowsSelection(at: moved, now: start + .milliseconds(10))
+        #expect(manualMovement)
+        hover = WindowSwitcherHoverGate(at: moved, manual: false, now: start + .milliseconds(20))
+        let movementAfterTab = hover.allowsSelection(at: .zero, now: start + .milliseconds(80))
+        #expect(!movementAfterTab)
+    }
+
     @Test func cyclingWrapsInBothDirections() {
         #expect(WindowSwitcherSelection.cycledIndex(current: 3, count: 4, offset: 1) == 0)
         #expect(WindowSwitcherSelection.cycledIndex(current: 0, count: 4, offset: -1) == 3)

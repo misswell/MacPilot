@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-24：快速 ⌥Tab 往返时跳到无关窗口（待发布，待实机验收）
+
+仅按指针位移解锁悬停，快速切换也能从第 2 格跳到第 10 格 → 每次键盘选择后保护 250 毫秒，松开 Option 同步关闭悬停，保留主动移动和点击 → `WindowSwitcherTests.quickOptionTabKeepsThePreviousWindowWhenThePointerCrossesAnotherTile`。
+
 ## 2026-12-24：剪贴板整行预览与图片文字识别（待发布，待实机验收）
 
 短文本行的留白缺少整行命中区域，重复进入还会重启计时 → 整行连续悬停 0.7 秒展开，图片按需本地识别，切换或关闭丢弃旧结果 → `ClipboardPreviewTests`。

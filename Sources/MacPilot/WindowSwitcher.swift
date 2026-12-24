@@ -130,6 +130,37 @@ enum WindowSwitcherThumbnailTaskPolicy {
     }
 }
 
+/// A quick Option-Tab belongs to the keyboard even if the pointer is
+/// travelling across the grid when it appears. Clicks bypass this gate.
+struct WindowSwitcherHoverGate {
+    private static let movementThreshold: CGFloat = 24
+    private let hoverStart: ContinuousClock.Instant
+    private var anchor: CGPoint
+    private var tracking = false
+
+    init(at location: CGPoint, manual: Bool, now: ContinuousClock.Instant = .now) {
+        anchor = location
+        hoverStart = manual ? now : now + .milliseconds(250)
+    }
+
+    mutating func allowsSelection(at location: CGPoint, now: ContinuousClock.Instant = .now) -> Bool {
+        guard now >= hoverStart else {
+            // Movement during the shortcut must not unlock a later layout
+            // callback under a stationary pointer.
+            anchor = location
+            return false
+        }
+        guard location != anchor else { return false }
+        let dx = location.x - anchor.x
+        let dy = location.y - anchor.y
+        let threshold = Self.movementThreshold
+        guard tracking || dx * dx + dy * dy >= threshold * threshold else { return false }
+        tracking = true
+        anchor = location
+        return true
+    }
+}
+
 enum WindowSwitcherSelection {
     static func initialIndex(count: Int, currentIndex: Int?, reverse: Bool) -> Int? {
         guard count > 0 else { return nil }
@@ -1215,7 +1246,6 @@ final class WindowSwitcherModel: ObservableObject, ManagedFeature, FeatureResour
     private static let selectedThumbnailRefreshDebounce = Duration.milliseconds(100)
     private static let thumbnailCaptureQueue = WindowSwitcherPreviewCaptureQueue()
     private static let selectedThumbnailCaptureQueue = WindowSwitcherPreviewCaptureQueue()
-    private static let mouseSelectionDistanceThreshold: CGFloat = 24
     private static let performanceLogger = Logger(
         subsystem: "com.misswell.macpilot",
         category: "WindowSwitcherPerformance"
@@ -1298,8 +1328,7 @@ final class WindowSwitcherModel: ObservableObject, ManagedFeature, FeatureResour
     private var panelIdleTask: Task<Void, Never>?
     private var memoryPressureToken: UUID?
     private var panelController: WindowSwitcherPanelController?
-    private var mouseSelectionEnabled = true
-    private var mouseSelectionAnchor: CGPoint?
+    private var hoverGate: WindowSwitcherHoverGate?
     private var previousSnapshotWindowIDs: Set<String> = []
     private var activationCandidate: NSRunningApplication?
     private var activationConfirmTask: Task<Void, Never>?
@@ -1634,8 +1663,7 @@ final class WindowSwitcherModel: ObservableObject, ManagedFeature, FeatureResour
     }
 
     func handleHover(itemID: String) {
-        unlockMouseSelectionIfMoved()
-        guard mouseSelectionEnabled else { return }
+        guard hoverGate?.allowsSelection(at: NSEvent.mouseLocation) == true else { return }
         select(itemID: itemID)
     }
 
@@ -1847,7 +1875,7 @@ final class WindowSwitcherModel: ObservableObject, ManagedFeature, FeatureResour
         isManualSession = session.manual
         isShowingWindowServerFallback = windowServerFallback
         isShowing = true
-        resetMouseSelectionLock()
+        hoverGate = WindowSwitcherHoverGate(at: NSEvent.mouseLocation, manual: session.manual)
         panelController = panelController ?? WindowSwitcherPanelController(model: self)
         panelIdleTask?.cancel()
         panelController?.show()
@@ -1870,7 +1898,8 @@ final class WindowSwitcherModel: ObservableObject, ManagedFeature, FeatureResour
     }
 
     private func cycleSelection(reverse: Bool) {
-        guard !windows.isEmpty else { return }
+        guard !windows.isEmpty, shortcutCommitTask == nil else { return }
+        hoverGate = WindowSwitcherHoverGate(at: NSEvent.mouseLocation, manual: false)
         let next: Int
         if let current = selectedIndex {
             guard let cycled = WindowSwitcherSelection.cycledIndex(
@@ -1917,8 +1946,7 @@ final class WindowSwitcherModel: ObservableObject, ManagedFeature, FeatureResour
         let selected = selectedIndex.flatMap { windows.indices.contains($0) ? windows[$0] : nil }
         isShowing = false
         isManualSession = false
-        mouseSelectionEnabled = true
-        mouseSelectionAnchor = nil
+        hoverGate = nil
         panelController?.hide()
         // A cancelled Task cannot interrupt a CoreGraphics capture already in
         // progress, but it prevents the remaining WindowServer captures from
@@ -1955,6 +1983,9 @@ final class WindowSwitcherModel: ObservableObject, ManagedFeature, FeatureResour
         // CGEvent tap callback. Returning promptly keeps other keyboard and
         // scroll taps from hitting macOS's timeout watchdog.
         guard shortcutCommitTask == nil else { return }
+        // Freeze hover synchronously when Option is released, before the
+        // main actor gets a chance to process queued pointer events.
+        hoverGate = nil
         shortcutCommitTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled, self.isShowing else { return }
             self.finishSession(commit: true)
@@ -1965,28 +1996,6 @@ final class WindowSwitcherModel: ObservableObject, ManagedFeature, FeatureResour
         pendingSessionLifecycle.cancel()
         isShowingWindowServerFallback = false
         tabIsDown = false
-    }
-
-    private func resetMouseSelectionLock() {
-        mouseSelectionEnabled = false
-        mouseSelectionAnchor = NSEvent.mouseLocation
-    }
-
-    private func unlockMouseSelectionIfMoved() {
-        guard !mouseSelectionEnabled else { return }
-        guard let anchor = mouseSelectionAnchor else {
-            mouseSelectionEnabled = true
-            mouseSelectionAnchor = nil
-            return
-        }
-        let mouse = NSEvent.mouseLocation
-        let deltaX = mouse.x - anchor.x
-        let deltaY = mouse.y - anchor.y
-        let threshold = Self.mouseSelectionDistanceThreshold
-        if (deltaX * deltaX + deltaY * deltaY) >= threshold * threshold {
-            mouseSelectionEnabled = true
-            mouseSelectionAnchor = nil
-        }
     }
 
     private func scheduleFocus(_ item: WindowSwitcherItem) {
