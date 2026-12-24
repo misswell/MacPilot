@@ -72,7 +72,7 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
     }
     /// 悬停详情列的状态机。视图通过本模型观察它（见 `observations`）。
     let preview = ClipboardPreviewController()
-    private let monitor = ClipboardMonitor()
+    private let monitor: ClipboardMonitor
     private let retentionTask = BackgroundTask()
     var diagnosticTaskCount: Int { (monitor.isRunning ? 1 : 0) + (retentionTask.isRunning ? 1 : 0) }
     var diagnosticObserverCount: Int { 0 }
@@ -84,8 +84,9 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
     private var observations: [AnyCancellable] = []
     private var historyObservation: AnyCancellable?
 
-    init(historyStorageURL: URL? = nil) {
+    init(historyStorageURL: URL? = nil, monitor: ClipboardMonitor = ClipboardMonitor()) {
         self.historyStorageURL = historyStorageURL
+        self.monitor = monitor
         // The history JSON and image references are loaded on first use, not
         // every time a menu-bar process launches with Clipboard disabled.
         observations = [preview.objectWillChange.sink { [weak self] _ in
@@ -283,17 +284,19 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
 
     func performAction(on item: ClipboardItem, modifierFlags: NSEvent.ModifierFlags) {
         let action = ClipboardAction(modifierFlags: modifierFlags, pasteByDefault: settings.pasteByDefault)
+        performAction(on: item, action: action)
+    }
+
+    func performAction(on item: ClipboardItem, action: ClipboardAction) {
         switch action {
-        case .copy:
+        case .copy, .paste:
             closePanel()
             monitor.copy(item)
-        case .paste:
-            closePanel()
-            monitor.copy(item)
-            monitor.paste()
+            if action == .paste { monitor.paste() }
         case .pasteWithoutFormatting:
+            guard let text = item.plainTextForPaste else { return }
             closePanel()
-            monitor.copy(item, removeFormatting: true)
+            guard monitor.copy(text, source: item.application) else { return }
             monitor.paste()
         }
         history.recordUse(of: item)

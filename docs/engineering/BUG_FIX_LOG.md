@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-24：剪贴板逐条粘贴纯文本（待发布，待实机验收）
+
+原来的去格式动作会保留文件，缺少纯文本时还会粘贴原内容 → 行尾按钮和去格式快捷键只粘贴完整文字，可从 RTF、HTML 提取正文，无法提取时保留剪贴板和历史 → `ClipboardCaptureTests`、`ClipboardLocalizationTests`。
+
 ## 2026-12-23：切换器选中 Chrome 无痕窗口却打开普通窗口（待发布，待实机验收）
 
 同名或重叠窗口按枚举顺序配错缩略图，冷启动还可能只确认应用已激活 → 优先按系统窗口编号绑定、找回和核验目标，已知编号不得借用同进程窗口，保留当前空间与最小化筛选 → `WindowSwitcherTests`、`WindowSwitcherFirstPressTests`、`WindowFocusServiceTests`。

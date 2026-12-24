@@ -434,10 +434,15 @@ struct ClipboardPanelContent: View {
                                 item: item,
                                 shortcut: shortcutLabels[item.id],
                                 isSelected: index == model.history.selectedIndex,
-                                imageLabel: model.t("clipboardImageLabel")
-                            ) {
-                                model.performAction(on: item, modifierFlags: NSEvent.modifierFlags)
-                            }
+                                imageLabel: model.t("clipboardImageLabel"),
+                                plainTextLabel: model.t("clipboardPastePlainText"),
+                                onSelect: {
+                                    model.performAction(on: item, modifierFlags: NSEvent.modifierFlags)
+                                },
+                                onPastePlainText: {
+                                    model.performAction(on: item, action: .pasteWithoutFormatting)
+                                }
+                            )
                             .id(item.id)
                             // 悬停判定挂在带横向留白的整体上：卡片视觉左右各缩进 8pt，
                             // 但触发区铺满整列宽度，指针划向详情列时不会穿过一段「死区」
@@ -547,7 +552,9 @@ private struct ClipboardItemRow: View {
     let shortcut: String?
     let isSelected: Bool
     let imageLabel: String
+    let plainTextLabel: String
     let onSelect: () -> Void
+    let onPastePlainText: () -> Void
 
     // 渲染缓存：缩略图解码、磁盘读取与应用名查询开销较大，
     // 首帧之后改用缓存，选中态切换时不再重复做 IO。
@@ -556,6 +563,31 @@ private struct ClipboardItemRow: View {
     @State private var cachedFileURL: URL?
 
     var body: some View {
+        HStack(spacing: 0) {
+            selectionButton
+            Button(action: onPastePlainText) {
+                Image(systemName: "textformat")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .frame(width: 24, height: 20)
+                    .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                    .frame(width: 32, height: ClipboardPanelLayout.rowHeight)
+                    .contentShape(Rectangle())
+            }
+            .disabled(!item.canPastePlainText)
+            .accessibilityLabel(Text(plainTextLabel))
+            .help(plainTextLabel)
+        }
+        .buttonStyle(.plain)
+        .background(rowBackground)
+        .task(id: item.id) {
+            cachedThumbnail = item.thumbnailImage
+            cachedText = item.text
+            cachedFileURL = item.fileURLs.first
+        }
+    }
+
+    private var selectionButton: some View {
         Button(action: onSelect) {
             HStack(spacing: 8) {
                 leadingVisual
@@ -581,14 +613,7 @@ private struct ClipboardItemRow: View {
             }
             .padding(.horizontal, 8)
             .frame(height: ClipboardPanelLayout.rowHeight)
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .background(rowBackground)
-        }
-        .buttonStyle(.plain)
-        .task(id: item.id) {
-            cachedThumbnail = item.thumbnailImage
-            cachedText = item.text
-            cachedFileURL = item.fileURLs.first
+            .contentShape(Rectangle())
         }
     }
 

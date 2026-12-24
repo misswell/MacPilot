@@ -117,6 +117,69 @@ struct ClipboardCaptureTests {
 
     // MARK: - 动作映射
 
+    @Test func plainTextActionPastesOnlyTheFullTextEvenInCopyMode() {
+        let directory = ClipboardContentStoreIsolation.isolate()
+        defer { ClipboardContentStoreIsolation.restore(directory) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var pastes = 0
+        let monitor = ClipboardMonitor(pasteboard: board, pasteAction: { pastes += 1 })
+        let model = ClipboardModel(historyStorageURL: directory.appendingPathComponent("history.json"), monitor: monitor)
+        model.applyLoadedSettings(ClipboardSettings(pasteByDefault: false), activate: false)
+        defer { model.shutdown() }
+        let text = "  标题\n" + String(repeating: "abc", count: 24_000) + "\n  "
+        var original = makeItem(text)
+        original.title = "标题"
+        original.contents += [
+            ClipboardContent(type: NSPasteboard.PasteboardType.html.rawValue, value: Data("<b>other</b>".utf8)),
+            ClipboardContent(type: NSPasteboard.PasteboardType.fileURL.rawValue, value: Data("file:///tmp/a".utf8))
+        ]
+        let item = model.history.add(original)
+        #expect(item.canPastePlainText)
+        model.history.searchQuery = "标题"
+        model.performAction(on: item, action: .pasteWithoutFormatting)
+
+        #expect(pastes == 1)
+        #expect(board.string(forType: .string) == text)
+        #expect(board.availableType(from: [.rtf, .html, .fileURL, .png]) == nil)
+        #expect(model.history.searchQuery.isEmpty)
+        #expect(model.history.allItems.count == 1)
+        #expect(model.history.allItems.first?.contents == item.contents)
+        #expect(model.history.allItems.first?.numberOfCopies == item.numberOfCopies + 1)
+
+        for type in [NSPasteboard.PasteboardType.png, .fileURL] {
+            let nonText = ClipboardItem(contents: [ClipboardContent(type: type.rawValue, value: Data([1]))])
+            #expect(!nonText.canPastePlainText)
+            let count = board.changeCount
+            model.performAction(on: nonText, action: .pasteWithoutFormatting)
+            #expect(board.changeCount == count)
+            #expect(pastes == 1)
+        }
+
+        model.performAction(on: item, modifierFlags: [])
+        #expect(board.availableType(from: [.fileURL]) == .fileURL)
+        #expect(pastes == 1)
+    }
+
+    @Test func plainTextFallsBackToRichTextBodyButNeverToTheTitle() throws {
+        let rich = NSAttributedString(string: "有格式")
+        let rtf = try #require(rich.rtf(from: NSRange(location: 0, length: rich.length), documentAttributes: [:]))
+        let item = ClipboardItem(contents: [
+            ClipboardContent(type: NSPasteboard.PasteboardType.rtf.rawValue, value: rtf)
+        ])
+        #expect(item.canPastePlainText)
+        #expect(item.plainTextForPaste == "有格式")
+        let web = ClipboardItem(contents: [
+            ClipboardContent(type: NSPasteboard.PasteboardType.html.rawValue, value: Data("<b>hello</b>".utf8))
+        ])
+        #expect(web.plainTextForPaste?.trimmingCharacters(in: .whitespacesAndNewlines) == "hello")
+        var invalid = ClipboardItem(contents: [
+            ClipboardContent(type: NSPasteboard.PasteboardType.string.rawValue, value: Data([0xff]))
+        ])
+        invalid.title = "truncated…"
+        #expect(invalid.plainTextForPaste == nil)
+    }
+
     @Test func modifierFlagsMapToActionsByPreference() {
         let command = NSEvent.ModifierFlags.command
         let option = NSEvent.ModifierFlags.option

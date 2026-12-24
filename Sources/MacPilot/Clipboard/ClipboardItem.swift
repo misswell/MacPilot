@@ -242,6 +242,23 @@ struct ClipboardItem: Codable, Hashable, Identifiable, Sendable {
         return String(data: data, encoding: .utf8)
     }
 
+    /// 列表只检查类型，点击时才读取落盘内容或解析富文本。
+    var canPastePlainText: Bool {
+        contents.contains { content in
+            let type = NSPasteboard.PasteboardType(content.type)
+            return (type == .string || type == .rtf || type == .html)
+                && (content.value?.isEmpty == false || content.isExternal)
+        }
+    }
+
+    /// 不使用可能截断的标题、文件路径或预览占位文字。
+    var plainTextForPaste: String? {
+        if let text, !text.isEmpty { return text }
+        if let body = rtf?.string, !body.isEmpty { return body }
+        if let body = html?.string, !body.isEmpty { return body }
+        return nil
+    }
+
     /// 内容里是否带有 MacPilot 自录标记（合并去重时用于保留原始来源应用）。
     var fromMacPilot: Bool { contentData([.fromMacPilot]) != nil }
 

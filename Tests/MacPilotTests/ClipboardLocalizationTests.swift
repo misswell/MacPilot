@@ -2,6 +2,11 @@ import Testing
 @testable import MacPilot
 
 struct ClipboardLocalizationTests {
+    @Test func plainTextButtonNamesTheActionInBothLanguages() {
+        #expect(AppText.value("clipboardPastePlainText", language: .simplifiedChinese) == "仅粘贴纯文本")
+        #expect(AppText.value("clipboardPastePlainText", language: .english) == "Paste as Plain Text")
+    }
+
     @Test func retentionHintExplainsNonExpiringHistoryInBothLanguages() {
         #expect(
             AppText.value("clipboardRetentionHint", language: .simplifiedChinese)
