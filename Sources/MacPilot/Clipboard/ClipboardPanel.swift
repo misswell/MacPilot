@@ -448,11 +448,14 @@ struct ClipboardPanelContent: View {
                             // 但触发区铺满整列宽度，指针划向详情列时不会穿过一段「死区」
                             // 而提前开始收起。
                             .padding(.horizontal, 8)
-                            .onHover { hovering in
-                                if hovering {
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Rectangle())
+                            .onContinuousHover { phase in
+                                switch phase {
+                                case .active:
                                     model.history.selectItem(at: index)
                                     model.preview.beginHover(item)
-                                } else {
+                                case .ended:
                                     model.preview.endHover(item)
                                 }
                             }

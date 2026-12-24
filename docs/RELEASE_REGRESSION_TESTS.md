@@ -6,6 +6,7 @@
 
 | 曾遇到的问题 | 发版前回归 |
 |---|---|
+| 剪贴板短文字右侧空白不展开 | `ClipboardPreviewTests`。隔离桌面验证单字行的图标、空白、按钮悬停 0.7 秒展开，行内移动不重计时，移入右栏可复制截图文字，切换图片不串行显示。 |
 | 截图能粘贴但剪贴板历史没有图片 | `ScreenCaptureClipboardRegressionTests`。隔离桌面验证截图复制后立即呼出面板、连续复制两张、从历史重贴第一张及关闭剪贴板后截图。 |
 | 剪贴板去格式粘贴仍带文件或富文本 | `ClipboardCaptureTests`、`ClipboardLocalizationTests`。隔离桌面验证默认复制时，点行尾按钮只粘贴一次正文，点原行仍复制原格式，纯图片按钮禁用。 |
 | 重启 Mac 后权限开关开启但滚轮/窗口切换失效、菜单设置打不开 | `AppLifecycleTests` 验证首次模型构造在 AppKit 启动完成后，`WindowSwitcherFirstPressTests.aRealHostWithAnInitiallyMissingGrantStillChecksForRecovery` 验证生产恢复路径不被 AX=false 禁用，`MainWindowOpenerTests` 验证 creator 晚到消费 pending；真正重启登录验收另列，读取 Release 的 AppStartup/MainWindow 日志。 |

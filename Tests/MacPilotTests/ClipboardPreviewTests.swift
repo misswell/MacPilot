@@ -55,7 +55,7 @@ struct ClipboardPreviewTests {
     // MARK: - Timing
 
     @Test func previewOpensAfterHoveringForTheDelay() {
-        #expect(ClipboardPreviewController.defaultHoverDelay == 1)
+        #expect(ClipboardPreviewController.defaultHoverDelay == 0.7)
 
         let (controller, clock) = makeController()
         var signals: [Bool] = []
@@ -63,14 +63,26 @@ struct ClipboardPreviewTests {
         let item = makeTextItem("hello")
 
         controller.beginHover(item)
-        // 停满一秒才展开：登记的第一段延时就是 hoverDelay。
-        #expect(clock.delays == [1])
+        #expect(clock.delays == [0.7])
         #expect(controller.item == nil)
         #expect(signals.isEmpty)
 
         clock.fireNext()
         #expect(controller.item?.id == item.id)
         #expect(signals == [true])
+    }
+
+    @Test func movingAcrossAShortRowDoesNotRestartTheDelayOrCloseItsPreview() {
+        let (controller, clock) = makeController()
+        let item = makeTextItem("A")
+        controller.beginHover(item)
+        controller.beginHover(item)
+        #expect(clock.delays == [0.7])
+        clock.fireNext()
+        #expect(controller.item?.id == item.id)
+        controller.beginHover(item)
+        #expect(controller.item?.id == item.id)
+        #expect(clock.delays.count == 1)
     }
 
     @Test func briefHoverNeverOpensThePreview() {
@@ -97,7 +109,7 @@ struct ClipboardPreviewTests {
         clock.fireNext()
 
         controller.endHover(item)
-        #expect(clock.delays == [1, ClipboardPreviewController.hideGrace])
+        #expect(clock.delays == [0.7, ClipboardPreviewController.hideGrace])
         // 宽限期还没过：详情列要留着，指针可能只是擦到相邻行或列的交界处。
         #expect(controller.item?.id == item.id)
         #expect(signals == [true])
@@ -319,6 +331,64 @@ struct ClipboardPreviewTests {
         #expect((detail.image?.pixelSize.width ?? 0) <= 900)
     }
 
+    @Test func recognitionUsesABoundedImageAndDistinguishesEmptyTextFromFailure() async throws {
+        let context = try #require(CGContext(
+            data: nil, width: 5000, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let rendered = try #require(context.makeImage())
+        let png = try #require(NSBitmapImageRep(cgImage: rendered).representation(using: .png, properties: [:]))
+        let item = ClipboardItem(contents: [
+            ClipboardContent(type: NSPasteboard.PasteboardType.png.rawValue, value: png)
+        ])
+        let result = await ClipboardPreviewOCR.recognize(item) { image in
+            #expect(image.width == 4096)
+            return "你好\nMacPilot"
+        }
+        #expect(result == .text("你好\nMacPilot"))
+        let blank = await ClipboardPreviewOCR.recognize(item) { _ in " \n\t" }
+        #expect(blank == .empty)
+        let failure = await ClipboardPreviewOCR.recognize(item) { _ in throw CocoaError(.fileReadUnknown) }
+        #expect(failure == .failed)
+        let nonImage = await ClipboardPreviewOCR.recognize(makeTextItem("A")) { _ in
+            Issue.record("Text rows must not invoke Vision")
+            return ""
+        }
+        #expect(nonImage == .failed)
+    }
+
+    @Test func copyingRecognizedTextRequiresTheCurrentImageAndPreservesHistory() throws {
+        let directory = ClipboardContentStoreIsolation.isolate()
+        defer { ClipboardContentStoreIsolation.restore(directory) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let monitor = ClipboardMonitor(pasteboard: board, pasteAction: { Issue.record("Unexpected paste") })
+        let model = ClipboardModel(historyStorageURL: directory.appendingPathComponent("history.json"), monitor: monitor)
+        defer { model.shutdown() }
+        let bytes = Data([1, 2, 3])
+        let image = model.history.add(ClipboardItem(contents: [
+            ClipboardContent(type: NSPasteboard.PasteboardType.png.rawValue, value: bytes, size: bytes.count)
+        ]))
+        let clock = ManualClock()
+        model.preview.schedule = { interval, work in clock.schedule(delay: interval, work: work) }
+        model.preview.beginHover(image)
+        clock.fireNext()
+        let before = board.changeCount
+        #expect(!model.copyRecognizedText(" \n", for: image))
+        #expect(board.changeCount == before)
+        let text = "中文\nMacPilot"
+        #expect(model.copyRecognizedText(text, for: image))
+        #expect(board.string(forType: .string) == text)
+        #expect(board.data(forType: .png) == nil)
+        #expect(model.history.items.count == 1)
+        #expect(model.history.items.first?.imageData == bytes)
+        model.preview.followSelection(makeTextItem("B"))
+        #expect(!model.copyRecognizedText("stale", for: image))
+        model.preview.reset()
+        #expect(!model.copyRecognizedText("closed", for: image))
+        #expect(board.string(forType: .string) == text)
+    }
+
     @Test func fileRecordListsPathsInsteadOfDuplicatingThemAsText() {
         // 访达一次复制多个文件时写的是**一个** fileURL 数据块，里面一行一个 URL。
         let blob = "file:///tmp/one.txt\nfile:///tmp/two.txt"
@@ -356,6 +426,7 @@ struct ClipboardPreviewTests {
             "clipboardPreviewFileCount",
             "clipboardPreviewTruncated",
             "clipboardPreviewEmpty",
+            "scToolOCR", "scCopy", "scOCRCopied", "scOCRNoText", "scOCRFailed",
         ] {
             let chinese = AppText.value(key, language: .simplifiedChinese)
             let english = AppText.value(key, language: .english)

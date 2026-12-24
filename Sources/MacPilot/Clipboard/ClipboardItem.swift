@@ -176,6 +176,11 @@ struct ClipboardItem: Codable, Hashable, Identifiable, Sendable {
 
     /// 按需解码一张有界尺寸的图片缩略图（列表行用 80，悬停详情用更大的值）。
     func previewImage(maxPixelSize: Int) -> NSImage? {
+        guard let image = boundedImage(maxPixelSize: maxPixelSize) else { return nil }
+        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+
+    func boundedImage(maxPixelSize: Int) -> CGImage? {
         guard let content = contents.first(where: { content in
             Self.imageTypes.contains(NSPasteboard.PasteboardType(content.type))
         }) else { return nil }
@@ -191,17 +196,12 @@ struct ClipboardItem: Codable, Hashable, Identifiable, Sendable {
         } else {
             source = nil
         }
-        guard let source,
-              let image = CGImageSourceCreateThumbnailAtIndex(
-                  source,
-                  0,
-                  [
-                      kCGImageSourceCreateThumbnailFromImageAlways: true,
-                      kCGImageSourceCreateThumbnailWithTransform: true,
-                      kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-                  ] as CFDictionary
-              ) else { return nil }
-        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+        guard let source else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ] as CFDictionary)
     }
 
     /// 原始图片的像素尺寸（不解码位图数据）。

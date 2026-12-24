@@ -303,6 +303,12 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
         history.searchQuery = ""
     }
 
+    func copyRecognizedText(_ text: String, for item: ClipboardItem) -> Bool {
+        guard preview.item?.id == item.id, item.isImage,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return monitor.copy(text, source: item.application)
+    }
+
     func clearHistory() {
         history.clear()
         if settings.clearSystemClipboardOnClear {

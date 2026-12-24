@@ -131,7 +131,7 @@ struct ClipboardPreviewDetail {
 /// 划走即收起；移到相邻记录时重新计时。
 @MainActor
 final class ClipboardPreviewController: ObservableObject {
-    static let defaultHoverDelay: TimeInterval = 1
+    static let defaultHoverDelay: TimeInterval = 0.7
     /// 指针离开某一行后给一点余量：划进右侧详情列不该把详情收掉（那里可以选文字），
     /// 但划向另一行会立刻收起并重新计时，所以余量不会被感知成迟钝。
     static let hideGrace: TimeInterval = 0.15
@@ -165,6 +165,8 @@ final class ClipboardPreviewController: ObservableObject {
     // MARK: Rows
 
     func beginHover(_ item: ClipboardItem) {
+        // Continuous hover includes every move over the same row, even across its buttons.
+        guard hoveredID != item.id else { return }
         hoveredID = item.id
         let delay = hoverDelay
         let token = UUID()
@@ -266,6 +268,41 @@ final class ClipboardPreviewController: ObservableObject {
     }
 }
 
+// MARK: - On-device text recognition
+
+enum ClipboardPreviewOCR: Equatable, Sendable {
+    case text(String)
+    case empty
+    case failed
+
+    // Vision can outlive the view that requested it. Leave a shared image
+    // slot available for captures even while the user arrows through history.
+    private static let previewGate = CaptureImageWorkGate(limit: 1)
+
+    // Decode off the main actor. The 900px display thumbnail loses small text,
+    // but an unbounded scrolling screenshot could exhaust memory.
+    static func recognize(
+        _ item: ClipboardItem,
+        using recognizeText: @Sendable (CGImage) async throws -> String = SmartOCRService.recognize(image:)
+    ) async -> Self {
+        guard item.isImage, !Task.isCancelled else { return .failed }
+        await previewGate.acquire()
+        defer { previewGate.release() }
+        guard !Task.isCancelled else { return .failed }
+        await CaptureImageWorkGate.shared.acquire()
+        defer { CaptureImageWorkGate.shared.release() }
+        guard !Task.isCancelled,
+              let image = item.boundedImage(maxPixelSize: 4096) else { return .failed }
+        do {
+            try Task.checkCancellation()
+            let text = try await recognizeText(image)
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .empty : .text(text)
+        } catch {
+            return .failed
+        }
+    }
+}
+
 // MARK: - Preview column
 
 /// 面板右侧的详情列：类型/来源/统计 + 全文或大图 + 操作提示。
@@ -279,6 +316,8 @@ struct ClipboardPreviewColumn: View {
     private struct Loaded {
         let id: ClipboardItem.ID
         let detail: ClipboardPreviewDetail
+        var recognition: ClipboardPreviewOCR?
+        var copied = false
     }
 
     private var detail: ClipboardPreviewDetail? {
@@ -307,6 +346,7 @@ struct ClipboardPreviewColumn: View {
         }
         .frame(width: ClipboardPanelLayout.previewColumnWidth)
         .frame(maxHeight: .infinity, alignment: .topLeading)
+        .contentShape(Rectangle())
         .onHover { hovering in
             if hovering {
                 model.preview.beginPreviewSurfaceHover()
@@ -316,7 +356,12 @@ struct ClipboardPreviewColumn: View {
         }
         .task(id: item.id) {
             let target = item
-            loaded = Loaded(id: target.id, detail: ClipboardPreviewDetail(item: target))
+            let detail = ClipboardPreviewDetail(item: target)
+            loaded = Loaded(id: target.id, detail: detail)
+            guard detail.image != nil else { return }
+            let result = await ClipboardPreviewOCR.recognize(target)
+            guard !Task.isCancelled, loaded?.id == target.id, model.preview.item?.id == target.id else { return }
+            loaded?.recognition = result
         }
     }
 
@@ -379,16 +424,7 @@ struct ClipboardPreviewColumn: View {
             switch detail.kind {
             case .image:
                 if let image = detail.image {
-                    ScrollView {
-                        Image(nsImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .strokeBorder(.primary.opacity(0.08))
-                            )
-                    }
+                    imagePreview(image)
                 } else {
                     emptyState
                 }
@@ -434,6 +470,56 @@ struct ClipboardPreviewColumn: View {
             }
         } else {
             Color.clear
+        }
+    }
+
+    private func imagePreview(_ image: NSImage) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Label(model.t("scToolOCR"), systemImage: "text.viewfinder")
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                switch loaded?.recognition {
+                case .none:
+                    ProgressView().controlSize(.mini)
+                case .empty:
+                    Text(model.t("scOCRNoText")).foregroundStyle(.secondary)
+                case .failed:
+                    Text(model.t("scOCRFailed")).foregroundStyle(.secondary)
+                case .text(let text):
+                    Button {
+                        loaded?.copied = model.copyRecognizedText(text, for: item)
+                    } label: {
+                        if loaded?.copied == true {
+                            Label(model.t("scOCRCopied"), systemImage: "checkmark")
+                        } else {
+                            Label(model.t("scCopy"), systemImage: "doc.on.doc")
+                        }
+                    }
+                    .controlSize(.small)
+                }
+            }
+            .font(.system(size: 11))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(.primary.opacity(0.08))
+                        )
+                    if case .text(let text) = loaded?.recognition {
+                        Text(verbatim: text)
+                            .font(.system(size: 11))
+                            .lineSpacing(2)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
+                }
+            }
+            .id(item.id)
         }
     }
 
