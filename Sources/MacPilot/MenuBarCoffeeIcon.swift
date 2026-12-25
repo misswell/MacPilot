@@ -37,7 +37,7 @@ enum MenuBarCoffeeIcon: Equatable, Sendable {
             symbol.size = NSSize(width: 18, height: 18)
             return symbol
         }
-        let size = NSSize(width: 22, height: 22)
+        let size = NSSize(width: 19, height: 19)
         let image = NSImage(size: size, flipped: true) { rect in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
             context.saveGState()
@@ -58,7 +58,7 @@ enum MenuBarCoffeeIcon: Equatable, Sendable {
         c.setStrokeColor(gray: 0, alpha: 1)
         c.setFillColor(gray: 0, alpha: 1)
         c.setLineCap(.round)
-        c.setLineWidth(1.95)
+        c.setLineWidth(1.85)
         func ring(_ fraction: CGFloat, alpha: CGFloat) {
             c.setAlpha(alpha)
             c.addArc(center: CGPoint(x: 12, y: 11.65), radius: 10,
@@ -73,6 +73,11 @@ enum MenuBarCoffeeIcon: Equatable, Sendable {
         }
 
         c.setAlpha(1)
+        // Narrow the silhouette around the bowl's center, keeping the steam aligned.
+        c.saveGState()
+        c.translateBy(x: 11, y: 0)
+        c.scaleBy(x: 0.95, y: 1)
+        c.translateBy(x: -11, y: 0)
         c.move(to: CGPoint(x: 6.15, y: 10.55))
         c.addQuadCurve(to: CGPoint(x: 6.7, y: 10), control: CGPoint(x: 6.15, y: 10))
         c.addLine(to: CGPoint(x: 16.15, y: 10))
@@ -90,9 +95,11 @@ enum MenuBarCoffeeIcon: Equatable, Sendable {
                    control2: CGPoint(x: 18.34, y: 11.48))
         c.closePath()
         c.fillPath(using: .evenOdd)
+        c.restoreGState()
 
         if awake {
-            c.setLineWidth(1.32)
+            // Keep the steam at 1.21 pt even on a 1x display.
+            c.setLineWidth(1.21 * 24 / 19)
             for x: CGFloat in [9.25, 12.65] {
                 c.move(to: CGPoint(x: x, y: 7.84))
                 c.addCurve(to: CGPoint(x: x + 0.39, y: 5.25), control1: CGPoint(x: x - 0.32, y: 6.86),
@@ -102,7 +109,7 @@ enum MenuBarCoffeeIcon: Equatable, Sendable {
         }
         for index in 0..<4 {
             c.setAlpha(index < telemetry.wifiDots ? 1 : 0.24)
-            c.fillEllipse(in: CGRect(x: 5.82 + CGFloat(index) * 3.4, y: 20.07, width: 2.16, height: 2.16))
+            c.fillEllipse(in: CGRect(x: 5.82 + CGFloat(index) * 3.4, y: 19.69, width: 2.16, height: 2.16))
         }
     }
 }

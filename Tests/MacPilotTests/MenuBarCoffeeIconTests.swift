@@ -12,7 +12,7 @@ struct MenuBarCoffeeIconTests {
         #expect(cup == .cup(awake: true, telemetry: data))
         let image = cup.image()
         #expect(image.isTemplate)
-        #expect(image.size == NSSize(width: 22, height: 22))
+        #expect(image.size == NSSize(width: 19, height: 19))
         #expect(image.tiffRepresentation != nil)
     }
 
@@ -21,13 +21,22 @@ struct MenuBarCoffeeIconTests {
             for awake in [false, true] {
                 let alpha = try render(72, dots, awake)
                 for index in 0..<4 {
-                    #expect((alpha(6.9 + Double(index) * 3.4, 21.15) > 200) == (index < dots))
+                    #expect((alpha(6.9 + Double(index) * 3.4, 20.77) > 200) == (index < dots))
                 }
                 #expect((alpha(9.45, 6.5) > 200) == awake)
                 #expect(alpha(11, 13) == 255)
                 #expect(alpha(16.2, 12.5) == 0)
             }
         }
+    }
+
+    @Test func compactCupKeepsTheDotsRaisedAndTheHandleOpen() throws {
+        let alpha = try render(100, 4, true)
+        #expect(alpha(6.9, 19.9) > 200)
+        #expect(alpha(6.9, 22.0) == 0)
+        #expect(alpha(6.2, 11.5) == 0)
+        #expect(alpha(6.6, 11.5) == 255)
+        #expect(alpha(16.2, 12.5) == 0)
     }
 
     @Test func arcFillsClockwiseAndMissingBatteryHasANeutralTrack() throws {
