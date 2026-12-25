@@ -54,6 +54,87 @@ struct ClipboardPreviewTests {
 
     // MARK: - Timing
 
+    private func makeImageItem() -> ClipboardItem {
+        ClipboardItem(contents: [ClipboardContent(type: NSPasteboard.PasteboardType.png.rawValue)])
+    }
+
+    @Test func imageLayoutExitWithoutSurfaceEntryDoesNotDismissTheHoveredRow() {
+        let (controller, clock) = makeController()
+        let image = makeImageItem()
+        var signals: [Bool] = []
+        controller.onVisibilityChange = { signals.append($0) }
+        controller.beginHover(image)
+        clock.fireNext()
+        controller.endPreviewSurfaceHover(for: image.id)
+        clock.fireAll()
+        #expect(controller.item?.id == image.id)
+        #expect(signals == [true])
+    }
+
+    @Test func imageRowReentryDuringResizePreservesTheOpenPreview() {
+        let (controller, clock) = makeController()
+        let image = makeImageItem()
+        var signals: [Bool] = []
+        controller.onVisibilityChange = { signals.append($0) }
+        controller.beginHover(image)
+        clock.fireNext()
+        controller.endHover(image)
+        controller.beginHover(image)
+        #expect(controller.item?.id == image.id)
+        clock.fireAll()
+        #expect(signals == [true])
+        #expect(clock.delays == [0.7, ClipboardPreviewController.hideGrace])
+    }
+
+    @Test func enteringDetailsBeforeRowExitKeepsTheImageVisible() {
+        let (controller, clock) = makeController()
+        let image = makeImageItem()
+        controller.beginHover(image)
+        clock.fireNext()
+        controller.beginPreviewSurfaceHover(for: image.id)
+        controller.endHover(image)
+        clock.fireAll()
+        #expect(controller.item?.id == image.id)
+        controller.endPreviewSurfaceHover(for: image.id)
+        clock.fireAll()
+        #expect(controller.item == nil)
+    }
+
+    @Test func graceRechecksTheActualRowAndDetailAfterAnUnpairedExit() {
+        let (controller, clock) = makeController()
+        let image = makeImageItem()
+        controller.beginHover(image)
+        clock.fireNext()
+        controller.endHover(image)
+        controller.pointerOverRow = { $0 == image.id }
+        clock.fireAll()
+        #expect(controller.item?.id == image.id)
+
+        controller.pointerOverRow = { _ in false }
+        controller.endHover(image)
+        controller.pointerOverDetail = { $0 == image.id }
+        clock.fireAll()
+        controller.endPreviewSurfaceHover(for: image.id)
+        #expect(controller.item?.id == image.id)
+
+        controller.pointerOverDetail = { _ in false }
+        controller.endPreviewSurfaceHover(for: image.id)
+        #expect(controller.item == nil)
+    }
+
+    @Test func lateDetailEventsCannotDismissTheNewImage() {
+        let (controller, clock) = makeController()
+        let first = makeImageItem()
+        let second = makeImageItem()
+        controller.beginHover(first)
+        clock.fireNext()
+        controller.beginPreviewSurfaceHover(for: first.id)
+        controller.followSelection(second)
+        controller.beginPreviewSurfaceHover(for: first.id)
+        controller.endPreviewSurfaceHover(for: first.id)
+        #expect(controller.item?.id == second.id)
+    }
+
     @Test func previewOpensAfterHoveringForTheDelay() {
         #expect(ClipboardPreviewController.defaultHoverDelay == 0.7)
 
@@ -200,14 +281,14 @@ struct ClipboardPreviewTests {
         controller.beginHover(item)
         clock.fireNext()
         controller.endHover(item)
-        controller.beginPreviewSurfaceHover()
+        controller.beginPreviewSurfaceHover(for: item.id)
         clock.fireAll()
 
         // 详情列里可以选文字，指针划过去不该把刚展开的详情收掉。
         #expect(controller.item?.id == item.id)
         #expect(signals == [true])
 
-        controller.endPreviewSurfaceHover()
+        controller.endPreviewSurfaceHover(for: item.id)
         #expect(signals == [true, false])
         clock.fireNext()
         #expect(controller.item == nil)
@@ -442,5 +523,177 @@ struct ClipboardPreviewTests {
             #expect(!AppText.value(kind.labelKey, language: .english).isEmpty)
             #expect(!kind.symbolName.isEmpty)
         }
+    }
+}
+
+extension ClipboardPreviewTests {
+    private func makeOCRDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClipboardPreviewOCRCache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private func makeOCRItem(in directory: URL, bytes: Data = Data([1, 2, 3])) throws -> ClipboardItem {
+        let id = UUID()
+        let file = "\(id.uuidString)-0.bin"
+        try bytes.write(to: directory.appendingPathComponent(file))
+        return ClipboardItem(id: id, contents: [
+            ClipboardContent(type: NSPasteboard.PasteboardType.png.rawValue, file: file, size: bytes.count)
+        ])
+    }
+
+    @MainActor
+    private final class OCRLatch {
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        private var isSignaled = false
+
+        func wait() async {
+            guard !isSignaled else { return }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+
+        func signal() {
+            isSignaled = true
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending { waiter.resume() }
+        }
+    }
+
+    @Test func ocrCacheReusesResultsAndRetriesFailures() async throws {
+        let directory = try makeOCRDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let textItem = try makeOCRItem(in: directory, bytes: Data([1]))
+        let emptyItem = try makeOCRItem(in: directory, bytes: Data([2]))
+        let retryItem = try makeOCRItem(in: directory, bytes: Data([3]))
+        var calls = 0
+        let cache = ClipboardPreviewOCRCache(directory: directory)
+
+        let text = await cache.result(for: textItem) { _ in calls += 1; return .text("hello") }
+        let repeated = await cache.result(for: textItem) { _ in calls += 1; return .failed }
+        let empty = await cache.result(for: emptyItem) { _ in calls += 1; return .empty }
+        let reopened = ClipboardPreviewOCRCache(directory: directory)
+        let persistedText = await reopened.result(for: textItem) { _ in calls += 1; return .failed }
+        let persistedEmpty = await reopened.result(for: emptyItem) { _ in calls += 1; return .failed }
+        let failed = await reopened.result(for: retryItem) { _ in calls += 1; return .failed }
+        let retried = await reopened.result(for: retryItem) { _ in calls += 1; return .text("recovered") }
+        let reusedRetry = await reopened.result(for: retryItem) { _ in calls += 1; return .failed }
+
+        #expect(text == .text("hello"))
+        #expect(repeated == .text("hello"))
+        #expect(empty == .empty)
+        #expect(persistedText == .text("hello"))
+        #expect(persistedEmpty == .empty)
+        #expect(failed == .failed)
+        #expect(retried == .text("recovered"))
+        #expect(reusedRetry == .text("recovered"))
+        #expect(calls == 4)
+    }
+
+    @Test func ocrCacheCoalescesConcurrentRequestsForTheSameRecord() async throws {
+        let directory = try makeOCRDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let item = try makeOCRItem(in: directory)
+        let cache = ClipboardPreviewOCRCache(directory: directory)
+        let entered = OCRLatch()
+        let release = OCRLatch()
+        let secondStarted = OCRLatch()
+        var calls = 0
+
+        let first = Task {
+            await cache.result(for: item) { _ in
+                calls += 1
+                entered.signal()
+                await release.wait()
+                return .text("shared")
+            }
+        }
+        await entered.wait()
+        let second = Task {
+            secondStarted.signal()
+            return await cache.result(for: item) { _ in
+                calls += 1
+                entered.signal()
+                await release.wait()
+                return .failed
+            }
+        }
+        await secondStarted.wait()
+        release.signal()
+
+        #expect(await first.value == .text("shared"))
+        #expect(await second.value == .text("shared"))
+        #expect(calls == 1)
+    }
+
+    @Test func ocrCacheInvalidationPreventsAnInFlightResultFromBeingCached() async throws {
+        let directory = try makeOCRDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let item = try makeOCRItem(in: directory)
+        let fileURL = directory.appendingPathComponent("\(item.id.uuidString)-0.bin")
+        let cache = ClipboardPreviewOCRCache(directory: directory)
+        let entered = OCRLatch()
+        let release = OCRLatch()
+        var calls = 0
+
+        let staleCall = Task {
+            await cache.result(for: item) { _ in
+                calls += 1
+                entered.signal()
+                await release.wait()
+                return .text("stale")
+            }
+        }
+        await entered.wait()
+        cache.cancelAll()
+        try FileManager.default.removeItem(at: fileURL)
+        try Data([4, 5, 6]).write(to: fileURL)
+
+        let fresh = await cache.result(for: item) { _ in calls += 1; return .text("fresh") }
+        release.signal()
+        let stale = await staleCall.value
+        let reused = await cache.result(for: item) { _ in calls += 1; return .failed }
+
+        #expect(stale == .failed)
+        #expect(fresh == .text("fresh"))
+        #expect(reused == .text("fresh"))
+        #expect(calls == 2)
+    }
+
+    @Test func deletingImageDuringRecognitionDoesNotResurrectItsFiles() async throws {
+        let directory = try makeOCRDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let item = try makeOCRItem(in: directory)
+        let cache = ClipboardPreviewOCRCache(directory: directory)
+        let file = try #require(item.contents.first?.file)
+        _ = await cache.result(for: item) { _ in
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(file))
+            return .text("removed")
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+    }
+
+    @Test func ocrFollowsDuplicateReplacementAndHistoryCleanup() throws {
+        let directory = ClipboardContentStoreIsolation.isolate()
+        defer { ClipboardContentStoreIsolation.restore(directory) }
+        let history = ClipboardHistory(storageURL: directory.appendingPathComponent("history.json"))
+        let first = history.add(try makeOCRItem(in: directory))
+        let source = try #require(first.contents.first?.file)
+        let text = Data("local".utf8)
+        try text.write(to: directory.appendingPathComponent(source + ClipboardContentStore.ocrSuffix))
+        let second = history.add(try makeOCRItem(in: directory))
+        let target = try #require(second.contents.first?.file)
+        let cache = target + ClipboardContentStore.ocrSuffix
+        ClipboardContentStore.deleteUnreferencedFiles(referencedFileNames: [target])
+        #expect(ClipboardContentStore.read(file: cache) == text)
+        #expect(ClipboardContentStore.read(file: source + ClipboardContentStore.ocrSuffix) == nil)
+        history.delete(second)
+        #expect(ClipboardContentStore.read(file: cache) == nil)
+
+        try text.write(to: directory.appendingPathComponent(cache))
+        ClipboardContentStore.deleteUnreferencedFiles(referencedFileNames: [])
+        #expect(ClipboardContentStore.read(file: cache) == nil)
+        history.flush()
     }
 }

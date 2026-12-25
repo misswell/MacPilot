@@ -131,6 +131,7 @@ final class ClipboardHistory: ObservableObject {
             allItems.remove(at: existingIndex)
             // The new item owns its replacement files. Do not leave the
             // discarded duplicate's image data orphaned in the cache.
+            ClipboardContentStore.transferOCRIfUnambiguous(from: existing, to: item)
             ClipboardContentStore.delete(itemID: existing.id)
         }
 

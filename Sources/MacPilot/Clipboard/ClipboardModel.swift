@@ -72,6 +72,7 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
     }
     /// 悬停详情列的状态机。视图通过本模型观察它（见 `observations`）。
     let preview = ClipboardPreviewController()
+    let previewOCR = ClipboardPreviewOCRCache()
     private let monitor: ClipboardMonitor
     private let retentionTask = BackgroundTask()
     var diagnosticTaskCount: Int { (monitor.isRunning ? 1 : 0) + (retentionTask.isRunning ? 1 : 0) }
@@ -125,6 +126,7 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
         retentionTask.stop()
         monitor.stop()
         hotKeyCenter.stop()
+        previewOCR.cancelAll()
         closePanel()
         historyStorage?.flush()
         historyObservation = nil

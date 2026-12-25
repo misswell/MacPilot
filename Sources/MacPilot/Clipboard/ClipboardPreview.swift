@@ -156,6 +156,9 @@ final class ClipboardPreviewController: ObservableObject {
     var schedule: Scheduler = ClipboardPreviewController.scheduleOnTimer
 
     private var hoveredID: ClipboardItem.ID?
+    private var surfaceID: ClipboardItem.ID?
+    var pointerOverRow: (UUID) -> Bool = { _ in false }
+    var pointerOverDetail: (UUID) -> Bool = { _ in false }
     private var expanded = false
     /// 每段延时都带一个令牌：重新计时或清场时换掉令牌，旧的那一发到点后发现令牌
     /// 对不上就自行作废。注入的计时器因此只需要「延时后调用」，不需要支持取消。
@@ -172,6 +175,9 @@ final class ClipboardPreviewController: ObservableObject {
         let token = UUID()
         openToken = token
         hideToken = UUID()
+        // 重排可能使同一行先退出再进入。保留已加载的大图、选区和 OCR 任务。
+        surfaceID = nil
+        guard self.item?.id != item.id else { return }
         // 换行即离开上一条：先收起它，别把旧详情挂在新行的等待期上。
         hide()
         schedule(delay) { [weak self] in
@@ -191,15 +197,21 @@ final class ClipboardPreviewController: ObservableObject {
     // MARK: Preview surface
 
     /// 指针进入详情列：取消离开行时的宽限计时，保持当前详情。
-    func beginPreviewSurfaceHover() {
+    func beginPreviewSurfaceHover(for id: UUID) {
+        guard item?.id == id else { return }
+        surfaceID = id
         hideToken = UUID()
-        guard item != nil else { return }
-        setExpanded(true)
     }
 
     /// 指针离开详情列：没有落到新行上就收起。
-    func endPreviewSurfaceHover() {
-        hideToken = UUID()
+    func endPreviewSurfaceHover(for id: UUID) {
+        guard surfaceID == id, item?.id == id, !pointerOverDetail(id) else { return }
+        surfaceID = nil
+        guard hoveredID == nil else { return }
+        if pointerOverRow(id) {
+            hoveredID = id
+            return
+        }
         hide()
     }
 
@@ -209,6 +221,7 @@ final class ClipboardPreviewController: ObservableObject {
     func followSelection(_ item: ClipboardItem?) {
         guard hoveredID != nil || self.item != nil else { return }
         hoveredID = nil
+        surfaceID = nil
         openToken = UUID()
         hideToken = UUID()
         if let item {
@@ -221,6 +234,7 @@ final class ClipboardPreviewController: ObservableObject {
     /// 面板关闭/条目被选中：立即清场，不留收起动画。
     func reset() {
         hoveredID = nil
+        surfaceID = nil
         openToken = UUID()
         hideToken = UUID()
         item = nil
@@ -236,18 +250,28 @@ final class ClipboardPreviewController: ObservableObject {
     }
 
     private func scheduleHide() {
-        guard item != nil else { return }
+        guard let id = item?.id, surfaceID == nil else { return }
         let grace = Self.hideGrace
         let token = UUID()
         hideToken = token
         schedule(grace) { [weak self] in
-            guard let self, self.hideToken == token else { return }
+            guard let self, self.hideToken == token, self.item?.id == id else { return }
+            // 图片加载和窗口扩宽可能只送来一次退出，没有配对的重新进入。
+            if self.pointerOverRow(id) {
+                self.hoveredID = id
+                return
+            }
+            if self.pointerOverDetail(id) {
+                self.surfaceID = id
+                return
+            }
             self.hide()
         }
     }
 
     private func hide() {
         guard item != nil else { return }
+        surfaceID = nil
         // Window resizing is immediate too: never leave a second, delayed
         // layout change that can replay the whole panel's presentation.
         item = nil
@@ -264,6 +288,36 @@ final class ClipboardPreviewController: ObservableObject {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
             work()
+        }
+    }
+}
+
+/// 只测量当前预览的行和右栏。用实际可见区域处理滚动、裁切和窗口移动，
+/// 不增加鼠标监听器，也不拦截按钮、滚动或文字选择。
+struct ClipboardHoverRegion: NSViewRepresentable {
+    enum Region { case row, detail }
+    let region: Region
+    let id: UUID
+    let controller: ClipboardPreviewController
+
+    final class Probe: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        var containsPointer: Bool {
+            guard let window, window.isVisible, !isHiddenOrHasHiddenAncestor else { return false }
+            return visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+
+    func updateNSView(_ view: Probe, context: Context) {
+        let contains: (UUID) -> Bool = { [weak view, id] target in
+            target == id && view?.containsPointer == true
+        }
+        switch region {
+        case .row: controller.pointerOverRow = contains
+        case .detail: controller.pointerOverDetail = contains
         }
     }
 }
@@ -346,12 +400,13 @@ struct ClipboardPreviewColumn: View {
         }
         .frame(width: ClipboardPanelLayout.previewColumnWidth)
         .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background { ClipboardHoverRegion(region: .detail, id: item.id, controller: model.preview) }
         .contentShape(Rectangle())
         .onHover { hovering in
             if hovering {
-                model.preview.beginPreviewSurfaceHover()
+                model.preview.beginPreviewSurfaceHover(for: item.id)
             } else {
-                model.preview.endPreviewSurfaceHover()
+                model.preview.endPreviewSurfaceHover(for: item.id)
             }
         }
         .task(id: item.id) {
@@ -359,7 +414,7 @@ struct ClipboardPreviewColumn: View {
             let detail = ClipboardPreviewDetail(item: target)
             loaded = Loaded(id: target.id, detail: detail)
             guard detail.image != nil else { return }
-            let result = await ClipboardPreviewOCR.recognize(target)
+            let result = await model.previewOCR.result(for: target)
             guard !Task.isCancelled, loaded?.id == target.id, model.preview.item?.id == target.id else { return }
             loaded?.recognition = result
         }

@@ -449,6 +449,11 @@ struct ClipboardPanelContent: View {
                             // 而提前开始收起。
                             .padding(.horizontal, 8)
                             .frame(maxWidth: .infinity)
+                            .background {
+                                if model.preview.item?.id == item.id {
+                                    ClipboardHoverRegion(region: .row, id: item.id, controller: model.preview)
+                                }
+                            }
                             .contentShape(Rectangle())
                             .onContinuousHover { phase in
                                 switch phase {

@@ -62,6 +62,25 @@ enum ClipboardContentStore {
         directory.appendingPathComponent(file)
     }
 
+    // Match boundedImage's first representation. Only store derived data beside
+    // files this record owns, so the existing UUID deletion and clear-all apply.
+    static let ocrSuffix = ".ocr-v1.bin"
+
+    static func previewImageFile(for item: ClipboardItem) -> String? {
+        guard let file = item.contents.first(where: { ClipboardItem.imageTypeRawValues.contains($0.type) })?.file,
+              file.hasPrefix(item.id.uuidString + "-"), file.hasSuffix(".bin"),
+              !file.contains("/") else { return nil }
+        return file
+    }
+
+    /// Called only after supersedes verified all non-transient payloads. A
+    /// multi-image record can reorder representations and change the first one.
+    static func transferOCRIfUnambiguous(from old: ClipboardItem, to new: ClipboardItem) {
+        guard let source = previewImageFile(for: old), let target = previewImageFile(for: new),
+              old.contents.filter({ ClipboardItem.imageTypeRawValues.contains($0.type) }).count == 1 else { return }
+        try? FileManager.default.moveItem(at: fileURL(for: source + ocrSuffix), to: fileURL(for: target + ocrSuffix))
+    }
+
     /// Replaces an inline value with a file reference when it is large enough
     /// (or is an image). Callers should use this at the history boundary so a
     /// producer cannot accidentally publish a large `Data` value into the
@@ -123,6 +142,8 @@ enum ClipboardContentStore {
     static func deleteUnreferencedFiles(referencedFileNames: Set<String>) {
         guard let files = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
         for file in files where file.hasSuffix(".bin") && !referencedFileNames.contains(file) {
+            if file.hasSuffix(ocrSuffix),
+               referencedFileNames.contains(String(file.dropLast(ocrSuffix.count))) { continue }
             try? FileManager.default.removeItem(at: fileURL(for: file))
         }
     }

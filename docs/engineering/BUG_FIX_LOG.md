@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-25：剪贴板图片详情闪退与重复识别（待发布，待实机验收）
+
+行与右栏退出事件乱序会误收起，重建视图又重新识别 → 按记录核对悬停和实际指针位置，同一图片共用识别任务，结果随历史保存和清理 → `ClipboardPreviewTests`。
+
 ## 2026-12-24：快速 ⌥Tab 往返时跳到无关窗口（待发布，待实机验收）
 
 仅按指针位移解锁悬停，快速切换也能从第 2 格跳到第 10 格 → 每次键盘选择后保护 250 毫秒，松开 Option 同步关闭悬停，保留主动移动和点击 → `WindowSwitcherTests.quickOptionTabKeepsThePreviousWindowWhenThePointerCrossesAnotherTile`。
