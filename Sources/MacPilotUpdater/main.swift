@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import MacPilotUpdaterSupport
@@ -68,6 +69,7 @@ private func waitForParent(_ pid: pid_t) throws {
 
 private func launch(_ application: URL, logURL: URL) throws {
     guard let bundle = Bundle(url: application),
+          let identifier = bundle.bundleIdentifier,
           let executableName = bundle.object(forInfoDictionaryKey: "CFBundleExecutable") as? String,
           !executableName.isEmpty else {
         let executableURL = UpdaterLaunchPlan.directExecutableURL(for: application)
@@ -82,18 +84,64 @@ private func launch(_ application: URL, logURL: URL) throws {
         throw UpdaterError.executableMissing(executableURL)
     }
 
-    let process = Process()
-    process.executableURL = executableURL
-    process.currentDirectoryURL = application.deletingLastPathComponent()
-    process.standardInput = FileHandle.nullDevice
-    process.standardOutput = FileHandle.nullDevice
-    process.standardError = FileHandle.nullDevice
-    do {
-        try process.run()
-    } catch {
-        throw UpdaterError.launchFailed(error.localizedDescription)
+    let target = executableURL.resolvingSymlinksInPath().path
+    func runningAtDestination() -> Bool {
+        NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains {
+            !$0.isTerminated && $0.executableURL?.resolvingSymlinksInPath().path == target
+        }
     }
-    appendLog("Relaunch request accepted for \(executableURL.path)", to: logURL)
+
+    appendLog("Requesting relaunch at \(application.path) through LaunchServices", to: logURL)
+    try UpdaterLaunchPlan.relaunch(
+        isRunning: runningAtDestination,
+        openBundle: {
+            let request = Process()
+            request.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            request.arguments = [application.path]
+            request.standardInput = FileHandle.nullDevice
+            request.standardOutput = FileHandle.nullDevice
+            request.standardError = FileHandle.nullDevice
+            do {
+                try request.run()
+                let deadline = ContinuousClock.now + .seconds(15)
+                while request.isRunning && ContinuousClock.now < deadline {
+                    if runningAtDestination() { return }
+                    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+                }
+                if request.isRunning {
+                    request.terminate()
+                    throw UpdaterError.launchFailed("open timed out")
+                }
+                guard request.terminationStatus == 0 else {
+                    throw UpdaterError.launchFailed("open exited with status \(request.terminationStatus)")
+                }
+            } catch {
+                appendLog("LaunchServices request failed: \(error.localizedDescription)", to: logURL)
+                throw error
+            }
+        },
+        startExecutable: {
+            appendLog("Target not running after open; trying \(executableURL.path) directly", to: logURL)
+            let process = Process()
+            process.executableURL = executableURL
+            process.currentDirectoryURL = application.deletingLastPathComponent()
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            do {
+                try process.run()
+            } catch {
+                throw UpdaterError.launchFailed(error.localizedDescription)
+            }
+            // A successful spawn can still be killed during signature validation.
+            Thread.sleep(forTimeInterval: 0.5)
+            guard process.isRunning || runningAtDestination() else {
+                throw UpdaterError.launchFailed("early exit, status \(process.terminationStatus)")
+            }
+        },
+        pause: { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1)) }
+    )
+    appendLog("Relaunch observed at \(executableURL.path)", to: logURL)
 }
 
 private func runPlugInKit(arguments: [String]) throws -> String {
@@ -231,10 +279,25 @@ private func install(_ arguments: UpdaterArguments) throws {
         throw error
     }
 
+    // The app can finish initialization while we are observing its launch.
+    // Publish the backup record before it scans for successful updates.
+    if let successTokenURL = arguments.successTokenURL {
+        UpdateSuccessToken.write(
+            to: successTokenURL,
+            backupPath: backup.path,
+            targetVersion: arguments.sourceApplication.path
+        )
+    }
+
     do {
         try launch(arguments.destinationApplication, logURL: arguments.logURL)
     } catch {
         let launchError = error
+        appendLog("Relaunch failed: \(error.localizedDescription)", to: arguments.logURL)
+        if let token = arguments.successTokenURL,
+           UpdateSuccessToken.read(from: token)?.backupPath == backup.path {
+            try? fileManager.removeItem(at: token)
+        }
         guard fileManager.fileExists(atPath: backup.path) else { throw launchError }
 
         try FinderSyncRegistration.withSuspendedElection(
@@ -264,20 +327,10 @@ private func install(_ arguments: UpdaterArguments) throws {
         throw launchError
     }
 
-    // "The process started" is not "the new version runs". When a success
-    // token path was supplied, keep the backup and record it: the relaunched
-    // app deletes the backup only after it has loaded its configuration.
-    if let successTokenURL = arguments.successTokenURL {
-        UpdateSuccessToken.write(
-            to: successTokenURL,
-            backupPath: backup.path,
-            targetVersion: arguments.sourceApplication.path
-        )
-        appendLog("Update installed; rollback bundle kept at \(backup.path)", to: arguments.logURL)
-    } else {
+    if arguments.successTokenURL == nil {
         try? fileManager.removeItem(at: backup)
-        appendLog("Update installed at \(arguments.destinationApplication.path)", to: arguments.logURL)
     }
+    appendLog("Update installed at \(arguments.destinationApplication.path)", to: arguments.logURL)
 }
 
 do {

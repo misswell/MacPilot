@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-25：更新替换后未自动重启（待随 v1.2.5-beta.16 发布，待实机升级验收）
+
+beta.13 → beta.15 直启时系统签名验证被中断，旧更新器只检查启动请求 → 先由 LaunchServices 打开安装路径，核实目标进程，未启动才直启并检查早退；在启动前写入回滚记录，保留原签名和 FinderSync 恢复约束 → `FinderSyncRegistrationTests`、`SoftwareUpdateInstallerTests`、`VersionSwitchRecoveryTests`。
+
 ## 2026-12-25：剪贴板下方圆角露出黑边（待发布，待实机验收）
 
 内容层未裁切，向下偏移的阴影延伸到矩形边缘 → 宿主层按面板连续圆角裁切，仅保留系统阴影 → `ClipboardPanelPlacementTests`。

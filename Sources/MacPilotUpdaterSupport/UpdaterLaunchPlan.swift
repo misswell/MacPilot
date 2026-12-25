@@ -1,11 +1,29 @@
 import Foundation
 
 /// The launch policy used after an update replaces the running app bundle.
-/// Launching the bundle executable directly avoids relying on a stale
-/// LaunchServices record for the path that was just replaced. Keeping this in
-/// the shared target makes the updater's relaunch contract directly testable
-/// without launching a real application from a test.
+/// LaunchServices owns the initial launch independently of the exiting app.
+/// Its registration can be stale, so only the installed path counts.
 public enum UpdaterLaunchPlan {
+    public static func relaunch(
+        isRunning: () -> Bool,
+        openBundle: () throws -> Void,
+        startExecutable: () throws -> Void,
+        pause: () -> Void
+    ) throws {
+        if isRunning() { return }
+        do {
+            try openBundle()
+            for _ in 0..<30 {
+                pause()
+                if isRunning() { return }
+            }
+        } catch {
+            // A failed request can race with a separate launch of the same app.
+            pause()
+        }
+        if !isRunning() { try startExecutable() }
+    }
+
     public static func shouldRelaunchAfterFailedUpdate(
         destinationExists: Bool,
         applicationRollbackFailed: Bool

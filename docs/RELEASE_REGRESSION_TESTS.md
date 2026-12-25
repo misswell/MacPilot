@@ -6,6 +6,7 @@
 
 | 曾遇到的问题 | 发版前回归 |
 |---|---|
+| 更新替换成功但首次启动时签名验证中断，退出后未重启 | `FinderSyncRegistrationTests` 的 relaunch 用例、`UpdaterLaunchPlanTests`、`VersionSwitchRecoveryTests`。实机从旧版升级，核实安装路径只有一个新进程、扩展仍启用，启动失败时能回滚。 |
 | 剪贴板短文字右侧空白不展开、面板底角有黑边 | `ClipboardPreviewTests`、`ClipboardPanelPlacementTests`。隔离桌面验证单字行的图标、空白、按钮悬停 0.7 秒展开，行内移动不重计时，移入右栏可复制截图文字，切换图片不串行显示，展开与收起时四角均无直角黑边。 |
 | 截图能粘贴但剪贴板历史没有图片 | `ScreenCaptureClipboardRegressionTests`。隔离桌面验证截图复制后立即呼出面板、连续复制两张、从历史重贴第一张及关闭剪贴板后截图。 |
 | 剪贴板去格式粘贴仍带文件或富文本 | `ClipboardCaptureTests`、`ClipboardLocalizationTests`、`ClipboardPreviewTests`。默认复制时，点行尾按钮只粘贴一次正文或图片 OCR 文字，点原行仍复制原格式。隔离桌面验证斜穿多行到右栏仍可复制原图文字。 |

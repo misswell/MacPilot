@@ -500,6 +500,148 @@ struct FinderSyncRegistrationTests {
         }
     }
 
+    @Test func relaunchPollsForADelayedTargetInsteadOfStartingTheExecutable() throws {
+        var running = false
+        var runningChecks = 0
+        var openCalls = 0
+        var directLaunchCalls = 0
+        var pauseCalls = 0
+
+        try UpdaterLaunchPlan.relaunch(
+            isRunning: {
+                runningChecks += 1
+                return running
+            },
+            openBundle: {
+                openCalls += 1
+            },
+            startExecutable: {
+                directLaunchCalls += 1
+                running = true
+            },
+            pause: {
+                pauseCalls += 1
+                running = true
+            }
+        )
+
+        #expect(runningChecks > 1)
+        #expect(openCalls == 1)
+        #expect(pauseCalls > 0)
+        #expect(directLaunchCalls == 0)
+    }
+
+    @Test func relaunchReturnsImmediatelyWhenTheTargetIsAlreadyRunning() throws {
+        var runningChecks = 0
+        var openCalls = 0
+        var directLaunchCalls = 0
+        var pauseCalls = 0
+
+        try UpdaterLaunchPlan.relaunch(
+            isRunning: {
+                runningChecks += 1
+                return true
+            },
+            openBundle: {
+                openCalls += 1
+            },
+            startExecutable: {
+                directLaunchCalls += 1
+            },
+            pause: {
+                pauseCalls += 1
+            }
+        )
+
+        #expect(runningChecks > 0)
+        #expect(openCalls == 0)
+        #expect(directLaunchCalls == 0)
+        #expect(pauseCalls == 0)
+    }
+
+    @Test func relaunchFallsBackToDirectLaunchWhenSystemOpenFails() throws {
+        enum Failure: Error { case systemOpen }
+
+        var running = false
+        var openCalls = 0
+        var directLaunchCalls = 0
+        var openAttemptedBeforeDirectLaunch = false
+
+        try UpdaterLaunchPlan.relaunch(
+            isRunning: { running },
+            openBundle: {
+                openCalls += 1
+                openAttemptedBeforeDirectLaunch = true
+                throw Failure.systemOpen
+            },
+            startExecutable: {
+                directLaunchCalls += 1
+                #expect(openAttemptedBeforeDirectLaunch)
+                running = true
+            },
+            pause: {}
+        )
+
+        #expect(openCalls == 1)
+        #expect(directLaunchCalls == 1)
+        #expect(running)
+    }
+
+    @Test func relaunchTreatsSystemOpenWithoutARunningTargetAsAFailure() throws {
+        var running = false
+        var runningChecks = 0
+        var openCalls = 0
+        var directLaunchCalls = 0
+        var pauseCalls = 0
+
+        try UpdaterLaunchPlan.relaunch(
+            isRunning: {
+                runningChecks += 1
+                return running
+            },
+            openBundle: {
+                openCalls += 1
+            },
+            startExecutable: {
+                directLaunchCalls += 1
+                running = true
+            },
+            pause: {
+                pauseCalls += 1
+            }
+        )
+
+        #expect(runningChecks > 1)
+        #expect(openCalls == 1)
+        #expect(pauseCalls > 0)
+        #expect(directLaunchCalls == 1)
+        #expect(running)
+    }
+
+    @Test func relaunchPropagatesDirectExecutableLaunchFailure() {
+        enum Failure: Error, Equatable { case systemOpen, directExecutable }
+
+        var openCalls = 0
+        var directLaunchCalls = 0
+
+        #expect(throws: Failure.directExecutable) {
+            try UpdaterLaunchPlan.relaunch(
+                isRunning: { false },
+                openBundle: {
+                    openCalls += 1
+                    throw Failure.systemOpen
+                },
+                startExecutable: {
+                    directLaunchCalls += 1
+                    throw Failure.directExecutable
+                },
+                pause: {}
+            )
+        }
+        #expect(openCalls == 1)
+        #expect(directLaunchCalls == 1)
+    }
+
     private func withTemporaryJournal<T>(_ body: (FinderSyncRecoveryJournal) throws -> T) throws -> T {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("FinderSyncRegistrationTests-\(UUID().uuidString)", isDirectory: true)
