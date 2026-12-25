@@ -246,7 +246,7 @@ struct ClipboardItem: Codable, Hashable, Identifiable, Sendable {
     var canPastePlainText: Bool {
         contents.contains { content in
             let type = NSPasteboard.PasteboardType(content.type)
-            return (type == .string || type == .rtf || type == .html)
+            return (type == .string || type == .rtf || type == .html || Self.imageTypeRawValues.contains(content.type))
                 && (content.value?.isEmpty == false || content.isExternal)
         }
     }

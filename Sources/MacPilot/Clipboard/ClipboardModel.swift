@@ -72,7 +72,10 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
     }
     /// 悬停详情列的状态机。视图通过本模型观察它（见 `observations`）。
     let preview = ClipboardPreviewController()
-    let previewOCR = ClipboardPreviewOCRCache()
+    let previewOCR: ClipboardPreviewOCRCache
+    @Published private(set) var ocrPasteItemID: UUID?
+    @Published private(set) var ocrPasteError: String?
+    private(set) var ocrPasteTask: Task<Void, Never>?
     private let monitor: ClipboardMonitor
     private let retentionTask = BackgroundTask()
     var diagnosticTaskCount: Int { (monitor.isRunning ? 1 : 0) + (retentionTask.isRunning ? 1 : 0) }
@@ -85,9 +88,14 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
     private var observations: [AnyCancellable] = []
     private var historyObservation: AnyCancellable?
 
-    init(historyStorageURL: URL? = nil, monitor: ClipboardMonitor = ClipboardMonitor()) {
+    init(
+        historyStorageURL: URL? = nil,
+        monitor: ClipboardMonitor = ClipboardMonitor(),
+        previewOCR: ClipboardPreviewOCRCache = ClipboardPreviewOCRCache()
+    ) {
         self.historyStorageURL = historyStorageURL
         self.monitor = monitor
+        self.previewOCR = previewOCR
         // The history JSON and image references are loaded on first use, not
         // every time a menu-bar process launches with Clipboard disabled.
         observations = [preview.objectWillChange.sink { [weak self] _ in
@@ -249,6 +257,7 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
     }
 
     func closePanel() {
+        cancelOCRPaste()
         preview.reset()
         panel?.close()
         panel = nil
@@ -257,6 +266,7 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
 
     private func makePanel() -> ClipboardPanel {
         let panel = ClipboardPanel { [weak self] in
+            self?.cancelOCRPaste()
             self?.monitor.isSuspended = false
         } content: {
             ClipboardPanelContent(model: self)
@@ -297,12 +307,59 @@ final class ClipboardModel: ObservableObject, ManagedFeature, FeatureResourceRep
             if action == .paste { monitor.paste() }
         case .pasteWithoutFormatting:
             guard let text = item.plainTextForPaste else { return }
-            closePanel()
-            guard monitor.copy(text, source: item.application) else { return }
-            monitor.paste()
+            pastePlainText(text, from: item)
+            return
         }
         history.recordUse(of: item)
         history.searchQuery = ""
+    }
+
+    private func pastePlainText(_ text: String, from item: ClipboardItem) {
+        closePanel()
+        guard monitor.copy(text, source: item.application) else { return }
+        monitor.paste()
+        history.recordUse(of: item)
+        history.searchQuery = ""
+    }
+
+    /// Only the explicit row button requests OCR. A normal click still uses the original image.
+    func pastePlainTextFromRow(
+        _ item: ClipboardItem,
+        using recognize: @escaping @MainActor (ClipboardItem) async -> ClipboardPreviewOCR = {
+            await ClipboardPreviewOCR.recognize($0)
+        }
+    ) {
+        guard item.isImage else {
+            performAction(on: item, action: .pasteWithoutFormatting)
+            return
+        }
+        guard ocrPasteItemID != item.id else { return }
+        cancelOCRPaste()
+        ocrPasteItemID = item.id
+        let changeCount = monitor.pasteboardChangeCount
+        ocrPasteTask = Task { [weak self, previewOCR] in
+            let result = await previewOCR.result(for: item, using: recognize)
+            guard let self, !Task.isCancelled else { return }
+            self.ocrPasteTask = nil
+            self.ocrPasteItemID = nil
+            // The panel can lose key status before its deferred close callback.
+            guard self.panel?.isKeyWindow != false,
+                  self.monitor.pasteboardChangeCount == changeCount,
+                  self.history.items.contains(where: { $0.id == item.id }) else { return }
+            guard case .text(let text) = result,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                self.ocrPasteError = self.t(result == .failed ? "scOCRFailed" : "scOCRNoText")
+                return
+            }
+            self.pastePlainText(text, from: item)
+        }
+    }
+
+    private func cancelOCRPaste() {
+        ocrPasteTask?.cancel()
+        ocrPasteTask = nil
+        if ocrPasteItemID != nil { ocrPasteItemID = nil }
+        if ocrPasteError != nil { ocrPasteError = nil }
     }
 
     func copyRecognizedText(_ text: String, for item: ClipboardItem) -> Bool {

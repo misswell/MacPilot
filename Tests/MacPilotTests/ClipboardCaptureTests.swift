@@ -149,7 +149,8 @@ struct ClipboardCaptureTests {
 
         for type in [NSPasteboard.PasteboardType.png, .fileURL] {
             let nonText = ClipboardItem(contents: [ClipboardContent(type: type.rawValue, value: Data([1]))])
-            #expect(!nonText.canPastePlainText)
+            #expect(nonText.canPastePlainText == (type == .png))
+            // The row button can request OCR. Existing modifier actions stay synchronous.
             let count = board.changeCount
             model.performAction(on: nonText, action: .pasteWithoutFormatting)
             #expect(board.changeCount == count)

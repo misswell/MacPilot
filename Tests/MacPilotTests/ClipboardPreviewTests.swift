@@ -264,12 +264,34 @@ struct ClipboardPreviewTests {
         // 不能把 B 的计时器一起取消掉，否则贴着边界滑动就永远出不来详情。
         controller.beginHover(second)
         controller.endHover(first)
-        #expect(signals == [true, false])
-        #expect(controller.item == nil)
+        #expect(signals == [true])
+        #expect(controller.item?.id == first.id)
+        #expect(clock.delays == [0.7, 0.7])
 
         clock.fireAll()
         #expect(controller.item?.id == second.id)
-        #expect(signals == [true, false, true])
+        #expect(signals == [true])
+    }
+
+    @Test func crossingSeveralRowsToReachTheCopyButtonKeepsTheOriginalImage() {
+        let (controller, clock) = makeController()
+        let image = makeImageItem()
+        let middle = makeTextItem("passing")
+        let last = makeTextItem("passing too")
+        controller.beginHover(image)
+        clock.fireNext()
+        controller.endHover(image)
+        controller.beginHover(middle)
+        controller.endHover(middle)
+        controller.beginHover(last)
+        controller.beginPreviewSurfaceHover(for: image.id)
+        clock.fireAll()
+        #expect(controller.item?.id == image.id)
+        controller.endHover(last)
+        clock.fireAll()
+        #expect(controller.item?.id == image.id)
+        controller.endPreviewSurfaceHover(for: image.id)
+        #expect(controller.item == nil)
     }
 
     @Test func hoveringThePreviewSurfaceKeepsTheDetailOpen() {
@@ -559,6 +581,91 @@ extension ClipboardPreviewTests {
             waiters.removeAll()
             for waiter in pending { waiter.resume() }
         }
+    }
+
+    @Test func imageRowPastesOnlyRecognizedTextOnceAndReusesThePreviewCache() async throws {
+        let directory = try makeOCRDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var pastes = 0
+        let cache = ClipboardPreviewOCRCache(directory: directory)
+        let model = ClipboardModel(
+            historyStorageURL: directory.appendingPathComponent("history.json"),
+            monitor: ClipboardMonitor(pasteboard: board, pasteAction: { pastes += 1 }),
+            previewOCR: cache
+        )
+        model.applyLoadedSettings(ClipboardSettings(pasteByDefault: false), activate: false)
+        defer { model.shutdown() }
+        var image = try makeOCRItem(in: directory)
+        image.title = "截图"
+        image.application = "test.source"
+        image.contents.append(ClipboardContent(type: NSPasteboard.PasteboardType.string.rawValue, value: Data("caption".utf8)))
+        let item = model.history.add(image)
+        model.history.searchQuery = "截图"
+        let text = "  识别的文字\nMacPilot  "
+        var calls = 0
+        model.pastePlainTextFromRow(item) { _ in calls += 1; return .text(text) }
+        model.pastePlainTextFromRow(item) { _ in Issue.record("Duplicate request"); return .failed }
+        #expect(model.ocrPasteItemID == item.id)
+        await model.ocrPasteTask?.value
+        #expect(pastes == 1)
+        #expect(board.string(forType: .string) == text)
+        #expect(board.string(forType: .source) == image.application)
+        #expect(board.availableType(from: [.png, .rtf, .html, .fileURL]) == nil)
+        #expect(model.history.searchQuery.isEmpty)
+        #expect(model.history.allItems.count == 1)
+        #expect(model.history.allItems.first?.contents == item.contents)
+        #expect(model.history.allItems.first?.numberOfCopies == item.numberOfCopies + 1)
+        #expect(model.ocrPasteItemID == nil)
+        model.pastePlainTextFromRow(item) { _ in calls += 1; return .failed }
+        await model.ocrPasteTask?.value
+        #expect(pastes == 2)
+        #expect(calls == 1)
+    }
+
+    @Test func unsuccessfulOrSupersededImagePasteNeverOverwritesTheClipboard() async throws {
+        let directory = try makeOCRDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = ClipboardModel(
+            historyStorageURL: directory.appendingPathComponent("history.json"),
+            monitor: ClipboardMonitor(pasteboard: board, pasteAction: { Issue.record("Unexpected paste") }),
+            previewOCR: ClipboardPreviewOCRCache(directory: directory)
+        )
+        defer { model.shutdown() }
+        let item = model.history.add(try makeOCRItem(in: directory))
+        board.setString("original", forType: .string)
+        let count = board.changeCount
+        for result in [ClipboardPreviewOCR.failed, .empty] {
+            model.pastePlainTextFromRow(item) { _ in result }
+            await model.ocrPasteTask?.value
+            #expect(model.ocrPasteError == model.t(result == .failed ? "scOCRFailed" : "scOCRNoText"))
+            #expect(board.changeCount == count)
+            #expect(model.history.allItems.first?.numberOfCopies == item.numberOfCopies)
+        }
+
+        let another = model.history.add(try makeOCRItem(in: directory, bytes: Data([4])))
+        let entered = OCRLatch(), release = OCRLatch()
+        model.pastePlainTextFromRow(another) { _ in
+            entered.signal()
+            await release.wait()
+            return .text("late")
+        }
+        let pending = model.ocrPasteTask
+        await entered.wait()
+        model.closePanel()
+        release.signal()
+        await pending?.value
+        #expect(model.ocrPasteTask == nil)
+        #expect(board.changeCount == count)
+
+        model.pastePlainTextFromRow(another) { _ in Issue.record("Expected cache hit"); return .failed }
+        board.clearContents()
+        board.setString("newer", forType: .string)
+        await model.ocrPasteTask?.value
+        #expect(board.string(forType: .string) == "newer")
     }
 
     @Test func ocrCacheReusesResultsAndRetriesFailures() async throws {

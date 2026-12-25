@@ -23,6 +23,23 @@ struct ClipboardPanelPlacementTests {
         #expect(frame == NSRect(x: 520, y: 548, width: 400, height: 340))
     }
 
+    @Test func panelClipsTheContentAndSystemShadowToTheSameRoundedOutline() throws {
+        let directory = ClipboardContentStoreIsolation.isolate()
+        defer { ClipboardContentStoreIsolation.restore(directory) }
+        let model = ClipboardModel(historyStorageURL: directory.appendingPathComponent("history.json"))
+        defer { model.shutdown() }
+        let panel = ClipboardPanel(onClose: {}) { ClipboardPanelContent(model: model) }
+        defer { panel.close() }
+        #expect(!panel.isOpaque && panel.hasShadow)
+        for expanded in [false, true] {
+            panel.setContentSize(NSSize(width: ClipboardPanelLayout.width(showsPreview: expanded), height: 340))
+            let layer = try #require(panel.contentView?.layer)
+            #expect(layer.masksToBounds)
+            #expect(layer.cornerCurve == .continuous)
+            #expect(layer.cornerRadius == ClipboardPanelLayout.cornerRadius)
+        }
+    }
+
     @Test func reopeningRestoresTheDraggedPositionAndKeepsTheHeaderStableWhenHistoryChanges() {
         let dragged = NSRect(x: 175, y: 210, width: 400, height: 340)
         let position = ClipboardPanelPosition(frame: dragged)

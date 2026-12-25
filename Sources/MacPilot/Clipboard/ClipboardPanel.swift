@@ -83,6 +83,11 @@ final class ClipboardPanel: NSPanel, NSWindowDelegate {
         delegate = self
 
         contentView = contentHostingView
+        // Match the material outline so AppKit casts one rounded window shadow.
+        contentHostingView.wantsLayer = true
+        contentHostingView.layer?.cornerRadius = ClipboardPanelLayout.cornerRadius
+        contentHostingView.layer?.cornerCurve = .continuous
+        contentHostingView.layer?.masksToBounds = true
     }
 
     func open() {
@@ -313,7 +318,6 @@ struct ClipboardPanelContent: View {
         .background {
             RoundedRectangle(cornerRadius: ClipboardPanelLayout.cornerRadius, style: .continuous)
                 .fill(.ultraThinMaterial)
-                .shadow(color: .black.opacity(0.18), radius: 22, y: 8)
         }
         .overlay {
             RoundedRectangle(cornerRadius: ClipboardPanelLayout.cornerRadius, style: .continuous)
@@ -435,12 +439,15 @@ struct ClipboardPanelContent: View {
                                 shortcut: shortcutLabels[item.id],
                                 isSelected: index == model.history.selectedIndex,
                                 imageLabel: model.t("clipboardImageLabel"),
-                                plainTextLabel: model.t("clipboardPastePlainText"),
+                                plainTextLabel: item.isImage
+                                    ? model.t("scToolOCR") + " → " + model.t("clipboardPastePlainText")
+                                    : model.t("clipboardPastePlainText"),
+                                isRecognizing: model.ocrPasteItemID == item.id,
                                 onSelect: {
                                     model.performAction(on: item, modifierFlags: NSEvent.modifierFlags)
                                 },
                                 onPastePlainText: {
-                                    model.performAction(on: item, action: .pasteWithoutFormatting)
+                                    model.pastePlainTextFromRow(item)
                                 }
                             )
                             .id(item.id)
@@ -494,7 +501,7 @@ struct ClipboardPanelContent: View {
 
     private var footer: some View {
         HStack(spacing: 9) {
-            Text(model.t("clipboardItemCount", model.history.items.count))
+            Text(model.ocrPasteError ?? model.t("clipboardItemCount", model.history.items.count))
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
             Spacer(minLength: 4)
@@ -561,6 +568,7 @@ private struct ClipboardItemRow: View {
     let isSelected: Bool
     let imageLabel: String
     let plainTextLabel: String
+    let isRecognizing: Bool
     let onSelect: () -> Void
     let onPastePlainText: () -> Void
 
@@ -574,15 +582,21 @@ private struct ClipboardItemRow: View {
         HStack(spacing: 0) {
             selectionButton
             Button(action: onPastePlainText) {
-                Image(systemName: "textformat")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                    .frame(width: 24, height: 20)
-                    .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
-                    .frame(width: 32, height: ClipboardPanelLayout.rowHeight)
-                    .contentShape(Rectangle())
+                Group {
+                    if isRecognizing {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: item.isImage ? "text.viewfinder" : "textformat")
+                    }
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                .frame(width: 24, height: 20)
+                .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                .frame(width: 32, height: ClipboardPanelLayout.rowHeight)
+                .contentShape(Rectangle())
             }
-            .disabled(!item.canPastePlainText)
+            .disabled(isRecognizing || !item.canPastePlainText)
             .accessibilityLabel(Text(plainTextLabel))
             .help(plainTextLabel)
         }

@@ -133,7 +133,7 @@ struct ClipboardPreviewDetail {
 final class ClipboardPreviewController: ObservableObject {
     static let defaultHoverDelay: TimeInterval = 0.7
     /// 指针离开某一行后给一点余量：划进右侧详情列不该把详情收掉（那里可以选文字），
-    /// 但划向另一行会立刻收起并重新计时，所以余量不会被感知成迟钝。
+    /// 进入另一行后保留原详情，停满 hoverDelay 才切换。
     static let hideGrace: TimeInterval = 0.15
 
     /// 到点后要执行的动作。
@@ -178,10 +178,13 @@ final class ClipboardPreviewController: ObservableObject {
         // 重排可能使同一行先退出再进入。保留已加载的大图、选区和 OCR 任务。
         surfaceID = nil
         guard self.item?.id != item.id else { return }
-        // 换行即离开上一条：先收起它，别把旧详情挂在新行的等待期上。
-        hide()
+        // 斜穿其他行去右栏时保持原详情和窗口宽度，停稳后直接替换内容。
         schedule(delay) { [weak self] in
             guard let self, self.openToken == token, self.hoveredID == item.id else { return }
+            if let current = self.item, self.pointerOverDetail(current.id) {
+                self.beginPreviewSurfaceHover(for: current.id)
+                return
+            }
             self.show(item)
         }
     }
@@ -199,6 +202,8 @@ final class ClipboardPreviewController: ObservableObject {
     /// 指针进入详情列：取消离开行时的宽限计时，保持当前详情。
     func beginPreviewSurfaceHover(for id: UUID) {
         guard item?.id == id else { return }
+        hoveredID = nil
+        openToken = UUID()
         surfaceID = id
         hideToken = UUID()
     }
@@ -405,6 +410,10 @@ struct ClipboardPreviewColumn: View {
         .onHover { hovering in
             if hovering {
                 model.preview.beginPreviewSurfaceHover(for: item.id)
+                if model.preview.item?.id == item.id,
+                   let index = model.history.items.firstIndex(where: { $0.id == item.id }) {
+                    model.history.selectItem(at: index)
+                }
             } else {
                 model.preview.endPreviewSurfaceHover(for: item.id)
             }
@@ -414,6 +423,11 @@ struct ClipboardPreviewColumn: View {
             let detail = ClipboardPreviewDetail(item: target)
             loaded = Loaded(id: target.id, detail: detail)
             guard detail.image != nil else { return }
+            // A later hover must not cancel the recognition explicitly requested by a click.
+            if let paste = model.ocrPasteTask, model.ocrPasteItemID != target.id {
+                await paste.value
+                guard !Task.isCancelled, model.preview.item?.id == target.id else { return }
+            }
             let result = await model.previewOCR.result(for: target)
             guard !Task.isCancelled, loaded?.id == target.id, model.preview.item?.id == target.id else { return }
             loaded?.recognition = result

@@ -15,7 +15,7 @@
 
 - 在加载/裁剪持久记录**之前**把配置的 `storageLimit` 传进 `ClipboardHistory`。初始化之后再应用上限会按默认上限永久丢弃历史及其内容文件。
 - 历史不因年龄过期。保持计数/2 GiB 内容上限与重复合并；两种 UI 语言都披露这些行为。不删除已持久化的设置键。
-- 预览可见性变化只调整面板右缘，无 AppKit/SwiftUI 动画。整行悬停 0.7 秒展开，行内移动不重新计时，保留行→预览的短宽限期。仅展开图片详情时在后台做本地 OCR，过期结果不得回写，识别本身不改剪贴板。
+- 预览可见性变化只调整面板右缘，无 AppKit/SwiftUI 动画。整行悬停 0.7 秒展开或切换，行内移动不重新计时，途经其他行进入右栏保留原详情。仅展开图片详情或点击图片行尾按钮时按需做本地 OCR，过期结果不得回写，识别本身不改剪贴板。
 - 用隔离的 `Clipboard` 套件验证（含 Model 设置 → 首次历史加载 → flush/reload）。**绝不修改用户实时历史或通用 pasteboard。**
 - 多屏选择测试必须到达 `SnapzyAreaSelectionController` 与 `FrozenAreaCaptureSession`，不能只测旧裁剪 helper。注入 presentation/cursor 效果让测试窗口不可见。直接 handler 通过不等于 WindowServer 真实指针事件路由正确。
 - 智能元素 resolver 返回屏幕坐标；overlay 选择 delegate 接受 view 本地坐标。每个边界**恰好换算一次**（含 content-view inset）。覆盖已识别元素单击与非零原点显示器上的手动/智能拖拽。

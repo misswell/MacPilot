@@ -23,6 +23,7 @@ final class ClipboardMonitor {
     private var changeCount: Int
 
     private let pasteboard: NSPasteboard
+    var pasteboardChangeCount: Int { pasteboard.changeCount }
     private let pasteAction: @MainActor () -> Void
     private let pollingTask = BackgroundTask()
     private var screenshotObservation: AnyCancellable?
