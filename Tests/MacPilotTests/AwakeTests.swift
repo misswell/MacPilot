@@ -5,9 +5,12 @@ import Testing
 @MainActor
 struct AwakeTests {
     @Test func menuBarIconReflectsAwakeSessionState() {
-        #expect(MenuBarIcon.systemImage(awakeActive: true, enforcing: false) == "sun.max.fill")
-        #expect(MenuBarIcon.systemImage(awakeActive: false, enforcing: true) == "timer")
-        #expect(MenuBarIcon.systemImage(awakeActive: false, enforcing: false) == "pause.circle")
+        let data = MenuBarCoffeeTelemetry(batteryPercent: 80, wifiDots: 2)
+        let active = MenuBarCoffeeIcon(awake: true, needsAttention: false, telemetry: data)
+        let idle = MenuBarCoffeeIcon(awake: false, needsAttention: false, telemetry: data)
+        #expect(active == .cup(awake: true, telemetry: data))
+        #expect(idle == .cup(awake: false, telemetry: data))
+        #expect(active != idle)
     }
 
     @Test func standardPolicyAllowsDisplaySleepWhileBlockingSystemSleep() {

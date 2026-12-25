@@ -26,8 +26,8 @@ struct HomeAttentionTests {
     @Test func noFailureMeansNoRowAndNoWarningIcon() {
         let issues = HomeAttentionIssue.active(assertionFailure: nil, closedLidFailure: nil)
         #expect(issues.isEmpty)
-        #expect(MenuBarIcon.systemImage(awakeActive: false, enforcing: false,
-            needsAttention: !issues.isEmpty) == "pause.circle")
+        #expect(MenuBarCoffeeIcon(awake: false, needsAttention: !issues.isEmpty,
+            telemetry: .unknown) == .cup(awake: false, telemetry: .unknown))
     }
 
     @Test func eachFailureAddsExactlyOneRowAndTheWarningIcon() {
@@ -37,8 +37,8 @@ struct HomeAttentionTests {
                 closedLidFailure: closedLidFailure(of: issue)
             )
             #expect(issues == [issue])
-            #expect(MenuBarIcon.systemImage(awakeActive: false, enforcing: false,
-                needsAttention: !issues.isEmpty) == "exclamationmark.triangle")
+            #expect(MenuBarCoffeeIcon(awake: false, needsAttention: !issues.isEmpty,
+                telemetry: .unknown) == .warning)
         }
         let both = HomeAttentionIssue.active(
             assertionFailure: .init(kind: .systemSleep, operation: "create", code: "code"),
@@ -56,8 +56,8 @@ struct HomeAttentionTests {
                 )
                 let expected = enabled && protected
                 #expect(issues.contains(.windowSwitcherSecureInput) == expected)
-                #expect(MenuBarIcon.systemImage(awakeActive: false, enforcing: false,
-                    needsAttention: !issues.isEmpty) == (expected ? "exclamationmark.triangle" : "pause.circle"))
+                #expect(MenuBarCoffeeIcon(awake: false, needsAttention: !issues.isEmpty,
+                    telemetry: .unknown) == (expected ? .warning : .cup(awake: false, telemetry: .unknown)))
             }
         }
         let retirement = ClosedLidSleepFailure.requestFailed("diagnostic").duringRetirement()
@@ -68,8 +68,8 @@ struct HomeAttentionTests {
         #expect(combined.count == 3)
         #expect(combined.contains(.closedLid(retirement)))
         #expect(combined.contains(.windowSwitcherSecureInput))
-        #expect(MenuBarIcon.systemImage(awakeActive: true, enforcing: true,
-            needsAttention: !combined.isEmpty) == "exclamationmark.triangle")
+        #expect(MenuBarCoffeeIcon(awake: true, needsAttention: !combined.isEmpty,
+            telemetry: .unknown) == .warning)
     }
 
     @Test func secureInputCopyAndMouseActionAreLocalized() {

@@ -35,7 +35,7 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
     private let screens: @MainActor () -> [MenuBarDisplay]
     private let pointer: @MainActor () -> CGPoint
     private let menuFactory: (@MainActor (MenuBarDisplayController) -> NSMenu)?
-    private let iconName: @MainActor () -> String
+    private let iconSource: @MainActor (MenuBarCoffeeTelemetry) -> MenuBarCoffeeIcon
     private let debounce: Duration
     private let insertionDelay: Duration
     private let pauseAfterRemoval: @MainActor () async -> Void
@@ -54,7 +54,9 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
     /// Runs a block on a later main-queue turn. Injectable so tests can drain
     /// the post-close session drop themselves.
     private let scheduleDeferred: @MainActor (@escaping @MainActor () -> Void) -> Void
-    private var lastIconName: String?
+    private var lastIcon: MenuBarCoffeeIcon?
+    private var telemetry = MenuBarCoffeeTelemetry.unknown
+    private var sampling: AnyCancellable?
     /// The menu the status item owns. AppKit positions, highlights and tracks it
     /// exactly like a system status menu; the controller only supplies content.
     private var ownedMenu: NSMenu?
@@ -72,7 +74,9 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
         insertionDelay: Duration = .milliseconds(80),
         pauseAfterRemoval: @escaping @MainActor () async -> Void = {},
         menuFactory: (@MainActor (MenuBarDisplayController) -> NSMenu)? = nil,
-        iconName: @escaping @MainActor () -> String = { "timer" },
+        iconSource: @escaping @MainActor (MenuBarCoffeeTelemetry) -> MenuBarCoffeeIcon = {
+            .cup(awake: false, telemetry: $0)
+        },
         makeStatusItem: @escaping @MainActor () -> any MenuBarStatusItem = {
             NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         },
@@ -90,7 +94,7 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
         self.insertionDelay = insertionDelay
         self.pauseAfterRemoval = pauseAfterRemoval
         self.menuFactory = menuFactory
-        self.iconName = iconName
+        self.iconSource = iconSource
         self.makeStatusItem = makeStatusItem
         self.removeItem = removeItem
         self.scheduleDeferred = scheduleDeferred
@@ -145,6 +149,7 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
         subscriptions = nil
         iconSubscriptions.removeAll()
         if reinserting { finishInsertion() }
+        sampling = nil
         needsReinsert = false
         targetUUID = nil
     }
@@ -241,10 +246,7 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
                   !self.screens().isEmpty else { return }
             self.reinserting = true
             self.isInserted = false
-            if let item = self.statusItem {
-                removeItem(item)
-                self.statusItem = nil
-            }
+            self.removeStatusItem()
             await self.pauseAfterRemoval()
             // The item is out of the menu bar from here on. This sleep is
             // cancellable, so every exit — including a cancellation — has to
@@ -279,8 +281,17 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
         item.menu = makeOwnedMenu()
         statusItem = item
         item.button?.setAccessibilityLabel("MacPilot")
-        lastIconName = nil
+        lastIcon = nil
         updateIcon()
+        if item.button != nil {
+            let task = Task { @MainActor [weak self] in
+                await MenuBarCoffeeTelemetry.observe { [weak self] sample in
+                    self?.telemetry = sample
+                    self?.updateIcon()
+                }
+            }
+            sampling = AnyCancellable { task.cancel() }
+        }
         // AppKit restores visibility when autosaveName is assigned, including
         // a hidden value left by the previous removal. Our enabled setting
         // owns visibility, so a newly installed item must explicitly be shown.
@@ -297,17 +308,18 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
 
     private func removeStatusItem() {
         guard let item = statusItem else { return }
+        sampling = nil
         item.menu = nil
         removeItem(item)
         statusItem = nil
         ownedMenu = nil
         menuSession = nil
-        lastIconName = nil
+        lastIcon = nil
     }
 
     private func updateIcon() {
         ensureInstalled()
-        applyIcon(name: iconName())
+        applyIcon(iconSource(telemetry))
     }
 
     /// Applies the icon directly on the `NSStatusBarButton`.
@@ -317,14 +329,10 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
     /// when empty vs 909 ms/1704 ms at 30/90 rows). The popup reads a fixed
     /// `MenuBarMenuSession` snapshot taken when it opens, so the button never
     /// owns menu state.
-    private func applyIcon(name: String) {
-        guard name != lastIconName else { return }
-        lastIconName = name
-        guard let button = statusItem?.button,
-              let image = NSImage(systemSymbolName: name, accessibilityDescription: "MacPilot") else { return }
-        image.isTemplate = true
-        image.size = NSSize(width: 18, height: 18)
-        button.image = image
+    private func applyIcon(_ icon: MenuBarCoffeeIcon) {
+        guard icon != lastIcon, let button = statusItem?.button else { return }
+        lastIcon = icon
+        button.image = icon.image()
         button.attributedTitle = NSAttributedString(string: "")
         button.imagePosition = .imageOnly
         (statusItem as? NSStatusItem)?.length = NSStatusItem.squareLength

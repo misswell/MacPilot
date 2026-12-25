@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-26：咖啡时间菜单栏图标（未发布，待实机验收）
+
+原图标只显示单个系统符号 → 原生按钮与旧版菜单共用电量弧、唤醒蒸汽和四级 Wi-Fi 信号，告警优先，移除图标即取消采样，不重建菜单 → `MenuBarCoffeeIconTests`、`MenuBarCoffeeTelemetryTests`、`MenuBarDisplayControllerTests`、`MenuBarIconLabelTests`。
+
 ## 2026-12-25：更新替换后未自动重启（待随 v1.2.5-beta.16 发布，待实机升级验收）
 
 beta.13 → beta.15 直启时系统签名验证被中断，旧更新器只检查启动请求 → 先由 LaunchServices 打开安装路径，核实目标进程，未启动才直启并检查早退；在启动前写入回滚记录，保留原签名和 FinderSync 恢复约束 → `FinderSyncRegistrationTests`、`SoftwareUpdateInstallerTests`、`VersionSwitchRecoveryTests`。

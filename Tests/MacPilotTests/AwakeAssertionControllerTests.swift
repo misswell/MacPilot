@@ -181,8 +181,8 @@ struct AwakeAssertionControllerTests {
         manager.startManualSession()
         #expect(manager.isActive)
         #expect(!manager.isKeepingAwake)
-        #expect(MenuBarIcon.systemImage(awakeActive: manager.isKeepingAwake, enforcing: false,
-            needsAttention: manager.hasAttentionIssue) == "exclamationmark.triangle")
+        #expect(MenuBarCoffeeIcon(awake: manager.isKeepingAwake, needsAttention: manager.hasAttentionIssue,
+            telemetry: .unknown) == .warning)
         // The warning icon must have a matching row on the Home page.
         #expect(manager.attentionIssues == [.assertion(manager.lastAssertionFailure!)])
         api.createErrorType = nil

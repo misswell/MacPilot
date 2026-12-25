@@ -153,15 +153,10 @@ final class MacPilotAppServices: ObservableObject {
                     showMainWindow: {
                         opener.requestOpen()
                     }).environmentObject(model))
-            }, iconName: { [weak model] in
-                guard let model else { return "timer" }
-                return MenuBarIcon.systemImage(
-                    awakeActive: model.awake.isKeepingAwake,
-                    enforcing: model.isFeatureEnabled(.exit) && model.isEnforcing,
-                    // The Home page explains exactly this list, never a
-                    // hand-picked subset.
-                    needsAttention: !model.homeAttentionIssues.isEmpty
-                )
+            }, iconSource: { [weak model] telemetry in
+                MenuBarCoffeeIcon(awake: model?.awake.isKeepingAwake == true,
+                                  needsAttention: model?.homeAttentionIssues.isEmpty == false,
+                                  telemetry: telemetry)
             })
         } else {
             controller = MenuBarDisplayController()
@@ -256,25 +251,16 @@ private struct MainWindowSceneCommands: Commands {
     }
 }
 
-enum MenuBarIcon {
-    static func systemImage(awakeActive: Bool, enforcing: Bool, needsAttention: Bool = false) -> String {
-        if needsAttention { return "exclamationmark.triangle" }
-        return awakeActive ? "sun.max.fill" : (enforcing ? "timer" : "pause.circle")
-    }
-}
-
 private struct MenuBarIconView: View {
     @ObservedObject var awake: AwakeSessionManager
-    @ObservedObject var model: MacPilotModel
     let needsAttention: Bool
+    @State private var telemetry = MenuBarCoffeeTelemetry.unknown
 
     var body: some View {
-        Image(systemName: MenuBarIcon.systemImage(
-            awakeActive: awake.isKeepingAwake,
-            enforcing: model.isFeatureEnabled(.exit) && model.isEnforcing,
-            needsAttention: needsAttention
-        ))
-        .contentShape(Rectangle())
+        Image(nsImage: MenuBarCoffeeIcon(awake: awake.isKeepingAwake, needsAttention: needsAttention,
+                                         telemetry: telemetry).image())
+            .contentShape(Rectangle())
+            .task { await MenuBarCoffeeTelemetry.observe { telemetry = $0 } }
     }
 }
 
@@ -6831,7 +6817,7 @@ struct MenuBarView: View {
         if isMenuContent {
             menuContent
         } else {
-            MenuBarIconView(awake: awake, model: model, needsAttention: !model.homeAttentionIssues.isEmpty)
+            MenuBarIconView(awake: awake, needsAttention: !model.homeAttentionIssues.isEmpty)
         }
     }
 
