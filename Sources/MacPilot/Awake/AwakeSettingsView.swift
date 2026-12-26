@@ -1,24 +1,38 @@
 import SwiftUI
 
-private enum AwakeDefaultDurationPreset: String, CaseIterable, Identifiable {
-    case unlimited
-    case thirtyMinutes
-    case oneHour
-    case twoHours
-    case fourHours
+enum AwakeDefaultDurationPreset: Hashable {
+    case fixed(minutes: Int)
     case customDuration
     case untilDate
 
-    var id: String { rawValue }
+    // Shared by the settings picker, profile editor and screen-on submenu.
+    static let hourOptions: [(hours: Int, minutes: Int, duration: TimeInterval)] =
+        [2, 4, 6, 8, 12, 16, 24].map { ($0, $0 * 60, TimeInterval($0 * 3_600)) }
 
-    var minutes: Int? {
+    init(configuration: AwakeSessionProfileConfiguration, editingCustom: Bool = false) {
+        let minutes = configuration.durationMinutes
+        if configuration.untilDate != nil {
+            self = .untilDate
+        } else if editingCustom {
+            self = .customDuration
+        } else if [0, 30, 60].contains(minutes) || Self.hourOptions.contains(where: { $0.minutes == minutes }) {
+            self = .fixed(minutes: minutes)
+        } else {
+            self = .customDuration
+        }
+    }
+
+    func apply(to configuration: inout AwakeSessionProfileConfiguration, now: Date = Date()) {
         switch self {
-        case .unlimited: 0
-        case .thirtyMinutes: 30
-        case .oneHour: 60
-        case .twoHours: 120
-        case .fourHours: 240
-        case .customDuration, .untilDate: nil
+        case .fixed(let minutes):
+            configuration.untilDate = nil
+            configuration.durationMinutes = minutes
+        case .customDuration:
+            configuration.untilDate = nil
+            configuration.durationMinutes = max(1, configuration.durationMinutes)
+        case .untilDate:
+            configuration.untilDate = max(configuration.untilDate ?? now.addingTimeInterval(3600),
+                                          now.addingTimeInterval(60))
         }
     }
 }
@@ -702,20 +716,22 @@ private struct AwakeProfileSaveSheet: View {
     }
 }
 
-/// 方案时长预设。方案不提供「直到指定时间」：绝对日期保存后必然过期，
-/// 保存流程会把剩余时间折算成分钟。
 /// 所有创建和编辑入口共用的第一步会话选项。
 private struct AwakeSessionOptionsView: View {
     @EnvironmentObject private var model: MacPilotModel
     @Binding var configuration: AwakeSessionProfileConfiguration
+    // A typed value can equal a preset while the user is still editing it.
+    @State private var editingCustomDuration = false
 
     var body: some View {
         Picker(model.t("awakeSessionDuration"), selection: durationPresetBinding) {
-            Text(model.t("awakeUnlimited")).tag(AwakeDefaultDurationPreset.unlimited)
-            Text(model.t("awake30Minutes")).tag(AwakeDefaultDurationPreset.thirtyMinutes)
-            Text(model.t("awakeOneHour")).tag(AwakeDefaultDurationPreset.oneHour)
-            Text(model.t("awakeTwoHours")).tag(AwakeDefaultDurationPreset.twoHours)
-            Text(model.t("awakeFourHours")).tag(AwakeDefaultDurationPreset.fourHours)
+            Text(model.t("awakeUnlimited")).tag(AwakeDefaultDurationPreset.fixed(minutes: 0))
+            Text(model.t("awake30Minutes")).tag(AwakeDefaultDurationPreset.fixed(minutes: 30))
+            Text(model.t("awakeOneHour")).tag(AwakeDefaultDurationPreset.fixed(minutes: 60))
+            ForEach(AwakeDefaultDurationPreset.hourOptions, id: \.hours) { option in
+                Text(model.t("awakeScreenOnHours", option.hours))
+                    .tag(AwakeDefaultDurationPreset.fixed(minutes: option.minutes))
+            }
             Text(model.t("awakeCustomDuration")).tag(AwakeDefaultDurationPreset.customDuration)
             Text(model.t("awakeUntilDate")).tag(AwakeDefaultDurationPreset.untilDate)
         }
@@ -757,27 +773,15 @@ private struct AwakeSessionOptionsView: View {
     }
 
     private var durationPreset: AwakeDefaultDurationPreset {
-        if configuration.untilDate != nil { return .untilDate }
-        switch configuration.durationMinutes {
-        case 0: return .unlimited
-        case 30: return .thirtyMinutes
-        case 60: return .oneHour
-        case 120: return .twoHours
-        case 240: return .fourHours
-        default: return .customDuration
-        }
+        AwakeDefaultDurationPreset(configuration: configuration, editingCustom: editingCustomDuration)
     }
 
     private var durationPresetBinding: Binding<AwakeDefaultDurationPreset> {
         Binding(
             get: { durationPreset },
             set: { preset in
-                if preset == .untilDate {
-                    configuration.untilDate = max(configuration.untilDate ?? Date().addingTimeInterval(3600), Date().addingTimeInterval(60))
-                } else {
-                    configuration.untilDate = nil
-                    if let minutes = preset.minutes { configuration.durationMinutes = minutes }
-                }
+                editingCustomDuration = preset == .customDuration
+                preset.apply(to: &configuration)
             }
         )
     }
@@ -792,7 +796,10 @@ private struct AwakeSessionOptionsView: View {
     private var customDurationMinutesBinding: Binding<Int> {
         Binding(
             get: { max(1, configuration.durationMinutes) },
-            set: { configuration.durationMinutes = max(1, $0) }
+            set: { minutes in
+                editingCustomDuration = true
+                configuration.durationMinutes = max(1, minutes)
+            }
         )
     }
 
@@ -1195,9 +1202,6 @@ private struct AwakeSessionDetailRow: View {
 }
 
 struct AwakeMenuView: View {
-    static let screenOnHourOptions: [(hours: Int, duration: TimeInterval)] =
-        [2, 4, 6, 8, 12, 16, 24].map { ($0, TimeInterval($0 * 3_600)) }
-
     @EnvironmentObject private var model: MacPilotModel
     @ObservedObject var awake: AwakeSessionManager
     @ObservedObject var triggerEngine: AwakeTriggerEngine
@@ -1261,7 +1265,7 @@ struct AwakeMenuView: View {
             Menu(model.t("awakeDuration")) {
                 Button(model.t("awake30Minutes")) { _ = awake.startScreenOnSession(duration: 30 * 60) }
                 Button(model.t("awakeOneHour")) { _ = awake.startScreenOnSession(duration: 60 * 60) }
-                ForEach(Self.screenOnHourOptions, id: \.hours) { option in
+                ForEach(AwakeDefaultDurationPreset.hourOptions, id: \.hours) { option in
                     Button(model.t("awakeScreenOnHours", option.hours)) {
                         _ = awake.startScreenOnSession(duration: option.duration)
                     }

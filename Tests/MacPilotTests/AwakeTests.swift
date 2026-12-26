@@ -45,7 +45,7 @@ struct AwakeTests {
     }
 
     @Test func screenOnHourMenuOptionsKeepExpectedOrderDurationsAndLocalization() {
-        let options = AwakeMenuView.screenOnHourOptions
+        let options = AwakeDefaultDurationPreset.hourOptions
         #expect(options.map { $0.hours } == [2, 4, 6, 8, 12, 16, 24])
 
         for option in options {
@@ -66,7 +66,7 @@ struct AwakeTests {
         defer { manager.shutdown() }
 
         let originalDefaultPolicy = manager.settings.defaultPolicy
-        let duration = try #require(AwakeMenuView.screenOnHourOptions.last).duration
+        let duration = try #require(AwakeDefaultDurationPreset.hourOptions.last).duration
         let expectedEnd = currentDate.addingTimeInterval(86_400)
         let id = manager.startScreenOnSession(duration: duration)
         let session = manager.activeSessions.first { $0.id == id }
@@ -1415,6 +1415,81 @@ struct AwakeProfileTests {
 
 @MainActor
 struct AwakeProfileOptionParityTests {
+    @Test func longHourPresetsWriteMinutesClearUntilDateAndSurviveSaveRoundTrip() throws {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let deadline = now.addingTimeInterval(3_600)
+        let longHours = AwakeDefaultDurationPreset.hourOptions.filter { $0.hours >= 6 }
+        let store = AwakeProfileStore()
+        #expect(longHours.map { $0.hours } == [6, 8, 12, 16, 24])
+
+        for option in longHours {
+            var configuration = AwakeSessionProfileConfiguration.capture(from: .standard, now: now)
+            configuration.untilDate = deadline
+            let minutes = option.minutes
+            let preset = AwakeDefaultDurationPreset.fixed(minutes: minutes)
+            preset.apply(to: &configuration, now: now)
+
+            #expect(minutes == option.hours * 60)
+            #expect(AwakeDefaultDurationPreset(configuration: configuration) == preset)
+            #expect(configuration.durationMinutes == minutes)
+            #expect(configuration.untilDate == nil)
+            #expect(configuration.endCondition == .duration(option.duration))
+
+            var settings = AwakeSettings.standard
+            settings.defaultSession.usesUntilDate = true
+            settings.defaultSession.untilDate = deadline
+            configuration.applySessionSettings(to: &settings)
+            let reopened = AwakeSessionProfileConfiguration.capture(from: settings, now: now)
+            #expect(AwakeDefaultDurationPreset(configuration: reopened) == preset)
+            #expect(AwakeDefaultDurationPreset(configuration: reopened, editingCustom: true) == .customDuration)
+            #expect(reopened.endCondition == .duration(option.duration))
+
+            let saved = store.create(name: "\(option.hours) 小时", configuration: configuration)
+            let decoded = try JSONDecoder().decode(
+                AwakeSessionProfile.self,
+                from: JSONEncoder().encode(saved)
+            )
+            #expect(decoded.configuration.durationMinutes == minutes)
+            #expect(decoded.configuration.untilDate == nil)
+            #expect(decoded.configuration.endCondition == .duration(option.duration))
+        }
+    }
+
+    @Test func customUnlimitedAndUntilDatePresetsKeepPriority() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let deadline = now.addingTimeInterval(3_600)
+        var configuration = AwakeSessionProfileConfiguration.capture(from: .standard, now: now)
+        configuration.durationMinutes = 75
+        configuration.untilDate = deadline
+
+        #expect(configuration.endCondition == .date(deadline))
+        #expect(AwakeDefaultDurationPreset(configuration: configuration) == .untilDate)
+        #expect(AwakeDefaultDurationPreset(configuration: configuration, editingCustom: true) == .untilDate)
+        AwakeDefaultDurationPreset.untilDate.apply(to: &configuration, now: now)
+        #expect(configuration.durationMinutes == 75)
+        #expect(configuration.untilDate == deadline)
+        #expect(configuration.endCondition == .date(deadline))
+
+        configuration.untilDate = nil
+        #expect(AwakeDefaultDurationPreset(configuration: configuration) == .customDuration)
+        configuration.untilDate = deadline
+        AwakeDefaultDurationPreset.customDuration.apply(to: &configuration, now: now)
+        #expect(configuration.durationMinutes == 75)
+        #expect(configuration.untilDate == nil)
+        #expect(configuration.endCondition == .duration(75 * 60))
+
+        var unlimited = AwakeSessionProfileConfiguration.capture(from: .standard, now: now)
+        unlimited.durationMinutes = 0
+        let unlimitedPreset = AwakeDefaultDurationPreset(configuration: unlimited)
+        #expect(unlimitedPreset == .fixed(minutes: 0))
+        #expect(unlimited.endCondition == .manual)
+        unlimited.untilDate = deadline
+        unlimitedPreset.apply(to: &unlimited, now: now)
+        #expect(unlimited.durationMinutes == 0)
+        #expect(unlimited.untilDate == nil)
+        #expect(unlimited.endCondition == .manual)
+    }
+
     @Test func protectionChoicesSurviveSavingAndEditingAProfile() throws {
         var settings = AwakeSettings.standard
         settings.defaultSession.durationMinutes = 75
