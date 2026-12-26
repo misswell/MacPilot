@@ -96,10 +96,13 @@ enum AppProcessFamilyGrouper {
         for sample in standalone {
             var matchedAnchor: (path: String, name: String)?
             if let path = sample.executablePath, !isSystemExecutablePath(path) {
-                matchedAnchor = bundleEntries.values
-                    .filter { pathContainsAppName(path, appName: $0.anchor.name) }
-                    .max { $0.anchor.name.count < $1.anchor.name.count }?
-                    .anchor
+                // Split each path once. Probe the existing bundle dictionary at
+                // word boundaries instead of splitting it again for every app.
+                forEachAppNameCandidate(in: path) { key in
+                    guard let anchor = bundleEntries[key]?.anchor,
+                          anchor.name.count > (matchedAnchor?.name.count ?? 0) else { return }
+                    matchedAnchor = anchor
+                }
             }
             if let anchor = matchedAnchor {
                 families[anchor.name.lowercased(), default: []].append(
@@ -179,12 +182,21 @@ enum AppProcessFamilyGrouper {
     static func pathContainsAppName(_ path: String, appName: String) -> Bool {
         let target = appName.lowercased()
         guard !target.isEmpty else { return false }
-        return path.split(separator: "/").contains { component in
-            let lowered = component.lowercased()
-            return lowered == target
-                || lowered.hasPrefix(target + " ")
-                || lowered.hasPrefix(target + "-")
-                || lowered.hasPrefix(target + "_")
+        var found = false
+        forEachAppNameCandidate(in: path) { if $0 == target { found = true } }
+        return found
+    }
+
+    private static func forEachAppNameCandidate(in path: String, _ visit: (String) -> Void) {
+        for component in path.split(separator: "/") {
+            let name = component.lowercased()
+            visit(name)
+            for index in name.indices where index != name.startIndex {
+                switch name[index] {
+                case " ", "-", "_": visit(String(name[..<index]))
+                default: break
+                }
+            }
         }
     }
 

@@ -134,9 +134,6 @@ final class MacPilotAppServices: ObservableObject {
                 NotificationCenter.default.post(name: .macPilotDeepLink, object: url)
             }
         }
-        // Register tracking before the first lazily constructed native menu,
-        // so resource sections see that first session and refresh normally.
-        _ = MonitorMenuActivity.shared
         let controller: MenuBarDisplayController
         if #available(macOS 14.4, *) {
             controller = MenuBarDisplayController(menuFactory: { [weak model] context in
@@ -4871,7 +4868,7 @@ struct ContentView: View {
 
     var body: some View {
         NavigationSplitView {
-            Sidebar(section: $section)
+            Sidebar(section: $section, enabledSections: model.enabledSections, language: model.language)
         } detail: {
             VStack(alignment: .leading, spacing: 0) {
                 sectionContent
@@ -5115,9 +5112,12 @@ private struct SidebarLabelStyle: LabelStyle {
     }
 }
 
+// The list only depends on navigation state. Background model publications
+// (for example rule deadlines) must not invalidate every row.
 struct Sidebar: View {
-    @EnvironmentObject private var model: MacPilotModel
     @Binding var section: MainSection
+    let enabledSections: Set<MainSection>
+    let language: AppLanguage
 
     var body: some View {
         VStack(spacing: 0) {
@@ -5125,7 +5125,7 @@ struct Sidebar: View {
             List(selection: selection) {
                 navigationRows(
                     [.home]
-                        + MainSection.featureSections.filter { model.isFeatureEnabled($0) }
+                        + MainSection.featureSections.filter { enabledSections.contains($0) }
                         + [.settings]
                 )
             }
@@ -5156,11 +5156,14 @@ struct Sidebar: View {
         .padding(.bottom, 14)
     }
 
-    private var selection: Binding<MainSection?> {
+    var selection: Binding<MainSection?> {
         Binding(
             get: { section },
             set: { newValue in
-                if let newValue { section = newValue }
+                guard let newValue, newValue != section else { return }
+                // Don't carry the list selection animation into an entire
+                // page of settings. AppKit still owns the row highlight.
+                withTransaction(Transaction(animation: nil)) { section = newValue }
             }
         )
     }
@@ -5168,7 +5171,7 @@ struct Sidebar: View {
     @ViewBuilder
     private func navigationRows(_ sections: [MainSection]) -> some View {
         ForEach(sections) { item in
-            Label(model.t(item.titleKey), systemImage: item.systemImage)
+            Label(AppText.value(item.titleKey, language: language), systemImage: item.systemImage)
                 .labelStyle(SidebarLabelStyle())
                 .tag(item)
         }

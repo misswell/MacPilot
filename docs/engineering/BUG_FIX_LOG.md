@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-26：菜单与侧栏响应（待 beta，待实机验收）
+
+- 进程分组反复拆路径、菜单跟踪重复构建、切页等待采样锁、连续输入反复查询显示器 → 按路径前缀查表，原生弹窗每次打开固定快照，侧栏只依赖导航状态，清缓存不等扫描且过期结果不回填，保留休眠与手动锁屏恢复 → `MemoryMonitorTests`、`MenuBarOwnedMenuTests`、`FeatureSelectionTests`、`ProcessCacheTests`、`BLEMonitoringRestorationTests`。
+
 ## 2026-12-26：版本切换、恢复与后台任务（待 beta，待真机验收）
 
 - 短暂启动、写盘失败、错配恢复请求会提前清理回滚或套用错误配置 → 仅在落盘成功后切换，绑定目标安装路径、版本和事务，进程存活与初始化双确认后清理对应备份 → `ConfigStoreTests`、`VersionSwitchRecoveryTests`、`FinderSyncRegistrationTests`。

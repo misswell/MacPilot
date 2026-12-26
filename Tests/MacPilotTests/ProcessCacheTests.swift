@@ -24,6 +24,32 @@ struct ProcessCacheTests {
         #expect(reads.count == 2)
     }
 
+    @Test func leavingMonitorDuringAReadDoesNotWaitOrRestoreTheOldInventory() {
+        let started = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        let timedOut = DispatchSemaphore(value: 0)
+        let collector = ProcessCollector {
+            started.signal()
+            // A deadline only protects the test runner against deadlock.
+            if resume.wait(timeout: .now() + 3) == .timedOut { timedOut.signal() }
+            return []
+        }
+        DispatchQueue.global().async {
+            _ = collector.sample()
+            finished.signal()
+        }
+        #expect(started.wait(timeout: .now() + 3) == .success)
+        collector.clear()
+        resume.signal()
+        #expect(finished.wait(timeout: .now() + 3) == .success)
+
+        resume.signal()
+        _ = collector.sample(maxAge: 60)
+        #expect(started.wait(timeout: .now()) == .success)
+        #expect(timedOut.wait(timeout: .now()) == .timedOut)
+    }
+
     @Test func processPathIsReadOncePerPIDAndStartTime() {
         let cache = ProcessCache()
         let startedAt = Date(timeIntervalSince1970: 1_000)

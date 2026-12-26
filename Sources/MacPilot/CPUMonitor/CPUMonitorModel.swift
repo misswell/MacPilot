@@ -17,7 +17,7 @@ final class CPUMonitorModel: ManagedFeature, FeatureResourceReporting {
 
     let store = CPUStore()
 
-    private let sampler = CPUUsageSampler()
+    private var sampler = CPUUsageSampler()
     private let refreshLoop = BackgroundTask()
     private var samplingTask: Task<Void, Never>?
     private var sampleRevision = 0
@@ -33,7 +33,7 @@ final class CPUMonitorModel: ManagedFeature, FeatureResourceReporting {
 
     func startAutoRefresh() {
         guard !refreshLoop.isRunning else { return }
-        sampler.reset()
+        sampler = CPUUsageSampler()
         refresh()
         refreshLoop.start(interval: .seconds(Self.refreshInterval)) { [weak self] in
             self?.refresh()
@@ -45,7 +45,9 @@ final class CPUMonitorModel: ManagedFeature, FeatureResourceReporting {
         sampleRevision += 1
         samplingTask?.cancel()
         samplingTask = nil
-        sampler.reset()
+        // The cancelled worker can still hold its sampler lock. Drop this
+        // session's baseline without making sidebar navigation wait for it.
+        sampler = CPUUsageSampler()
         store.clear()
         ProcessCollector.shared.clear()
     }

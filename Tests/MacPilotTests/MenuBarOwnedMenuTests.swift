@@ -47,6 +47,36 @@ struct MenuBarOwnedMenuTests {
         #expect(bar.items.last?.menu === menu)
     }
 
+    @Test func trackingKeepsOneSnapshotUntilTheMenuCloses() throws {
+        let center = NotificationCenter()
+        let bar = StatusBar()
+        var builds = 0
+        let controller = makeController(center: center, bar: bar, source: {
+            builds += 1
+            return MenuSource(rows: ["snapshot \(builds)"])
+        })
+        defer { controller.setEnabled(false); controller.stop() }
+        center.post(name: NSApplication.didFinishLaunchingNotification, object: nil)
+        let menu = try #require(bar.items.last?.menu)
+        controller.menuNeedsUpdate(menu)
+        let first = try #require(menu.items.first)
+        menu.delegate?.menuWillOpen?(menu)
+        center.post(name: NSMenu.didBeginTrackingNotification, object: menu)
+        NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: menu)
+        #expect(!MonitorMenuActivity.shared.isTracking)
+        NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: menu)
+        for _ in 0..<20 { controller.menuNeedsUpdate(menu) }
+        #expect(builds == 1)
+        #expect(menu.items.first === first)
+        controller.menuDidClose(menu)
+        center.post(name: NSMenu.didEndTrackingNotification, object: menu)
+        // A first update must still work if the opening callback arrived first.
+        menu.delegate?.menuWillOpen?(menu)
+        controller.menuNeedsUpdate(menu)
+        #expect(menu.items.first?.title == "snapshot 2")
+        controller.menuDidClose(menu)
+    }
+
     @Test func updatingAForeignMenuIsIgnored() throws {
         let bar = StatusBar()
         let center = NotificationCenter()

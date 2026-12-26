@@ -64,6 +64,7 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
     /// still resolves while the menu is closing. Released with the popup, along
     /// with the hosting source it was copied from.
     private var menuSession: MenuBarMenuSession?
+    private var isOwnedMenuOpen = false
     var usesNativeMenu: Bool { menuFactory != nil }
 
     init(
@@ -201,7 +202,9 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
             scheduleReinsert()
         case NSMenu.didBeginTrackingNotification:
             guard let menuID else { return }
-            if trackingMenus.isEmpty { captureTarget() }
+            // The native popup captures its screen before materializing rows.
+            // Only the legacy MenuBarExtra needs the tracking notification.
+            if trackingMenus.isEmpty, !usesNativeMenu { captureTarget() }
             trackingMenus.insert(menuID)
         case NSMenu.didEndTrackingNotification:
             guard let menuID else { return }
@@ -223,7 +226,8 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
 
     private func captureTarget() {
         let point = pointer()
-        targetUUID = screens().first(where: { $0.frame.contains(point) })?.uuid
+        let target = screens().first(where: { $0.frame.contains(point) })?.uuid
+        if target != targetUUID { targetUUID = target }
     }
 
     private func scheduleReinsert() {
@@ -313,6 +317,7 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
         removeItem(item)
         statusItem = nil
         ownedMenu = nil
+        isOwnedMenuOpen = false
         menuSession = nil
         lastIcon = nil
     }
@@ -348,16 +353,24 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
     /// placement, item highlight and submenu lifecycle for free — the controller
     /// never positions a menu window itself.
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === ownedMenu, let menuFactory else { return }
+        guard menu === ownedMenu, !isOwnedMenuOpen || menuSession == nil, let menuFactory else { return }
         captureTarget()
         // Fills the attached menu in place, so AppKit sized and placed a menu
         // that already has its final rows.
         menuSession = MenuBarMenuSession(source: menuFactory(self), installingInto: menu)
-        MonitorMenuActivity.shared.register(rootMenu: menu)
+        // Only the legacy live MenuBarExtra needs tracking-driven refreshes.
+        // The factory already sampled the monitors. Registering this fixed
+        // snapshot would let its hidden SwiftUI source scan again on hover.
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === ownedMenu else { return }
+        isOwnedMenuOpen = true
     }
 
     func menuDidClose(_ menu: NSMenu) {
         guard menu === ownedMenu else { return }
+        isOwnedMenuOpen = false
         // macOS 27 changed the dispatch order: the chosen item's action runs
         // after menuDidClose, not before it (measured — menuDidClose, then
         // performActionForItem, within the same run-loop turn). The snapshot's

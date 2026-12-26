@@ -121,6 +121,19 @@ struct MemoryMonitorTests {
         #expect(node?.footprintBytes == 50)
     }
 
+    @Test func mostSpecificBundleWinsAcrossAllPathComponents() {
+        let grouped = AppMemoryGrouper.group([
+            sample(1, "My", path: "/Applications/My.app/Contents/MacOS/My", 10),
+            sample(2, "My Tool", path: "/Applications/My Tool.app/Contents/MacOS/My Tool", 20),
+            sample(3, "node", path: "/opt/My/MY TOOL-helper/bin/node", 40),
+            sample(4, "worker", path: "/opt/My Tool_cache/worker", 80),
+            sample(5, "unrelated", path: "/opt/MyTools/node", 160),
+        ])
+        #expect(grouped.first { $0.name == "My Tool" }?.footprintBytes == 140)
+        #expect(grouped.first { $0.name == "My" }?.footprintBytes == 10)
+        #expect(grouped.first { $0.name == "unrelated" }?.footprintBytes == 160)
+    }
+
     @Test func pathContainsAppNameRequiresWholeComponentOrWordPrefix() {
         #expect(AppMemoryGrouper.pathContainsAppName(
             "/Users/dev/Library/Application Support/DeepSeek Harness Desk/runtime/node/bin/node",

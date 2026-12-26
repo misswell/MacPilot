@@ -731,6 +731,36 @@ struct BLEMonitoringRestorationTests {
         #expect(!model.activeConnectionsPaused, "Real input restores the active connection policy")
     }
 
+    @Test func continuousInputUpdatesActivityWithoutRepeatedDisplayProbes() {
+        var now: TimeInterval = 100
+        let activity = BLEUserActivityMonitor(uptime: { now }, observesEvents: false)
+        let model = BLEUnlockModel(userActivityMonitor: activity)
+        defer { model.shutdown() }
+        var probes = 0
+        model.workspaceNotificationCenterOverride = NotificationCenter()
+        model.displayUnavailableProbe = { probes += 1; return false }
+        model.screenLockStateProbe = { .unlocked }
+        model.settings.isEnabled = true
+        model.settings.wakeOnProximity = false
+        model.settings.lockRSSI = BLEUnlockModel.lockDisabled
+        model.startObservingSystemState()
+        now = 131
+        model.evaluateUserActivityPolicy()
+        #expect(model.activeConnectionsPaused)
+        model.recordUserInput()
+        #expect(!model.activeConnectionsPaused)
+        let afterResume = probes
+        for _ in 0..<500 {
+            now += 0.001
+            model.recordUserInput()
+        }
+        #expect(probes == afterResume)
+        #expect(activity.lastInputAt == now)
+        now += BLEUserActivityMonitor.idleThreshold + 1
+        model.evaluateUserActivityPolicy()
+        #expect(model.activeConnectionsPaused)
+    }
+
     @Test func displayWakeAllowanceIsFiniteAndCannotRenewUntilActualInput() {
         var now: TimeInterval = 100
         let monitor = BLEUserActivityMonitor(uptime: { now }, observesEvents: false)

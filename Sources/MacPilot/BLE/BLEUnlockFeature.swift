@@ -1310,6 +1310,11 @@ final class BLEUnlockModel: NSObject, ObservableObject, ManagedFeature, FeatureR
     }
 
     private func handleObservedUserInput() {
+        // recordInput already refreshed the idle deadline. More activity cannot
+        // pause an active connection. Sleep/blank notifications and the policy
+        // timer still reconcile independently, including missed notifications.
+        if lastActiveConnectionPauseState == false, !manualLock, !displaySleep,
+           !systemSleep, !DisplayPower.isDisplayBlanked { return }
         let wasPaused = lastActiveConnectionPauseState ?? activeConnectionsPaused
         // A genuine wake input may precede AppKit's screensDidWake notification.
         if manualLock, manualLockHasObservedDisplaySleep, !displayUnavailableProbe(), !systemSleep {

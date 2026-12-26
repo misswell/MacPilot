@@ -5,7 +5,11 @@ import Foundation
 final class ProcessCollector: @unchecked Sendable {
     static let shared = ProcessCollector()
 
+    // Serialize scans, but never hold the cache lock across a system read.
+    // Leaving a page can then discard the inventory without waiting for I/O.
+    private let scanLock = NSLock()
     private let lock = NSLock()
+    private var generation = 0
     private let reader: @Sendable () -> [RunningProcessInfo]
     private var cached: (sampledAt: TimeInterval, processes: [RunningProcessInfo])?
 
@@ -14,20 +18,25 @@ final class ProcessCollector: @unchecked Sendable {
     }
 
     func sample(maxAge: TimeInterval = 0.5) -> [RunningProcessInfo] {
-        lock.lock()
-        defer { lock.unlock() }
+        scanLock.lock()
+        defer { scanLock.unlock() }
+        guard !Task.isCancelled else { return [] }
         let now = ProcessInfo.processInfo.systemUptime
-        if let cached, now - cached.sampledAt < maxAge {
-            return cached.processes
+        let (revision, snapshot) = lock.withLock { (generation, cached) }
+        if let snapshot, now - snapshot.sampledAt < maxAge {
+            return snapshot.processes
         }
         let processes = reader()
-        cached = (now, processes)
+        lock.withLock {
+            if generation == revision { cached = (now, processes) }
+        }
         return processes
     }
 
     func clear() {
-        lock.lock()
-        cached = nil
-        lock.unlock()
+        lock.withLock {
+            generation &+= 1
+            cached = nil
+        }
     }
 }
