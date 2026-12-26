@@ -1195,6 +1195,9 @@ private struct AwakeSessionDetailRow: View {
 }
 
 struct AwakeMenuView: View {
+    static let screenOnHourOptions: [(hours: Int, duration: TimeInterval)] =
+        [2, 4, 6, 8, 12, 16, 24].map { ($0, TimeInterval($0 * 3_600)) }
+
     @EnvironmentObject private var model: MacPilotModel
     @ObservedObject var awake: AwakeSessionManager
     @ObservedObject var triggerEngine: AwakeTriggerEngine
@@ -1258,8 +1261,11 @@ struct AwakeMenuView: View {
             Menu(model.t("awakeDuration")) {
                 Button(model.t("awake30Minutes")) { _ = awake.startScreenOnSession(duration: 30 * 60) }
                 Button(model.t("awakeOneHour")) { _ = awake.startScreenOnSession(duration: 60 * 60) }
-                Button(model.t("awakeTwoHours")) { _ = awake.startScreenOnSession(duration: 2 * 60 * 60) }
-                Button(model.t("awakeFourHours")) { _ = awake.startScreenOnSession(duration: 4 * 60 * 60) }
+                ForEach(Self.screenOnHourOptions, id: \.hours) { option in
+                    Button(model.t("awakeScreenOnHours", option.hours)) {
+                        _ = awake.startScreenOnSession(duration: option.duration)
+                    }
+                }
                 Button(model.t("awakeUnlimited")) { _ = awake.startScreenOnSession(duration: nil) }
             }
 

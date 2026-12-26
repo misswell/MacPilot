@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-26：菜单栏快速亮屏时长（待 Beta 发布）
+
+定时亮屏原先最长只列出 4 小时 → 增加 6、8、12、16、24 小时，菜单文案和会话秒数由同一小时数生成，保留无限期和默认休眠策略 → `AwakeTests`，长时间实机亮屏待验收。
+
 ## 2026-12-26：菜单与侧栏响应（待 beta，待实机验收）
 
 - 进程分组反复拆路径、菜单跟踪重复构建、切页等待采样锁、连续输入反复查询显示器 → 按路径前缀查表，原生弹窗每次打开固定快照，侧栏只依赖导航状态，清缓存不等扫描且过期结果不回填，保留休眠与手动锁屏恢复 → `MemoryMonitorTests`、`MenuBarOwnedMenuTests`、`FeatureSelectionTests`、`ProcessCacheTests`、`BLEMonitoringRestorationTests`。

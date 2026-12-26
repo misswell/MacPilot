@@ -44,6 +44,60 @@ struct AwakeTests {
         #expect(manager.activeSessions.first { $0.id == unlimited }?.endCondition == .manual)
     }
 
+    @Test func screenOnHourMenuOptionsKeepExpectedOrderDurationsAndLocalization() {
+        let options = AwakeMenuView.screenOnHourOptions
+        #expect(options.map { $0.hours } == [2, 4, 6, 8, 12, 16, 24])
+
+        for option in options {
+            #expect(option.duration == TimeInterval(option.hours * 3_600))
+            #expect(AppText.value("awakeScreenOnHours", language: .simplifiedChinese, option.hours) == "\(option.hours) 小时")
+            #expect(AppText.value("awakeScreenOnHours", language: .english, option.hours) == "\(option.hours) hours")
+        }
+    }
+
+    @Test func twentyFourHourScreenOnSessionExpiresOnTimeWithoutChangingDefaultPolicy() throws {
+        var currentDate = Date(timeIntervalSince1970: 1_000_000)
+        let assertionController = TestAssertionController()
+        let manager = AwakeSessionManager(
+            assertionController: assertionController,
+            powerStateProvider: TestPowerStateProvider(),
+            now: { currentDate }
+        )
+        defer { manager.shutdown() }
+
+        let originalDefaultPolicy = manager.settings.defaultPolicy
+        let duration = try #require(AwakeMenuView.screenOnHourOptions.last).duration
+        let expectedEnd = currentDate.addingTimeInterval(86_400)
+        let id = manager.startScreenOnSession(duration: duration)
+        let session = manager.activeSessions.first { $0.id == id }
+
+        #expect(session?.endCondition == .duration(duration))
+        #expect(session?.expectedEndAt == expectedEnd)
+        #expect(session?.policy.preventDisplaySleep == true)
+        #expect(session?.policy.preventSystemSleep == true)
+        #expect(assertionController.lastState.preventDisplaySleep)
+        #expect(assertionController.lastState.preventSystemSleep)
+        #expect(manager.settings.defaultPolicy == originalDefaultPolicy)
+        #expect(!manager.settings.defaultPolicy.preventDisplaySleep)
+
+        currentDate = expectedEnd.addingTimeInterval(-1)
+        manager.refreshDesiredState()
+        #expect(manager.activeSessions.contains { $0.id == id })
+        #expect(assertionController.lastState.preventDisplaySleep)
+        #expect(assertionController.lastState.preventSystemSleep)
+
+        currentDate = expectedEnd
+        manager.refreshDesiredState()
+        #expect(!manager.activeSessions.contains { $0.id == id })
+        #expect(manager.sessions.first { $0.id == id }?.state == .ended)
+        #expect(assertionController.lastState == .inactive)
+
+        currentDate = expectedEnd.addingTimeInterval(1)
+        manager.refreshDesiredState()
+        #expect(manager.sessions.first { $0.id == id }?.state == .ended)
+        #expect(manager.settings.defaultPolicy == originalDefaultPolicy)
+    }
+
     @Test func sessionModelsRoundTripAllP0EndConditions() throws {
         let startedAt = Date(timeIntervalSince1970: 1_000)
         let sessions = [
