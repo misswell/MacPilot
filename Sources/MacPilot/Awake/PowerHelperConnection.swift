@@ -332,23 +332,99 @@ actor PowerHelperClient {
         return result
     }
 
-    /// Best-effort synchronous release on a throwaway connection so app
-    /// termination can hand the setting back before the process exits.
+    /// Bound the entire operation, including connection setup and sending.
+    /// The helper's watchdog remains responsible for recovery on failure.
     nonisolated func releaseSynchronously() {
-        let connection = NSXPCConnection(machServiceName: machServiceName, options: .privileged)
-        connection.remoteObjectInterface = NSXPCInterface(with: MacPilotPowerHelperProtocol.self)
-        connection.resume()
-        let semaphore = DispatchSemaphore(value: 0)
-        let reply: @Sendable (Bool, String?) -> Void = { _, _ in semaphore.signal() }
-        if let proxy = connection.synchronousRemoteObjectProxyWithErrorHandler({ _ in
-            semaphore.signal()
-        }) as? MacPilotPowerHelperProtocol {
-            proxy.setSleepDisabled(false, reply: reply)
-        } else {
-            semaphore.signal()
+        let serviceName = machServiceName
+        let result = PowerHelperShutdownRelease.run { request in
+            request.sendRelease(serviceName: serviceName)
         }
-        _ = semaphore.wait(timeout: .now() + 2)
-        connection.invalidate()
+        switch result {
+        case .released: break
+        case .failed:
+            Logger(subsystem: "com.misswell.macpilot", category: "Awake.ClosedLid")
+                .error("Power service shutdown release failed; watchdog recovery remains active")
+        case .timedOut:
+            Logger(subsystem: "com.misswell.macpilot", category: "Awake.ClosedLid")
+                .error("Power service shutdown release timed out; watchdog recovery remains active")
+        }
+    }
+}
+
+/// A single deadline covers queueing, XPC setup, sending and the reply. The
+/// connection belongs only to `worker`; timeout queues cleanup behind setup.
+final class PowerHelperShutdownRelease: @unchecked Sendable {
+    enum Outcome: Equatable { case released, failed, timedOut }
+
+    private let lock = NSLock()
+    private let completed = DispatchSemaphore(value: 0)
+    private let worker = DispatchQueue(label: "com.misswell.macpilot.power-shutdown-release", qos: .userInitiated)
+    private let deadline: DispatchTime
+    private var outcome: Outcome?
+    // Access only on worker, including invalidation.
+    private var connection: NSXPCConnection?
+
+    private init(deadline: DispatchTime) { self.deadline = deadline }
+
+    static func run(
+        timeout: Double = 2,
+        start: @escaping @Sendable (PowerHelperShutdownRelease) -> Void
+    ) -> Outcome {
+        let deadline = DispatchTime.now() + max(0, timeout)
+        let request = PowerHelperShutdownRelease(deadline: deadline)
+        request.worker.async { start(request) }
+        if request.completed.wait(timeout: deadline) == .timedOut {
+            request.finish(.timedOut)
+        }
+        return request.result
+    }
+
+    var result: Outcome {
+        lock.lock()
+        defer { lock.unlock() }
+        return outcome ?? .timedOut
+    }
+
+    var isPending: Bool {
+        lock.lock()
+        let pending = outcome == nil && DispatchTime.now().uptimeNanoseconds < deadline.uptimeNanoseconds
+        lock.unlock()
+        return pending
+    }
+
+    /// Always balance creation with resume on the worker. If setup ran past
+    /// the deadline, skip the release and let queued cleanup invalidate it.
+    func sendRelease(serviceName: String) {
+        guard isPending else { return }
+        let connection = NSXPCConnection(machServiceName: serviceName, options: .privileged)
+        self.connection = connection
+        connection.remoteObjectInterface = NSXPCInterface(with: MacPilotPowerHelperProtocol.self)
+        connection.invalidationHandler = { [weak self] in self?.finish(.failed) }
+        connection.interruptionHandler = { [weak self] in self?.finish(.failed) }
+        connection.resume()
+        guard isPending else { return }
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ [weak self] _ in
+            self?.finish(.failed)
+        }) as? MacPilotPowerHelperProtocol else {
+            finish(.failed)
+            return
+        }
+        guard isPending else { return }
+        proxy.setSleepDisabled(false) { [weak self] success, _ in
+            self?.finish(success ? .released : .failed)
+        }
+    }
+
+    func finish(_ proposed: Outcome) {
+        lock.lock()
+        guard outcome == nil else { lock.unlock(); return }
+        outcome = DispatchTime.now().uptimeNanoseconds >= deadline.uptimeNanoseconds ? .timedOut : proposed
+        lock.unlock()
+        completed.signal()
+        worker.async { [self] in
+            connection?.invalidate()
+            connection = nil
+        }
     }
 }
 

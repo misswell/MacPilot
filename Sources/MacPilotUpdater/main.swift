@@ -6,6 +6,7 @@ import MacPilotUpdaterSupport
 private enum UpdaterError: LocalizedError {
     case invalidArguments
     case parentDidNotExit
+    case destinationChanged
     case executableMissing(URL)
     case launchFailed(String)
 
@@ -13,6 +14,7 @@ private enum UpdaterError: LocalizedError {
         switch self {
         case .invalidArguments: "Invalid updater arguments."
         case .parentDidNotExit: "MacPilot did not exit before the update timeout."
+        case .destinationChanged: "MacPilot was replaced or reopened while waiting for the previous process to exit."
         case .executableMissing(let url): "MacPilot executable is missing or not executable at \(url.path)."
         case .launchFailed(let detail): "Could not relaunch MacPilot (\(detail))."
         }
@@ -59,12 +61,26 @@ private func appendLog(_ message: String, to url: URL) {
     try? handle.write(contentsOf: Data(line.utf8))
 }
 
-private func waitForParent(_ pid: pid_t) throws {
-    for _ in 0..<600 {
-        if kill(pid, 0) != 0 { return }
-        usleep(100_000)
-    }
-    throw UpdaterError.parentDidNotExit
+private func checkDestination(_ installation: UpdaterLaunchPlan.Installation, parentPID: pid_t) throws {
+    let running = ["com.misswell.macpilot", "com.misswell.octopilot"]
+        .flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
+        .compactMap { app -> URL? in
+            guard !app.isTerminated, app.processIdentifier != parentPID else { return nil }
+            return app.bundleURL
+        }
+    guard try installation.canReplace(runningApplications: running) else { throw UpdaterError.destinationChanged }
+}
+
+private func waitForParent(_ arguments: UpdaterArguments) throws {
+    let pid = arguments.parentPID
+    let exited = UpdaterLaunchPlan.waitForParentExit(
+        hasExited: { kill(pid, 0) == -1 && errno == ESRCH },
+        onSlowExit: {
+            appendLog("Still waiting for parent pid=\(pid) after 60s; keeping the staged update", to: arguments.logURL)
+        }
+    )
+    guard exited else { throw UpdaterError.parentDidNotExit }
+    appendLog("Confirmed parent exit pid=\(pid)", to: arguments.logURL)
 }
 
 private func launch(_ application: URL, logURL: URL) throws {
@@ -189,7 +205,9 @@ private func install(_ arguments: UpdaterArguments) throws {
         "Update requested: source=\(arguments.sourceApplication.path) destination=\(arguments.destinationApplication.path)",
         to: arguments.logURL
     )
-    try waitForParent(arguments.parentPID)
+    let installation = try UpdaterLaunchPlan.Installation(at: arguments.destinationApplication)
+    try waitForParent(arguments)
+    try checkDestination(installation, parentPID: arguments.parentPID)
 
     let fileManager = FileManager.default
     let parent = arguments.destinationApplication.deletingLastPathComponent()
@@ -215,6 +233,7 @@ private func install(_ arguments: UpdaterArguments) throws {
             operation: {
                 do {
                     try fileManager.copyItem(at: arguments.sourceApplication, to: incoming)
+                    try checkDestination(installation, parentPID: arguments.parentPID)
                     _ = try fileManager.replaceItemAt(
                         arguments.destinationApplication,
                         withItemAt: incoming,
@@ -259,6 +278,7 @@ private func install(_ arguments: UpdaterArguments) throws {
         )
     } catch {
         appendLog("Update failed: \(error.localizedDescription)", to: arguments.logURL)
+        if case UpdaterError.destinationChanged = error { throw error }
         let recoveryPending = fileManager.fileExists(atPath: journal.fileURL.path)
         if UpdaterLaunchPlan.shouldRelaunchAfterFailedUpdate(
             destinationExists: fileManager.fileExists(atPath: arguments.destinationApplication.path),

@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-26：更新时旧进程慢退出（待 Beta 发布、待实机升级验收）
+
+合盖防睡眠退出清理的同步 XPC 阻塞约 591 秒，旧更新器已在一分钟后放弃，未执行替换或重启 → 两秒期限覆盖连接、发送和回调，失败保留服务端看门狗恢复；更新器兼容旧版慢退出，核实进程退出、安装目录未变且未重开才替换 → `ClosedLidPowerHelperShutdownReleaseTests`、`ClosedLidSleepTests`、`UpdaterLaunchPlanTests`、`FinderSyncRegistrationTests`。
+
 ## 2026-12-26：侧栏反馈、监控列表和菜单跟踪（待 Beta 发布）
 
 侧栏高亮等重页面布局，菜单跟踪时隐藏的命令树仍响应刷新 → 单独提交选中态并合并连续改选，原生快照只释放一次性源菜单，保留动作目标到关闭后派发完毕，监控图标去重、分批发布且不回填过期路径 → `ProcessIconStoreTests`、`FeatureSelectionTests`、`MenuBarMenuSessionTests`、`MenuBarOwnedMenuTests`。

@@ -97,6 +97,98 @@ struct SleepDisabledPlannerTests {
     }
 }
 
+// MARK: - Termination release (no real power service)
+
+struct ClosedLidPowerHelperShutdownReleaseTests {
+    @Test func blockedSetupTimesOutAndNeverSendsAfterItResumes() {
+        let setupStarted = DispatchSemaphore(value: 0)
+        let resumeSetup = DispatchSemaphore(value: 0)
+        let workerFinished = DispatchSemaphore(value: 0)
+        let probe = ShutdownReleaseProbe()
+        let result = PowerHelperShutdownRelease.run(timeout: 0.25) { request in
+            setupStarted.signal()
+            resumeSetup.wait()
+            if request.isPending { probe.recordSend() }
+            workerFinished.signal()
+        }
+        #expect(setupStarted.wait(timeout: .now() + 5) == .success)
+        #expect(result == .timedOut)
+        resumeSetup.signal()
+        #expect(workerFinished.wait(timeout: .now() + 5) == .success)
+        #expect(probe.sendCount == 0)
+    }
+
+    @Test func blockedSendDoesNotHoldTheWaitingThread() {
+        let sendStarted = DispatchSemaphore(value: 0)
+        let resumeSend = DispatchSemaphore(value: 0)
+        let workerFinished = DispatchSemaphore(value: 0)
+        let probe = ShutdownReleaseProbe()
+        let result = PowerHelperShutdownRelease.run(timeout: 0.25) { request in
+            probe.store(request)
+            sendStarted.signal()
+            resumeSend.wait()
+            request.finish(.released)
+            workerFinished.signal()
+        }
+        #expect(sendStarted.wait(timeout: .now() + 5) == .success)
+        #expect(result == .timedOut)
+        resumeSend.signal()
+        #expect(workerFinished.wait(timeout: .now() + 5) == .success)
+        #expect(probe.request?.result == .timedOut)
+    }
+
+    @Test func lateReplyCannotReplaceTimeout() {
+        let probe = ShutdownReleaseProbe()
+        let ready = DispatchSemaphore(value: 0)
+        let result = PowerHelperShutdownRelease.run(timeout: 0.25) { request in
+            probe.store(request)
+            ready.signal()
+        }
+        #expect(ready.wait(timeout: .now() + 5) == .success)
+        #expect(result == .timedOut)
+        let request = probe.request
+        #expect(request != nil)
+        request?.finish(.released)
+        #expect(request?.result == .timedOut)
+    }
+
+    @Test func timelyReplyAndFailureCompleteOnce() {
+        let success = PowerHelperShutdownRelease.run(timeout: 5) { request in
+            request.finish(.released)
+            request.finish(.failed)
+        }
+        let failure = PowerHelperShutdownRelease.run(timeout: 5) { request in
+            request.finish(.failed)
+            request.finish(.released)
+        }
+        #expect(success == .released)
+        #expect(failure == .failed)
+    }
+
+    @Test func shutdownUsesAsynchronousProxy() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent(
+            "Sources/MacPilot/Awake/PowerHelperConnection.swift"
+        ), encoding: .utf8)
+        #expect(!source.contains("synchronousRemoteObjectProxyWithErrorHandler"))
+        #expect(source.contains("connection.remoteObjectProxyWithErrorHandler"))
+    }
+}
+
+private final class ShutdownReleaseProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sends = 0
+    private var storedRequest: PowerHelperShutdownRelease?
+
+    var sendCount: Int { lock.lock(); defer { lock.unlock() }; return sends }
+    var request: PowerHelperShutdownRelease? { lock.lock(); defer { lock.unlock() }; return storedRequest }
+    func recordSend() { lock.lock(); defer { lock.unlock() }; sends += 1 }
+    func store(_ request: PowerHelperShutdownRelease) {
+        lock.lock(); defer { lock.unlock() }; storedRequest = request
+    }
+}
+
 // MARK: - Awake integration
 
 @MainActor

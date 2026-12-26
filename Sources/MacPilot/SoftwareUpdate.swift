@@ -460,8 +460,7 @@ final class SoftwareUpdater: ObservableObject {
         return helper
     }
 
-    /// The updater helper polls for this process to exit and gives up after
-    /// 60 seconds (UpdaterMain.waitForParent). NSApp.terminate is a silent
+    /// The updater helper must observe this process exit. NSApp.terminate is a silent
     /// no-op while any window still has a sheet attached — the Version
     /// Manager sheet is necessarily open for every manual switch — so after
     /// requesting the graceful quit we fall back to a hard exit well inside

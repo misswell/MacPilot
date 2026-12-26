@@ -6,6 +6,7 @@
 
 | 曾遇到的问题 | 发版前回归 |
 |---|---|
+| 更新时合盖防睡眠服务响应慢，旧进程退出前更新器已超时 | `ClosedLidPowerHelperShutdownReleaseTests`、`ClosedLidSleepTests`、`UpdaterLaunchPlanTests`。模拟请求发送阻塞、迟到回复、592 秒慢退出、父进程不退及目标被重开或替换。实机从旧版应用内升级，确认退出后完成替换并只启动一个新版进程，扩展状态保留。 |
 | 更新替换成功但首次启动时签名验证中断，退出后未重启 | `FinderSyncRegistrationTests` 的 relaunch 用例、`UpdaterLaunchPlanTests`、`VersionSwitchRecoveryTests`。实机从旧版升级，核实安装路径只有一个新进程、扩展仍启用，启动失败时能回滚。 |
 | 剪贴板短文字右侧空白不展开、面板底角有黑边 | `ClipboardPreviewTests`、`ClipboardPanelPlacementTests`。隔离桌面验证单字行的图标、空白、按钮悬停 0.7 秒展开，行内移动不重计时，移入右栏可复制截图文字，切换图片不串行显示，展开与收起时四角均无直角黑边。 |
 | 截图能粘贴但剪贴板历史没有图片 | `ScreenCaptureClipboardRegressionTests`。隔离桌面验证截图复制后立即呼出面板、连续复制两张、从历史重贴第一张及关闭剪贴板后截图。 |

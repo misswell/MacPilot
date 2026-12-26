@@ -3,6 +3,58 @@ import Testing
 @testable import MacPilotUpdaterSupport
 
 struct UpdaterLaunchPlanTests {
+    @Test func immediateExitDoesNotDelayTheUpdate() {
+        let exited = UpdaterLaunchPlan.waitForParentExit(
+            hasExited: { true },
+            onSlowExit: { Issue.record("Unexpected slow exit") },
+            pause: { _ in Issue.record("Unexpected delay") }
+        )
+        #expect(exited)
+    }
+
+    @Test func oldAppBlockedOnPowerServiceCanStillFinishUpdatingAfterTenMinutes() {
+        var now: TimeInterval = 0
+        var warnings = 0
+        let exited = UpdaterLaunchPlan.waitForParentExit(
+            hasExited: { now >= 592 },
+            onSlowExit: { warnings += 1 },
+            uptime: { now },
+            pause: { now += $0 }
+        )
+        #expect(exited)
+        #expect(now >= 592 && now < 594)
+        #expect(warnings == 1)
+    }
+
+    @Test func stalledParentNeverPermitsReplacement() {
+        var now: TimeInterval = 0
+        var warnings = 0
+        let exited = UpdaterLaunchPlan.waitForParentExit(
+            hasExited: { false },
+            onSlowExit: { warnings += 1 },
+            uptime: { now },
+            pause: { now += $0 }
+        )
+        #expect(!exited)
+        #expect(now == 900)
+        #expect(warnings == 1)
+    }
+
+    @Test func reopenedOrReplacedInstallationCancelsThePendingUpdate() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let app = root.appendingPathComponent("MacPilot.app")
+        let other = root.appendingPathComponent("Other.app")
+        try manager.createDirectory(at: app, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        let installation = try UpdaterLaunchPlan.Installation(at: app)
+        #expect(try installation.canReplace(runningApplications: [other]))
+        #expect(try !installation.canReplace(runningApplications: [app]))
+        try manager.moveItem(at: app, to: other)
+        try manager.createDirectory(at: app, withIntermediateDirectories: false)
+        #expect(try !installation.canReplace(runningApplications: []))
+    }
+
     @Test func relaunchPlanRunsTheReplacedBundleExecutable() {
         let application = URL(fileURLWithPath: "/Applications/MacPilot.app")
 
