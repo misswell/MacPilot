@@ -57,7 +57,7 @@ let package = Package(
         // the Version Manager.
         .executableTarget(
             name: "MacPilotRecovery",
-            dependencies: ["MacPilotUpdaterSupport"],
+            dependencies: ["MacPilotUpdaterSupport", "MacPilotRightClickKit"],
             linkerSettings: [.linkedFramework("AppKit")]
         ),
         .target(

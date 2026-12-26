@@ -1,3 +1,4 @@
+import MacPilotUpdaterSupport
 import Foundation
 
 /// Backs up and restores the app's whole UserDefaults persistent domain.
@@ -10,10 +11,7 @@ enum PreferenceSnapshotManager {
     /// Runtime or transient state that must never be replayed by a restore:
     /// mirror selection for update downloads, one-shot migration progress and
     /// similar markers that describe a specific launch, not a user preference.
-    static let denylistedKeys: Set<String> = [
-        "updateDownloadMirrorHost",
-        "rightClickStoreMigrationPendingV2"
-    ]
+    static let denylistedKeys = RecoveryHandoff.excludedPreferences
 
     static func snapshotDomain(
         bundleIdentifier: String = AppIdentity.bundleIdentifier,

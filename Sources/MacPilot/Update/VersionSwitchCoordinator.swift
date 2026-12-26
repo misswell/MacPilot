@@ -191,7 +191,9 @@ final class VersionSwitchCoordinator: ObservableObject {
                 snapshotID: manifest.id,
                 transactionID: UUID(),
                 requestedAt: Date(),
-                restoreKeychain: true
+                restoreKeychain: true,
+                targetVersion: currentVersion(),
+                requiresTransaction: false
             ))
             scheduleRelaunch()
         } catch {
@@ -227,7 +229,8 @@ final class VersionSwitchCoordinator: ObservableObject {
             snapshotID: nil,
             restoreSnapshotID: restoreSnapshot?.id,
             phase: initialPhase,
-            updatedAt: Date()
+            updatedAt: Date(),
+            installationPath: applicationURL().resolvingSymlinksInPath().path
         )
         phase = initialPhase
         activeTransaction = transaction
@@ -261,10 +264,7 @@ final class VersionSwitchCoordinator: ObservableObject {
             // First the recovery ZIP (still needs the current bundle on
             // disk), then the configuration snapshot. Both sizes were part of
             // the disk-space estimate inside the snapshot manager.
-            let recoveryInfo = try recovery.createRecoveryZIP(
-                appURL: applicationURL(),
-                version: currentVersion()
-            )
+            let sourceURL = applicationURL()
             let context = ConfigurationSnapshotManager.SnapshotContext(
                 sourceAppVersion: currentVersion(),
                 sourceChannel: currentChannel(),
@@ -272,13 +272,25 @@ final class VersionSwitchCoordinator: ObservableObject {
                 targetChannel: release.isPrerelease ? .beta : .stable,
                 intent: intent,
                 remoteClientIDs: remoteClientIDs(),
-                mergedConfiguration: mergedConfiguration(),
-                appRecovery: recoveryInfo
+                mergedConfiguration: mergedConfiguration()
             )
-            let snapshot = try snapshotManager.create(
-                context: context,
-                additionalBytes: recoveryInfo.size
-            )
+            // Only the captured values cross actors. Keep writes frozen through
+            // both archive creation and verification, even on cancellation.
+            let archiveRoot = recovery.rootDirectory
+            let root = snapshotManager.rootDirectory
+            let config = snapshotManager.configDirectory
+            let keychain = snapshotManager.keychainManager
+            let snapshot = try await Task.detached(priority: .userInitiated) {
+                let recovery = AppRecoveryManager(rootDirectory: archiveRoot)
+                let manager = ConfigurationSnapshotManager(
+                    rootDirectory: root, configDirectory: config, keychainManager: keychain, recovery: recovery
+                )
+                var input = context
+                let info = try recovery.createRecoveryZIP(appURL: sourceURL, version: input.sourceAppVersion)
+                input.appRecovery = info
+                return try manager.create(context: input, additionalBytes: info.size)
+            }.value
+            try Task.checkCancellation()
             transaction.snapshotID = snapshot.manifest.id
             transaction.updatedAt = Date()
 
@@ -300,7 +312,9 @@ final class VersionSwitchCoordinator: ObservableObject {
                     snapshotID: restoreSnapshot.id,
                     transactionID: transaction.id,
                     requestedAt: Date(),
-                    restoreKeychain: true
+                    restoreKeychain: true,
+                    targetVersion: transaction.targetVersion,
+                    requiresTransaction: true
                 ))
             }
             copyRecoveryHelperIfNeeded()
@@ -382,89 +396,92 @@ enum AppSelfRelauncher {
 /// start of app initialization, before the configuration store reads anything:
 /// this is the only place a pending restore is allowed to touch files.
 enum VersionSwitchStartup {
-    @MainActor
-    static func run(
-        rootDirectory: URL = VersionManagerPaths.rootDirectory,
-        configDirectory: URL = VersionManagerPaths.configurationDirectory,
-        runningVersion: String = AppVersionInfo.current().version
-    ) {
-        // The new version is up and loading its configuration: the previous
-        // app bundle kept by the updater is no longer needed.
-        UpdateSuccessTokenStore.completeAll(rootDirectory: rootDirectory)
+    struct Confirmation {
+        let rootDirectory: URL
+        let applicationURL: URL
+        let transactionID: UUID
 
-        let snapshotManager = ConfigurationSnapshotManager(
-            rootDirectory: rootDirectory,
-            configDirectory: configDirectory
-        )
-        let pendingStore = PendingConfigurationRestoreStore(rootDirectory: rootDirectory)
-        if let pending = pendingStore.load() {
-            if let record = snapshotManager.loadSnapshots().first(where: { $0.manifest.id == pending.snapshotID }) {
-                do {
-                    try snapshotManager.restore(
-                        record.manifest,
-                        applyPreferences: true,
-                        restoreKeychain: pending.restoreKeychain
-                    )
-                    pendingStore.clear()
-                    DiagnosticLog.write("SoftwareUpdate", "Version switch restored snapshot \(pending.snapshotID)")
-                } catch {
-                    // Leave the request in place: the next launch retries the
-                    // restore instead of continuing with a half-applied state.
-                    DiagnosticLog.write(
-                        "SoftwareUpdate",
-                        "Version switch restore failed: \(String(describing: error))"
-                    )
-                }
-            } else {
-                // The snapshot it references is gone; keeping the request
-                // would block every future restore.
-                pendingStore.clear()
-            }
-        }
-
-        let store = VersionSwitchTransactionStore(rootDirectory: rootDirectory)
-        guard var transaction = store.loadActive() else { return }
-        switch transaction.phase {
-        case .runningTarget:
+        func finish() {
+            let store = VersionSwitchTransactionStore(rootDirectory: rootDirectory)
+            guard var transaction = store.loadActive(), transaction.id == transactionID,
+                  transaction.phase == .runningTarget else { return }
+            UpdateSuccessTokenStore.complete(
+                rootDirectory: rootDirectory, transaction: transaction, applicationURL: applicationURL
+            )
             transaction.phase = .completed
             transaction.updatedAt = Date()
             store.archive(transaction)
-            DiagnosticLog.write(
-                "SoftwareUpdate",
-                "Version switch completed: \(transaction.sourceVersion) -> \(transaction.targetVersion)"
-            )
-        case .replacingApplication, .awaitingRelaunch:
-            // The relaunch phases alone do not prove the updater replaced the
-            // bundle: when it gave up waiting for this process to exit, the
-            // transaction stayed behind at awaitingRelaunch. Trust the running
-            // version, and record an abandoned switch as what it is.
-            if transaction.targetVersion == runningVersion {
-                transaction.phase = .completed
-                transaction.updatedAt = Date()
-                store.archive(transaction)
-                DiagnosticLog.write(
-                    "SoftwareUpdate",
-                    "Version switch completed: \(transaction.sourceVersion) -> \(transaction.targetVersion)"
-                )
-            } else {
+        }
+    }
+
+    @MainActor @discardableResult
+    static func run(
+        rootDirectory: URL = VersionManagerPaths.rootDirectory,
+        configDirectory: URL = VersionManagerPaths.configurationDirectory,
+        runningVersion: String = AppVersionInfo.current().version,
+        applicationURL: URL = Bundle.main.bundleURL,
+        applyPreferences: Bool = true
+    ) -> Confirmation? {
+        let store = VersionSwitchTransactionStore(rootDirectory: rootDirectory)
+        let pendingStore = PendingConfigurationRestoreStore(rootDirectory: rootDirectory)
+        let active = store.loadActive()
+        if var transaction = active {
+            // Another installed copy shares our Application Support directory.
+            if let path = transaction.installationPath,
+               path != applicationURL.resolvingSymlinksInPath().path { return nil }
+            guard [.replacingApplication, .awaitingRelaunch, .runningTarget].contains(transaction.phase),
+                  transaction.targetVersion == runningVersion else {
+                pendingStore.clear()
                 transaction.phase = .failed
                 transaction.updatedAt = Date()
                 store.archive(transaction)
-                DiagnosticLog.write(
-                    "SoftwareUpdate",
-                    "Version switch never replaced the app (still running \(runningVersion), wanted \(transaction.targetVersion)); archived as failed"
-                )
+                DiagnosticLog.write("SoftwareUpdate", "Switch to \(transaction.targetVersion) did not complete")
+                return nil
             }
-        default:
-            // Interrupted before the updater ever replaced the app. Nothing
-            // was modified; keep the record for diagnosis.
-            transaction.phase = .failed
-            transaction.updatedAt = Date()
-            store.archive(transaction)
-            DiagnosticLog.write(
-                "SoftwareUpdate",
-                "Version switch abandoned in phase \(transaction.phase.rawValue)"
-            )
         }
+
+        func rejectRestore() {
+            pendingStore.clear()
+            if var transaction = active {
+                transaction.phase = .failed
+                transaction.updatedAt = Date()
+                store.archive(transaction)
+            }
+        }
+
+        if let pending = pendingStore.load() {
+            // Legacy standalone requests have neither a target nor an active transaction.
+            let matches = active.map {
+                $0.id == pending.transactionID && $0.restoreSnapshotID == pending.snapshotID
+            } ?? (pending.requiresTransaction != true && !FileManager.default.fileExists(atPath: store.activeURL.path))
+            guard matches, pending.targetVersion == nil || pending.targetVersion == runningVersion else {
+                rejectRestore()
+                return nil
+            }
+            let manager = ConfigurationSnapshotManager(rootDirectory: rootDirectory, configDirectory: configDirectory)
+            guard let record = manager.loadSnapshots().first(where: { $0.manifest.id == pending.snapshotID }) else {
+                rejectRestore()
+                return nil
+            }
+            do {
+                try manager.restore(
+                    record.manifest, applyPreferences: applyPreferences, restoreKeychain: pending.restoreKeychain
+                )
+                pendingStore.clear()
+            } catch {
+                DiagnosticLog.write("SoftwareUpdate", "Version switch restore failed: \(error.localizedDescription)")
+                return nil
+            }
+        } else if FileManager.default.fileExists(atPath: pendingStore.fileURL.path) ||
+                    (active?.restoreSnapshotID != nil && active?.phase != .runningTarget) {
+            rejectRestore()
+            return nil
+        }
+
+        guard var transaction = active else { return nil }
+        transaction.phase = .runningTarget
+        transaction.updatedAt = Date()
+        do { try store.save(transaction) } catch { return nil }
+        return Confirmation(rootDirectory: rootDirectory, applicationURL: applicationURL, transactionID: transaction.id)
     }
 }

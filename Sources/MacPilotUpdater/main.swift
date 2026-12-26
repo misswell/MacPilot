@@ -281,11 +281,14 @@ private func install(_ arguments: UpdaterArguments) throws {
 
     // The app can finish initialization while we are observing its launch.
     // Publish the backup record before it scans for successful updates.
-    if let successTokenURL = arguments.successTokenURL {
+    if let successTokenURL = arguments.successTokenURL,
+       let source = Bundle(url: arguments.sourceApplication),
+       let version = (source.object(forInfoDictionaryKey: "MacPilotVersion") as? String)
+            ?? (source.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) {
         UpdateSuccessToken.write(
-            to: successTokenURL,
+            to: UpdateSuccessToken.launching(successTokenURL),
             backupPath: backup.path,
-            targetVersion: arguments.sourceApplication.path
+            targetVersion: version
         )
     }
 
@@ -294,9 +297,11 @@ private func install(_ arguments: UpdaterArguments) throws {
     } catch {
         let launchError = error
         appendLog("Relaunch failed: \(error.localizedDescription)", to: arguments.logURL)
-        if let token = arguments.successTokenURL,
-           UpdateSuccessToken.read(from: token)?.backupPath == backup.path {
-            try? fileManager.removeItem(at: token)
+        if let file = arguments.successTokenURL {
+            for token in [UpdateSuccessToken.launching(file), UpdateSuccessToken.initialized(file)]
+                where UpdateSuccessToken.read(from: token)?.backupPath == backup.path {
+                try? fileManager.removeItem(at: token)
+            }
         }
         guard fileManager.fileExists(atPath: backup.path) else { throw launchError }
 
@@ -327,7 +332,10 @@ private func install(_ arguments: UpdaterArguments) throws {
         throw launchError
     }
 
-    if arguments.successTokenURL == nil {
+    if let file = arguments.successTokenURL {
+        do { try UpdateSuccessToken.confirmLaunch(file, backup: backup) }
+        catch { appendLog("Rollback record retained: \(error.localizedDescription)", to: arguments.logURL) }
+    } else {
         try? fileManager.removeItem(at: backup)
     }
     appendLog("Update installed at \(arguments.destinationApplication.path)", to: arguments.logURL)

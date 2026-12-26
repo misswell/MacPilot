@@ -26,6 +26,10 @@
       {
         "package_path": "Packages/MacPilotRemoteProtocol",
         "filter": "ProximityGATT|ReversePresence"
+      },
+      {
+        "package_path": "Packages/MacPilotRemoteProtocol",
+        "filter": "L2CAPStreamTransportTests"
       }
     ],
     "extra_commands": [
@@ -1155,13 +1159,23 @@
           "affected_paths": [
             "Sources/MacPilotUpdater/**",
             "Sources/MacPilotUpdaterSupport/**",
-            "Sources/MacPilot/SoftwareUpdate.swift"
+            "Sources/MacPilot/SoftwareUpdate.swift",
+            "Sources/MacPilot/Update/VersionSwitch*.swift",
+            "Sources/MacPilot/Update/Backup/**",
+            "Sources/MacPilotRecovery/**",
+            "Sources/MacPilotRightClickKit/SQLiteSnapshot.swift",
+            "Sources/MacPilot/Core/Resource/ConfigStore.swift"
           ],
           "invariants": [
             "relaunch 必须等主进程退出后再替换 bundle；NSApp.terminate 被 sheet 吞掉不算退出；isCancelled 极性不得反转。"
           ],
           "test_filters": [
             "SoftwareUpdateInstallerTests",
+            "UpdaterLaunchPlanTests",
+            "SQLiteSnapshotTests",
+            "FinderSyncRegistrationTests",
+            "ConfigStoreTests",
+            "ConfigurationSnapshotTests",
             "VersionSwitchCoordinatorTests",
             "VersionSwitchRecoveryTests",
             "VersionRelationTests",
@@ -1197,6 +1211,8 @@
           "affected_paths": [
             "Sources/MacPilot/LocalPorts/LocalPortsModel.swift",
             "Sources/MacPilotLocalPortsCore/LocalPortCloseService.swift",
+            "Sources/MacPilot/RemoteControl/RemoteControlServer.swift",
+            "Sources/MacPilot/RemoteControl/Video/RemoteScreenCapture.swift",
             "Sources/MacPilot/RemoteControl/RemoteConnection.swift",
             "Sources/MacPilot/RemoteControl/RemoteConnectionIdlePolicy.swift",
             "Tests/MacPilotTests/LocalPortsModelTests.swift",
@@ -1206,7 +1222,7 @@
             "端口测试夹具的进程只随模拟信号停止，不因无关扫描次数消失。",
             "真实收到数据应重置空闲截止时间；测试以收到服务端帧为同步点、以同一可控时钟跨越旧截止时间，并验证新截止时间确实会回收连接。"
           ],
-          "test_filters": ["LocalPortsModelTests", "LocalPortCloseServiceTests", "RemoteConnectionIdlePolicyTests", "RemoteConnectionIdleWatchdogTests"],
+          "test_filters": ["LocalPortsModelTests", "LocalPortCloseServiceTests", "RemoteConnectionIdlePolicyTests", "RemoteConnectionIdleWatchdogTests", "RemoteBonjourPublisherTests", "RemoteVideoEncoderTests"],
           "manual_checks": [],
           "evidence_commits": [
             { "sha": "5395c85", "date": "2026-10-21", "subject": "端口强制停止测试夹具" },
@@ -1224,6 +1240,7 @@
             "Sources/MacPilot/CPUMonitor/**",
             "Sources/MacPilot/MemoryMonitor/**",
             "Sources/MacPilot/Cache/**",
+            "Sources/MacPilot/Clipboard/**",
             "Scripts/measure-memory.sh"
           ],
           "invariants": [
@@ -1241,7 +1258,10 @@
             "BLEUnlockPerformanceTests",
             "QuickAccessPinPerformanceTests",
             "DockGroupsPerformanceTests",
-            "MonitorMenuSnapshotCacheTests"
+            "MonitorMenuSnapshotCacheTests",
+            "ClipboardCaptureTests",
+            "ClipboardHistoryTests",
+            "ClipboardPreviewTests"
           ],
           "extra_test_commands": [],
           "manual_checks": [

@@ -61,6 +61,63 @@ struct LocalPortsModelTests {
         model.shutdown()
     }
 
+    @Test func openingThePageDuringAMenuScanAdoptsItAndClearsRefreshingOnSuccess() async throws {
+        let snapshot = LocalPortSnapshot(activities: [fixtureActivity()])
+        let scan = PausableScan()
+        let model = LocalPortsModel(environment: makeEnvironment(scan: { try scan.scan() }))
+        defer { model.shutdown(); scan.releaseAll() }
+
+        model.refreshForMenu(maxAge: 0, allowsRefresh: true)
+        for _ in 0..<200 where scan.calls == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(model.isRefreshing)
+
+        model.startVisibleSession()
+        #expect(model.isRefreshing)
+        scan.succeed(with: snapshot)
+        for _ in 0..<200 where model.isRefreshing {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!model.isRefreshing)
+        #expect(model.snapshot.portCount == 1)
+        #expect(model.lastRefresh != nil)
+
+        model.refreshNow()
+        for _ in 0..<200 where scan.calls < 2 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(scan.calls == 2)
+        scan.succeed(with: snapshot)
+        for _ in 0..<200 where model.isRefreshing {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!model.isRefreshing)
+        model.stopVisibleSession()
+    }
+
+    @Test func openingThePageDuringAFailingMenuScanStillClearsRefreshingAndReportsTheError() async throws {
+        let scan = PausableScan()
+        let model = LocalPortsModel(environment: makeEnvironment(scan: { try scan.scan() }))
+        defer { model.shutdown(); scan.releaseAll() }
+
+        model.refreshForMenu(maxAge: 0, allowsRefresh: true)
+        for _ in 0..<200 where scan.calls == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(model.isRefreshing)
+
+        model.startVisibleSession()
+        scan.fail(with: LocalPortScanError.commandFailed(command: "lsof", status: 2))
+        for _ in 0..<200 where model.isRefreshing {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!model.isRefreshing)
+        #expect(model.lastScanError == .commandFailed(command: "lsof", status: 2))
+        #expect(model.lastRefresh == nil)
+        model.stopVisibleSession()
+    }
+
     @Test func hiddenMenuEvaluationsNeverScanEvenAfterTheSnapshotExpires() async throws {
         let recorder = ScanRecorder(snapshot: .empty)
         let model = LocalPortsModel(environment: makeEnvironment(scan: { recorder.scan() }))
@@ -340,6 +397,36 @@ struct LocalPortsModelTests {
 
         func record(_ signal: Int32) {
             lock.withLock { storage.append(signal) }
+        }
+    }
+
+    private final class PausableScan: @unchecked Sendable {
+        private let lock = NSLock()
+        private let gate = DispatchSemaphore(value: 0)
+        private var callCount = 0
+        private var result: Result<LocalPortSnapshot, Error> = .success(.empty)
+
+        var calls: Int { lock.withLock { callCount } }
+
+        func succeed(with snapshot: LocalPortSnapshot) {
+            lock.withLock { result = .success(snapshot) }
+            gate.signal()
+        }
+
+        func fail(with error: LocalPortScanError) {
+            lock.withLock { result = .failure(error) }
+            gate.signal()
+        }
+
+        func releaseAll() {
+            gate.signal()
+            gate.signal()
+        }
+
+        func scan() throws -> LocalPortSnapshot {
+            lock.withLock { callCount += 1 }
+            gate.wait()
+            return try lock.withLock { try result.get() }
         }
     }
 

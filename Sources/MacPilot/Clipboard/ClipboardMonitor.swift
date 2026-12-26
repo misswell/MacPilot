@@ -65,6 +65,9 @@ final class ClipboardMonitor {
 
     func start() {
         guard !isRunning else { return }
+        // 停用期间复制的内容不属于历史：重新监听前先同步当前变化次数，
+        // 否则启用后的第一次轮询会把停用期间的剪贴板补录进来。
+        changeCount = pasteboard.changeCount
         screenshotObservation = SmartCaptureClipboard.observeCopies(on: pasteboard) { [weak self] url in
             guard let self, !self.isSuspended, let onNewCopyHook = self.onNewCopyHook else { return }
             let id = UUID()

@@ -8,6 +8,22 @@ import Testing
 @Suite("Remote Bonjour registration")
 @MainActor
 struct RemoteBonjourPublisherTests {
+    @Test func replacementListenerRestoresFallbackAndRejectsQueuedConnections() throws {
+        let server = makeServer(publisher: RemoteBonjourPublisher(registration: FakeRegistration()))
+        let old = try NWListener(using: .tcp)
+        server.configure(old, dynamic: true)
+        #expect(server.isUsingDynamicPort)
+        #expect(server.owns(old))
+        server.stop()
+        #expect(!server.owns(old))
+        let next = try NWListener(using: .tcp)
+        server.configure(next, dynamic: false)
+        defer { server.stop() }
+        #expect(!server.isUsingDynamicPort)
+        #expect(server.owns(next))
+        #expect(!server.owns(old))
+    }
+
     @Test("a ready listener never claims discovery is available before registration succeeds")
     func listenerReadyIsNotDiscoveryReady() {
         let registration = FakeRegistration()

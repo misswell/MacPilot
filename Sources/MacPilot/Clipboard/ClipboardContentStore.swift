@@ -23,6 +23,10 @@ enum ClipboardContentStore {
         directoryOverride ?? defaultDirectory
     }
 
+    static func listFiles() -> [String] {
+        return (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+    }
+
     static func write(_ data: Data, itemID: UUID, index: Int) -> String? {
         let fileName = "\(itemID.uuidString)-\(index).bin"
         let url = directory.appendingPathComponent(fileName)
@@ -122,16 +126,31 @@ enum ClipboardContentStore {
 
     /// 删除一个条目对应的所有内容文件（文件名以 `itemID-` 开头）。
     static func delete(itemID: UUID) {
-        let prefix = itemID.uuidString + "-"
-        guard let files = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
-        for file in files where file.hasPrefix(prefix) {
+        delete(itemIDs: [itemID])
+    }
+
+    /// 批量删除多个条目的内容文件：整批只列举一次目录。
+    /// 清除未固定记录和裁剪历史时，逐条列举会让耗时随条目数乘上目录大小。
+    static func delete(
+        itemIDs: Set<UUID>,
+        listFiles: () -> [String] = ClipboardContentStore.listFiles
+    ) {
+        guard !itemIDs.isEmpty else { return }
+        let identifiers = Set(itemIDs.map(\.uuidString))
+        for file in listFiles() where belongs(file, to: identifiers) {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(file))
         }
     }
 
+    /// 内容文件名是 `<UUID>-<index>.bin`（识别缓存再加 `.ocr-v1.bin` 后缀）。
+    private static func belongs(_ file: String, to identifiers: Set<String>) -> Bool {
+        guard file.count > 36 else { return false }
+        let end = file.index(file.startIndex, offsetBy: 36)
+        return file[end] == "-" && identifiers.contains(String(file[file.startIndex..<end]))
+    }
+
     static func deleteAll() {
-        guard let files = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
-        for file in files where file.hasSuffix(".bin") {
+        for file in listFiles() where file.hasSuffix(".bin") {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(file))
         }
     }
@@ -140,8 +159,7 @@ enum ClipboardContentStore {
     /// history. The screenshot pasteboard cache uses a different extension and
     /// is intentionally left untouched.
     static func deleteUnreferencedFiles(referencedFileNames: Set<String>) {
-        guard let files = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
-        for file in files where file.hasSuffix(".bin") && !referencedFileNames.contains(file) {
+        for file in listFiles() where file.hasSuffix(".bin") && !referencedFileNames.contains(file) {
             if file.hasSuffix(ocrSuffix),
                referencedFileNames.contains(String(file.dropLast(ocrSuffix.count))) { continue }
             try? FileManager.default.removeItem(at: fileURL(for: file))

@@ -43,7 +43,7 @@ public final class L2CAPStreamTransport: RemoteTransport {
     }
 
     public func start() {
-        guard !didStart, !didCancel else { return }
+        guard !didStart, !didCancel, !didFinish else { return }
         didStart = true
         pump.onChunk = { [weak self] data in
             DispatchQueue.main.async {
@@ -62,7 +62,7 @@ public final class L2CAPStreamTransport: RemoteTransport {
         }
         pump.onClosed = { [weak self] reason in
             DispatchQueue.main.async {
-                guard let self, !self.didCancel else { return }
+                guard let self, !self.didCancel, !self.didFinish else { return }
                 self.didFinish = true
                 self.onStateChange?(reason.map { .failed($0) } ?? .closed)
             }
@@ -76,8 +76,19 @@ public final class L2CAPStreamTransport: RemoteTransport {
             completion(RemoteTransportError.cancelled)
             return
         }
-        pump.enqueue(data)
-        completion(nil)
+        switch pump.enqueue(data) {
+        case .accepted:
+            completion(nil)
+        case .closed:
+            completion(RemoteTransportError.cancelled)
+        case .overloaded:
+            // Ordered frames cannot be dropped or spliced. End the session
+            // and let the existing disconnect path release pressed buttons.
+            didFinish = true
+            pump.stop()
+            completion(RemoteTransportError.notConnected)
+            if !didCancel { onStateChange?(.failed("L2CAP write backlog exceeded")) }
+        }
     }
 
     public func cancel() {
@@ -105,6 +116,11 @@ private final class StreamPump: NSObject, @unchecked Sendable, StreamDelegate {
     // Keep the channel alive until that teardown has completed as well.
     private let owner: AnyObject?
     private let lock = NSLock()
+    // Allow a full 256 KiB protocol frame plus framing and small control
+    // messages. Also cap tiny writes during continuous pointer movement.
+    static let byteLimit = 512 * 1024
+    static let chunkLimit = 128
+    private var pendingBytes = 0
     private var pending: [Data] = []
     private var stopped = false
     /// Guarded by `lock`; only the pump thread may touch the streams.
@@ -140,9 +156,18 @@ private final class StreamPump: NSObject, @unchecked Sendable, StreamDelegate {
         thread.start()
     }
 
-    func enqueue(_ data: Data) {
+    enum EnqueueResult { case accepted, closed, overloaded }
+
+    func enqueue(_ data: Data) -> EnqueueResult {
         // Only touches the queue: the streams belong to the pump thread.
         lock.lock()
+        guard !stopped else { lock.unlock(); return .closed }
+        guard !data.isEmpty else { lock.unlock(); return .accepted }
+        guard pending.count < Self.chunkLimit, data.count <= Self.byteLimit - pendingBytes else {
+            lock.unlock()
+            return .overloaded
+        }
+        pendingBytes += data.count
         pending.append(data)
         let runLoop = pumpRunLoop
         lock.unlock()
@@ -152,6 +177,7 @@ private final class StreamPump: NSObject, @unchecked Sendable, StreamDelegate {
             }
             CFRunLoopWakeUp(runLoop)
         }
+        return .accepted
     }
 
     func stop() {
@@ -159,6 +185,8 @@ private final class StreamPump: NSObject, @unchecked Sendable, StreamDelegate {
         // bounded run loop wait picks this up promptly.
         lock.lock()
         stopped = true
+        pending.removeAll()
+        pendingBytes = 0
         let runLoop = pumpRunLoop
         lock.unlock()
         if let runLoop { CFRunLoopWakeUp(runLoop) }
@@ -328,6 +356,7 @@ private final class StreamPump: NSObject, @unchecked Sendable, StreamDelegate {
         lock.lock()
         defer { lock.unlock() }
         guard let first = pending.first, first.count == chunk.count else { return }
+        pendingBytes -= written
         if written == first.count {
             pending.removeFirst()
         } else {

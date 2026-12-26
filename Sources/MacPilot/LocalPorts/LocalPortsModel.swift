@@ -34,6 +34,7 @@ final class LocalPortsModel: ObservableObject, ManagedFeature {
     private var closeWorker: Task<LocalPortCloseResult, Error>?
     private let autoRefreshTask = BackgroundTask()
     private var generation: UInt64 = 0
+    private var activeScanID: UUID?
     private var isVisible = false
     private let closeEnvironment: LocalPortCloseEnvironment
     private let clock: () -> TimeInterval
@@ -73,6 +74,7 @@ final class LocalPortsModel: ObservableObject, ManagedFeature {
 
     private func invalidateVisibleWork() {
         generation &+= 1
+        activeScanID = nil
         autoRefreshTask.stop()
         refreshTask?.cancel()
         refreshTask = nil
@@ -241,12 +243,14 @@ final class LocalPortsModel: ObservableObject, ManagedFeature {
     }
 
     /// One scan at a time, and a result only lands while the caller still wants
-    /// it: `generation` moves whenever the visible session is torn down, and a
-    /// menu-driven scan outlives the page being closed on purpose.
+    /// it. `activeScanID` identifies the one live scan: opening the page while a
+    /// menu-driven scan is still running adopts that scan instead of stranding
+    /// `isRefreshing`, while closing the page clears the id and drops its reply.
     private func startScan(appliesWhileHidden: Bool) {
         isRefreshing = true
         lastScanError = nil
-        let requestGeneration = generation
+        let scanID = UUID()
+        activeScanID = scanID
         let environment = closeEnvironment
 
         let worker = Task.detached(priority: .utility) {
@@ -259,21 +263,22 @@ final class LocalPortsModel: ObservableObject, ManagedFeature {
                 let value = try await worker.value
                 guard let self,
                       !Task.isCancelled,
-                      self.generation == requestGeneration else { return }
+                      self.activeScanID == scanID else { return }
                 if !appliesWhileHidden, !self.isVisible { return }
                 self.menuFailureCount = 0
                 self.nextAutomaticRetryAt = -.infinity
                 self.snapshot = value
                 self.lastRefresh = Date()
             } catch let error as LocalPortScanError {
-                guard let self, self.generation == requestGeneration else { return }
+                guard let self, !Task.isCancelled, self.activeScanID == scanID else { return }
                 self.recordScanFailure(error)
             } catch {
-                guard let self, self.generation == requestGeneration else { return }
+                guard let self, !Task.isCancelled, self.activeScanID == scanID else { return }
                 self.recordScanFailure(.commandFailed(command: "lsof", status: -1))
             }
 
-            guard let self, self.generation == requestGeneration else { return }
+            guard let self, self.activeScanID == scanID else { return }
+            self.activeScanID = nil
             self.isRefreshing = false
             self.refreshTask = nil
             self.scanWorker = nil

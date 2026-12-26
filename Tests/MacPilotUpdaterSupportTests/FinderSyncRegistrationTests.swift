@@ -500,6 +500,67 @@ struct FinderSyncRegistrationTests {
         }
     }
 
+    @Test func recoveryHandsOffBothDirectoriesAndCleansFailedLaunch() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        enum Failure: Error { case launch }
+        #expect(throws: Failure.launch) {
+            try RecoveryHandoff.stage(in: root) { _, _ in throw Failure.launch }
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+        var staged: [URL] = []
+        try RecoveryHandoff.stage(in: root) { app, helper in
+            staged = [app.appendingPathComponent("MacPilot.app"), helper.appendingPathComponent("Updater")]
+            for file in staged { try Data([1]).write(to: file) }
+        }
+        for file in staged { #expect(try Data(contentsOf: file) == Data([1])) }
+    }
+
+    @Test func recoveryRequiresTheArchiveForTheSelectedSnapshot() throws {
+        let json = #"{"fileName":"MacPilot-1.2.3-recovery.zip","sourceAppVersion":"1.2.3","sha256":"expected"}"#
+        let archive = try JSONDecoder().decode(RecoveryHandoff.Archive.self, from: Data(json.utf8))
+        let root = FileManager.default.temporaryDirectory
+        #expect(archive.verifiedURL(in: root, version: "1.2.2", digest: { _ in "expected" }) == nil)
+        #expect(archive.verifiedURL(in: root, version: "1.2.3", digest: { _ in "wrong" }) == nil)
+        #expect(archive.verifiedURL(in: root, version: "1.2.3", digest: { _ in "expected" })?.lastPathComponent == archive.fileName)
+        #expect(RecoveryHandoff.destination(for: "configuration/config.json") == "config.json")
+        #expect(RecoveryHandoff.destination(for: "dock-groups/Icons/test.png") == "DockGroups/Icons/test.png")
+        #expect(RecoveryHandoff.destination(for: "right-click/RClickDatabase.snapshot.sqlite") == "RightClick/RClickDatabase-v2.sqlite")
+        #expect(RecoveryHandoff.destination(for: "dock-groups/../config.json") == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func backupRequiresBothStartupAndLaunchObservation(_ applicationFirst: Bool) throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = base.appendingPathComponent("transaction.json")
+        let backup = base.appendingPathComponent(".MacPilot-backup-\(UUID()).app")
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: true)
+        UpdateSuccessToken.write(to: UpdateSuccessToken.launching(file), backupPath: backup.path, targetVersion: "2.0")
+        if applicationFirst {
+            try UpdateSuccessToken.confirmStartup(file, targetVersion: "2.0", applicationURL: base.appendingPathComponent("New.app"))
+        }
+        #expect(FileManager.default.fileExists(atPath: backup.path))
+        try UpdateSuccessToken.confirmLaunch(file, backup: backup)
+        if !applicationFirst {
+            #expect(FileManager.default.fileExists(atPath: backup.path))
+            try UpdateSuccessToken.confirmStartup(file, targetVersion: "2.0", applicationURL: base.appendingPathComponent("New.app"))
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: base.path).isEmpty)
+    }
+
+    @Test func relaunchRetriesWhenSystemTargetDisappearsAfterOnePoll() throws {
+        var polls = 0
+        var direct = false
+        try UpdaterLaunchPlan.relaunch(
+            isRunning: { direct || polls == 1 },
+            openBundle: {},
+            startExecutable: { direct = true },
+            pause: { polls += 1 }
+        )
+        #expect(direct)
+    }
+
     @Test func relaunchPollsForADelayedTargetInsteadOfStartingTheExecutable() throws {
         var running = false
         var runningChecks = 0

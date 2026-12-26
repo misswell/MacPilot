@@ -25,6 +25,11 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     private var pollTask: Task<Void, Never>?
     private var operationTask: Task<Void, Never>?
     private var serviceLifecycleTask: Task<Void, Never>?
+    private var prepareTask: Task<Void, Never>?
+    private var prepareTaskID: UInt64?
+    private var activePreparation: UInt64?
+    private var preparationSequence: UInt64 = 0
+    private var unregisterTask: Task<Void, Error>?
     private var serviceLifecycleGeneration = UUID()
     private var resumeServiceRegistration = false
     private let managesServiceLifecycle: Bool
@@ -142,12 +147,15 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
         isRunning = true
         serviceLifecycleGeneration = UUID()
         let generation = serviceLifecycleGeneration
-        if serviceLifecycleTask != nil || resumeServiceRegistration {
+        if serviceLifecycleTask != nil || resumeServiceRegistration || unregisterTask != nil {
             isBusy = true
             let pending = serviceLifecycleTask
             serviceLifecycleTask = Task { [weak self] in
                 await pending?.value
                 guard let self, self.isRunning,
+                      generation == self.serviceLifecycleGeneration else { return }
+                await self.awaitInFlightUnregister()
+                guard self.isRunning,
                       generation == self.serviceLifecycleGeneration else { return }
                 self.serviceLifecycleTask = nil
                 self.isBusy = false
@@ -213,6 +221,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     func stop() {
         isRunning = false
         serviceLifecycleGeneration = UUID()
+        cancelPreparation()
         monitor.stop()
         pollTask?.cancel()
         pollTask = nil
@@ -248,9 +257,34 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
 
     var isServiceCleanupPending: Bool { serviceLifecycleTask != nil }
 
+    private func cancelPreparation() {
+        prepareTask?.cancel()
+        prepareTask = nil
+        prepareTaskID = nil
+        activePreparation = nil
+        isPreparingHelper = false
+    }
+
+    /// Waits for a removal that a preparation already started. Its status
+    /// probe is not awaited: closing or re-enabling only needs the service
+    /// to be gone before inspecting or registering it again.
+    private func awaitInFlightUnregister() async {
+        if let task = unregisterTask { _ = try? await task.value }
+    }
+
+    /// Runs the removal as its own task so closing or re-enabling can wait for
+    /// the removal itself without waiting for the preparation's status probe.
+    private func unregisterRecoveryService() async throws {
+        let task = Task { try await recoveryService.unregister() }
+        unregisterTask = task
+        defer { unregisterTask = nil }
+        try await task.value
+    }
+
     /// Finish recovery before removing launchd's registration. An unsuccessful
     /// recovery deliberately keeps the helper alive as a safety obligation.
     private func releaseRecoveryService() async {
+        await awaitInFlightUnregister()
         guard recoveryService.status == .enabled || recoveryService.status == .requiresApproval else {
             if !isRunning { snapshot = nil }
             return
@@ -280,6 +314,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
         let wasRunning = isRunning
         isRunning = false
         serviceLifecycleGeneration = UUID()
+        cancelPreparation()
         monitor.stop()
         pollTask?.cancel()
         pollTask = nil
@@ -295,6 +330,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
         if managesServiceLifecycle {
             await serviceLifecycleTask?.value
             serviceLifecycleTask = nil
+            await awaitInFlightUnregister()
             if recoveryService.status != .enabled, !hasControl { return true }
         }
         for attempt in 0..<5 {
@@ -310,18 +346,43 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     }
 
     func prepareHelper() {
-        Task { await prepareHelperAndRefresh() }
+        guard prepareTask == nil else { return }
+        preparationSequence &+= 1
+        let taskID = preparationSequence
+        prepareTaskID = taskID
+        prepareTask = Task { [weak self] in
+            guard let self else { return }
+            await self.prepareHelperAndRefresh()
+            if self.prepareTaskID == taskID {
+                self.prepareTask = nil
+                self.prepareTaskID = nil
+            }
+        }
     }
 
     func prepareHelperAndRefresh() async {
+        // A task cancelled before its body started (feature closed first) must
+        // not capture the new session's generation and prepare for it.
+        guard !Task.isCancelled else { return }
         guard !isPreparingHelper, !isBusy, !hasControl, serviceLifecycleTask == nil else { return }
         guard recoveryShortcutConflict?() != true else { errorKey = "displayRecoveryShortcutConflict"; return }
+        // Closing the feature (or a new session) moves this generation. Every
+        // await below must re-check it before touching the service or snapshot:
+        // a late reply from a closed session must never re-register the helper
+        // or write its state back into the new session.
+        let generation = serviceLifecycleGeneration
+        preparationSequence &+= 1
+        let preparation = preparationSequence
+        activePreparation = preparation
         isPreparingHelper = true
         pollTask?.cancel()
         pollTask = nil
         defer {
-            isPreparingHelper = false
-            if isRunning, !isBusy { restartPolling(immediately: false) }
+            if activePreparation == preparation {
+                activePreparation = nil
+                isPreparingHelper = false
+                if isRunning, !isBusy { restartPolling(immediately: false) }
+            }
         }
         do {
             if recoveryService.status == .enabled {
@@ -329,26 +390,34 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
                     // An enabled registration can still point at an executable
                     // removed by an update. Only a live reply proves it works.
                     let response = try await client.send(.init(command: .status))
+                    guard generation == serviceLifecycleGeneration, !Task.isCancelled else { return }
                     apply(response)
                     startRunningResources()
                     return
                 } catch {
+                    guard generation == serviceLifecycleGeneration, !Task.isCancelled else { return }
                     // An in-flight poll can reveal that this helper owns pending
                     // recovery. Do not cycle it once control has become active.
                     guard !hasControl else { return }
-                    try await recoveryService.unregister()
+                    try await unregisterRecoveryService()
+                    guard generation == serviceLifecycleGeneration, !Task.isCancelled else { return }
                 }
             }
+            guard generation == serviceLifecycleGeneration, !Task.isCancelled else { return }
             if recoveryService.status != .requiresApproval {
                 try recoveryService.register()
             }
+            guard generation == serviceLifecycleGeneration, !Task.isCancelled else { return }
             guard recoveryService.status == .enabled else {
                 errorKey = "displayHelperApproval"
                 return
             }
             startRunningResources()
             await refresh()
-        } catch { errorKey = "displayHelperInstallFailed" }
+        } catch {
+            guard generation == serviceLifecycleGeneration, !Task.isCancelled else { return }
+            errorKey = "displayHelperInstallFailed"
+        }
     }
 
     func openLoginItems() { SMAppService.openSystemSettingsLoginItems() }

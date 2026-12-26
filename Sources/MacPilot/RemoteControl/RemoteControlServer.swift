@@ -66,7 +66,7 @@ final class RemoteControlServer: ObservableObject, RemoteConnectionHost, Managed
     private var listener: NWListener?
     private var connections: [UUID: RemoteConnection] = [:]
     private var blePeripheralIDs: [UUID: UUID] = [:]
-    private var isUsingDynamicPort = false
+    private(set) var isUsingDynamicPort = false
     /// Whether the lazy BLE central was ever started, so `stop()` never
     /// instantiates a CoreBluetooth central just to shut it down.
     private var bleCentralStarted = false
@@ -169,8 +169,7 @@ final class RemoteControlServer: ObservableObject, RemoteConnectionHost, Managed
         do {
             let port = NWEndpoint.Port(rawValue: RemoteProtocolVersion.preferredPort)
             let listener = try makeListener(parameters: parameters, port: port)
-            configure(listener)
-            self.listener = listener
+            configure(listener, dynamic: false)
             listener.start(queue: RemoteConnection.queue)
         } catch {
             log("listener creation failed error=\(error.localizedDescription); retrying on a dynamic port")
@@ -210,11 +209,9 @@ final class RemoteControlServer: ObservableObject, RemoteConnectionHost, Managed
     }
 
     private func startWithDynamicPort(parameters: NWParameters) {
-        isUsingDynamicPort = true
         do {
             let listener = try makeListener(parameters: parameters, port: nil)
-            configure(listener)
-            self.listener = listener
+            configure(listener, dynamic: true)
             listener.start(queue: RemoteConnection.queue)
         } catch {
             status = .failed(error.localizedDescription)
@@ -235,15 +232,25 @@ final class RemoteControlServer: ObservableObject, RemoteConnectionHost, Managed
         return listener
     }
 
-    private func configure(_ listener: NWListener) {
+    func owns(_ candidate: NWListener) -> Bool { listener === candidate }
+
+    func configure(_ listener: NWListener, dynamic: Bool) {
+        self.listener = listener
+        isUsingDynamicPort = dynamic
         listener.stateUpdateHandler = { [weak self, weak listener] state in
             Task { @MainActor [weak listener] in
-                guard let self, let listener, self.listener === listener else { return }
+                guard let self, let listener, self.owns(listener) else { return }
                 self.handleListenerState(state)
             }
         }
-        listener.newConnectionHandler = { [weak self] connection in
-            Task { @MainActor in self?.accept(connection) }
+        listener.newConnectionHandler = { [weak self, weak listener] connection in
+            Task { @MainActor [weak listener] in
+                guard let self, let listener, self.owns(listener) else {
+                    connection.cancel()
+                    return
+                }
+                self.accept(connection)
+            }
         }
     }
 

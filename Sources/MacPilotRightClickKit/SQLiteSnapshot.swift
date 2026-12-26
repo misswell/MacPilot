@@ -22,7 +22,18 @@ public enum SQLiteSnapshot {
     /// at `destination` and verifies the result with `PRAGMA integrity_check`.
     /// The destination must not exist yet.
     public static func create(from source: URL, to destination: URL) throws {
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        try copyDatabase(from: source, to: destination, standalone: true)
+    }
+
+    /// Restore through SQLite so existing WAL readers never see a replaced
+    /// main file paired with an unrelated journal.
+    public static func restore(from source: URL, to destination: URL) throws {
+        guard integrityCheckSucceeds(source) else { throw SnapshotError.integrityCheckFailed }
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try copyDatabase(from: source, to: destination, standalone: false)
+    }
+
+    private static func copyDatabase(from source: URL, to destination: URL, standalone: Bool) throws {
         var input: OpaquePointer?
         var output: OpaquePointer?
         defer {
@@ -49,6 +60,7 @@ public enum SQLiteSnapshot {
             return
         }
         try check(finish, SnapshotError.backupFailed)
+        guard standalone else { return }
         // 在输出连接关闭前做 integrity_check：WAL 库的第二连接此刻还看不到
         // 未 checkpoint 的内容。语句必须立刻 finalize——未走完的语句会持有
         // 读事务，导致随后的 journal 模式切换被拒绝。

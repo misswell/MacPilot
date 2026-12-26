@@ -236,6 +236,23 @@ struct L2CAPStreamTransportTests {
     }
 
     @MainActor
+    @Test(arguments: [1, 256 * 1024])
+    func stalledOutputFailsOnceInsteadOfAccumulatingFrames(_ size: Int) {
+        let (input, output) = Self.makeLoopbackStreams(bufferSize: 16)
+        let transport = L2CAPStreamTransport(input: input, output: output)
+        // Leave the pump unstarted so there is no writer draining the queue.
+        var failures = 0
+        transport.onStateChange = { if case .failed = $0 { failures += 1 } }
+        let frame = Data(repeating: 1, count: size)
+        for _ in 0..<(size == 1 ? 128 : 2) {
+            transport.send(frame) { error in #expect(error == nil) }
+        }
+        transport.send(Data([2])) { error in #expect(error != nil) }
+        transport.send(Data([3])) { error in #expect(error != nil) }
+        #expect(failures == 1)
+    }
+
+    @MainActor
     @Test("sending after cancel fails instead of silently queueing")
     func sendAfterCancelReportsCancelled() {
         let (input, output) = Self.makeLoopbackStreams(bufferSize: 1024)

@@ -546,13 +546,13 @@ final class SpotlightFileSearchController: QuickSearchFileQuerying {
     }
 
     private func readHits(from query: NSMetadataQuery) -> [QuickSearchFileHit] {
-        // `results` 是当前结果的快照副本；配合已冻结的更新可以安全遍历。
-        let items = query.results
-        let count = min(items.count, resultLimit)
+        // Updates are frozen by the caller. Avoid materializing every match.
+        let count = min(query.resultCount, resultLimit)
         guard count > 0 else { return [] }
         var hits: [QuickSearchFileHit] = []
         hits.reserveCapacity(count)
-        for case let item as NSMetadataItem in items.prefix(count) {
+        for index in 0..<count {
+            guard let item = query.result(at: index) as? NSMetadataItem else { continue }
             guard let path = item.value(forAttribute: SpotlightQueryPlan.Attribute.path) as? String,
                   !path.isEmpty else { continue }
             let contentTypes = item.value(forAttribute: SpotlightQueryPlan.Attribute.contentTypeTree) as? [String] ?? []

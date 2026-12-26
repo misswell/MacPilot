@@ -7,6 +7,20 @@ import Testing
 @testable import MacPilot
 
 struct RemoteVideoEncoderTests {
+    @Test func unchangedWindowStillAllowsLaterQualityChanges() {
+        var window = RemoteQualityWindow(start: 0)
+        #expect(window.evaluate(at: 8, quality: .balanced) == nil)
+        for sample in 1...5 {
+            window.recordSend(milliseconds: 90)
+            #expect(window.evaluate(at: 8 + Double(sample), quality: .balanced) == nil)
+        }
+        #expect(window.evaluate(at: 16, quality: .balanced) == .low)
+        for _ in 0..<(RemoteVideoQuality.low.fps * 8) { window.recordSend(milliseconds: 5) }
+        #expect(window.evaluate(at: 24, quality: .low) == .balanced)
+        window.recordCongestion()
+        #expect(window.evaluate(at: 32, quality: .balanced) == .low)
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func hardwareH264HasRecoverableKeyframesAndBoundedEncodeLatency() async throws {
         let harness = VideoEncoderHarness()

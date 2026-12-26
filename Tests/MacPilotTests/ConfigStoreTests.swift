@@ -4,6 +4,23 @@ import Testing
 
 @Suite @MainActor
 struct ConfigStoreTests {
+    @Test func failedSidecarWriteRemainsDirtyUntilRetried() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("config.json")
+        let blocker = directory.appendingPathComponent("features.json")
+        try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
+        let store = ConfigStore(url: url)
+        store.markDirty(Data(#"{"version":26}"#.utf8))
+        store.isVersionSwitching = true
+        store.finish()
+        #expect(store.isDirty)
+        try FileManager.default.removeItem(at: blocker)
+        store.finish()
+        #expect(!store.isDirty)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+    }
+
     @Test(arguments: ["config.json", "features.json", "shortcuts.json", "clipboard.json", "window.json", "section"])
     func startupPreservesOriginalBytesBeforeRepair(_ damaged: String) throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -6,6 +6,62 @@ import Testing
 /// 剪贴板采集决策与动作映射（纯逻辑）+ 历史导航/迁移/裁剪边界。
 @MainActor
 struct ClipboardCaptureTests {
+    @Test func restartingMonitorDoesNotCollectCopiesMadeWhileOff() {
+        let board = NSPasteboard.withUniqueName()
+        let monitor = ClipboardMonitor(pasteboard: board)
+        defer { monitor.stop(); board.releaseGlobally() }
+        var copies: [String] = []
+        monitor.onNewCopy { copies.append($0.title) }
+        monitor.start()
+        monitor.stop()
+        board.clearContents()
+        board.setString("disabled", forType: .string)
+        monitor.start()
+        monitor.checkForChangesInPasteboard()
+        #expect(copies.isEmpty)
+        board.clearContents()
+        board.setString("enabled", forType: .string)
+        monitor.start()
+        monitor.checkForChangesInPasteboard()
+        #expect(copies == ["enabled"])
+    }
+
+    @Test func rowsReadOnlyTheMissingPreviewOnce() {
+        var item = ClipboardItem(contents: [])
+        item.title = "cached"
+        var textReads = 0
+        var imageReads = 0
+        let text: (ClipboardItem) -> String? = { _ in textReads += 1; return "detail" }
+        #expect(ClipboardRowLoader.load(item, text: text).text == nil)
+        #expect(textReads == 0)
+        item.title = ""
+        #expect(ClipboardRowLoader.load(item, text: text).text == "detail")
+        let image = ClipboardItem(contents: [ClipboardContent(type: NSPasteboard.PasteboardType.png.rawValue, value: Data())])
+        _ = ClipboardRowLoader.load(image, thumbnail: { _ in imageReads += 1; return nil }, text: text)
+        #expect(textReads == 1)
+        #expect(imageReads == 1)
+    }
+
+    @Test func bulkCleanupScansOnceAndKeepsUnrelatedFiles() throws {
+        let storage = ClipboardContentStoreIsolation.isolate()
+        defer { ClipboardContentStoreIsolation.restore(storage) }
+        let ids = Set((0..<1000).map { _ in UUID() })
+        let first = try #require(ids.first)
+        let name = try #require(ClipboardContentStore.write(Data([1]), itemID: first, index: 0))
+        let sibling = try #require(ClipboardContentStore.write(Data([2]), itemID: UUID(), index: 0))
+        let ocr = name + ".ocr-v1.bin"
+        try Data([3]).write(to: ClipboardContentStore.directory.appendingPathComponent(ocr))
+        var reads = 0
+        ClipboardContentStore.delete(itemIDs: ids) {
+            reads += 1
+            return ClipboardContentStore.listFiles()
+        }
+        #expect(reads == 1)
+        #expect(ClipboardContentStore.read(file: name) == nil)
+        #expect(ClipboardContentStore.read(file: ocr) == nil)
+        #expect(ClipboardContentStore.read(file: sibling) == Data([2]))
+    }
+
     // MARK: - 采集过滤
 
     private var supportedTypes: Set<NSPasteboard.PasteboardType> {

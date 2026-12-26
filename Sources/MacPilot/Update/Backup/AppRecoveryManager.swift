@@ -36,12 +36,14 @@ struct AppRecoveryManager {
         let name = recoveryZIPName(for: version)
         let destination = recoveryDirectory.appendingPathComponent(name)
         if !fileManager.fileExists(atPath: destination.path) {
-            try Self.runArchive(source: appURL, destination: destination)
+            let partial = recoveryDirectory.appendingPathComponent("\(UUID().uuidString).partial.zip")
+            defer { try? fileManager.removeItem(at: partial) }
+            try Self.runArchive(source: appURL, destination: partial)
+            try fileManager.moveItem(at: partial, to: destination)
         }
         let attributes = try fileManager.attributesOfItem(atPath: destination.path)
         let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
         let digest = try UpdatePackageValidator.sha256(of: destination)
-        pruneOtherArchives(keeping: name)
         return AppRecoveryInfo(fileName: name, size: size, sha256: digest, sourceAppVersion: version)
     }
 
@@ -64,19 +66,9 @@ struct AppRecoveryManager {
     }
 
     func removeRecoveryZIP(for info: AppRecoveryInfo?) {
-        guard let info else { return }
+        guard let info, !info.sourceAppVersion.contains("/"),
+              info.fileName == recoveryZIPName(for: info.sourceAppVersion) else { return }
         try? fileManager.removeItem(at: recoveryURL(for: info))
-    }
-
-    /// Only the newest recovery archive is worth its disk space; older ones
-    /// belong to snapshots that no longer have a matching app anyway.
-    private func pruneOtherArchives(keeping name: String) {
-        let contents = (try? fileManager.contentsOfDirectory(
-            at: recoveryDirectory, includingPropertiesForKeys: nil
-        )) ?? []
-        for url in contents where url.lastPathComponent.hasSuffix("-recovery.zip") && url.lastPathComponent != name {
-            try? fileManager.removeItem(at: url)
-        }
     }
 
     private static func runArchive(source: URL, destination: URL) throws {

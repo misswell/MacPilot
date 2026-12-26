@@ -261,7 +261,13 @@ private final class FakeMetadataQuery: NSMetadataQuery {
     override func stop() { stopCount += 1 }
     override func disableUpdates() { disableUpdatesCount += 1 }
     override func enableUpdates() { enableUpdatesCount += 1 }
-    override var results: [Any] { storedHits }
+    private(set) var fullReads = 0
+    private(set) var indices: [Int] = []
+    override var results: [Any] { fullReads += 1; return storedHits }
+    override func result(at idx: Int) -> Any {
+        indices.append(idx)
+        return storedHits[idx]
+    }
     override var resultCount: Int { storedHits.count }
 
     func load(hits: [QuickSearchFileHit]) {
@@ -975,6 +981,24 @@ struct QuickSearchSpotlightHonestyTests {
         #expect(controller.trackedObserverCount == 0)
         // 查询根本没跑起来，就不该再去探测「这片范围有没有索引」。
         #expect(prober.probeCount == 0)
+    }
+
+    @Test func broadQueriesOnlyReadTheRequestedPrefixOnEachNotification() async {
+        let fake = FakeMetadataQuery()
+        let controller = makeSpotlightController(query: fake, prober: FakeEmptyResultProber())
+        let box = OutcomeBox()
+        controller.start(generation: 1, request: queryRequest("hit")) { generation, outcome in
+            box.append(generation: generation, outcome: outcome)
+        }
+        let hits = (0..<100).map { fileHit("/Users/me/hit-\($0).txt") }
+        fake.load(hits: hits)
+        fake.signalDidUpdate()
+        await expectEventually { box.count == 1 }
+        fake.signalFinishGathering()
+        await expectEventually { box.count == 2 }
+        #expect(fake.fullReads == 0)
+        #expect(fake.indices == Array(0..<10) + Array(0..<10))
+        #expect(box.last == .results(hits: Array(hits.prefix(10)), isFinal: true, issue: nil))
     }
 
     @Test func hitsAreReadFromTheQueryAttributes() async throws {

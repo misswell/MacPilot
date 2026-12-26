@@ -562,6 +562,47 @@ private final class ClipboardPanelDragHandleView: NSView {
 
 // MARK: - Item row
 
+/// 列表行的展示内容加载。渲染只用条目自带的标题与类型，不读内容文件；
+/// 缩略图或空标题条目的正文只在行任务里按需读取一次。
+enum ClipboardRowLoader {
+    struct Content: Sendable {
+        var thumbnail: CGImage?
+        var text: String?
+        var filePath: String?
+    }
+
+    /// 标题已经保存的条目不需要再解码完整正文；图片行只需要缩略图。
+    static func needsDetailText(for item: ClipboardItem) -> Bool {
+        !item.isImage && (item.title.isEmpty || item.contents.contains { $0.type == NSPasteboard.PasteboardType.fileURL.rawValue })
+    }
+
+    static func load(
+        _ item: ClipboardItem,
+        thumbnail: (ClipboardItem) -> CGImage? = { $0.boundedImage(maxPixelSize: 80) },
+        text: (ClipboardItem) -> String? = { $0.text },
+        fileURLs: (ClipboardItem) -> [URL] = { $0.fileURLs }
+    ) -> Content {
+        var content = Content()
+        if item.isImage {
+            content.thumbnail = thumbnail(item)
+        } else if needsDetailText(for: item) {
+            if let value = text(item) {
+                content.text = value
+            } else if let url = fileURLs(item).first {
+                content.filePath = url.path
+            }
+        }
+        return content
+    }
+
+    static func displayText(title: String, text: String?, filePath: String?, imageLabel: String) -> String {
+        if let text, !text.isEmpty { return text }
+        if let filePath, !filePath.isEmpty { return filePath }
+        if !title.isEmpty { return title }
+        return imageLabel
+    }
+}
+
 private struct ClipboardItemRow: View {
     let item: ClipboardItem
     let shortcut: String?
@@ -572,11 +613,10 @@ private struct ClipboardItemRow: View {
     let onSelect: () -> Void
     let onPastePlainText: () -> Void
 
-    // 渲染缓存：缩略图解码、磁盘读取与应用名查询开销较大，
-    // 首帧之后改用缓存，选中态切换时不再重复做 IO。
+    // 渲染缓存：磁盘内容只在行任务里异步读取一次，视图体只用已缓存的值。
     @State private var cachedThumbnail: NSImage?
     @State private var cachedText: String?
-    @State private var cachedFileURL: URL?
+    @State private var cachedFilePath: String?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -603,9 +643,17 @@ private struct ClipboardItemRow: View {
         .buttonStyle(.plain)
         .background(rowBackground)
         .task(id: item.id) {
-            cachedThumbnail = item.thumbnailImage
-            cachedText = item.text
-            cachedFileURL = item.fileURLs.first
+            guard item.isImage || ClipboardRowLoader.needsDetailText(for: item) else { return }
+            let target = item
+            let content = await Task.detached(priority: .utility) {
+                ClipboardRowLoader.load(target)
+            }.value
+            guard !Task.isCancelled else { return }
+            cachedThumbnail = content.thumbnail.map {
+                NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height))
+            }
+            cachedText = content.text
+            cachedFilePath = content.filePath
         }
     }
 
@@ -643,7 +691,7 @@ private struct ClipboardItemRow: View {
     /// 两者都占满同一个槽位，列表左侧不会再出现空档。
     @ViewBuilder
     private var leadingVisual: some View {
-        if let image = cachedThumbnail ?? item.thumbnailImage {
+        if let image = cachedThumbnail {
             Image(nsImage: image)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
@@ -679,16 +727,12 @@ private struct ClipboardItemRow: View {
     }
 
     private var displayText: String {
-        if let text = cachedText ?? item.text {
-            return text
-        }
-        if let url = cachedFileURL ?? item.fileURLs.first {
-            return url.path
-        }
-        if !item.title.isEmpty {
-            return item.title
-        }
-        return imageLabel
+        ClipboardRowLoader.displayText(
+            title: item.title,
+            text: cachedText,
+            filePath: cachedFilePath,
+            imageLabel: imageLabel
+        )
     }
 
     private var appName: String? {

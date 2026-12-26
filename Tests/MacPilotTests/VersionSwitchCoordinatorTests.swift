@@ -296,6 +296,9 @@ struct VersionSwitchCoordinatorTests {
         let pending = world.pendingStore.load()
         #expect(pending?.snapshotID == restoreManifest.id)
         #expect(pending?.restoreKeychain == true)
+        #expect(pending?.requiresTransaction == true)
+        #expect(pending?.transactionID == world.transactionStore.loadActive()?.id)
+        #expect(pending?.targetVersion == "1.2.0-beta.4")
         // 恢复切换把通道还原为快照记录的原通道（Beta）。
         #expect(world.log.channels == [.beta])
     }

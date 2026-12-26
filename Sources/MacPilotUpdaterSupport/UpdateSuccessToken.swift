@@ -41,4 +41,52 @@ public struct UpdateSuccessToken: Codable, Equatable {
         decoder.dateDecodingStrategy = .iso8601
         return try? decoder.decode(UpdateSuccessToken.self, from: data)
     }
+
+    // Race the two confirmations via atomic sibling renames. A legacy app
+    // only reads .json, so it cannot delete a backup during launch observation.
+    public static func launching(_ file: URL) -> URL { file.appendingPathExtension("launching") }
+    public static func initialized(_ file: URL) -> URL { file.appendingPathExtension("initialized") }
+
+    public static func confirmLaunch(_ file: URL, backup: URL) throws {
+        let manager = FileManager.default
+        do {
+            try manager.moveItem(at: launching(file), to: file)
+        } catch {
+            let ready = initialized(file)
+            guard read(from: ready)?.backupPath == backup.path else { throw error }
+            try manager.removeItem(at: backup)
+            try manager.removeItem(at: ready)
+        }
+    }
+
+    public static func confirmStartup(_ file: URL, targetVersion: String, applicationURL: URL) throws {
+        let manager = FileManager.default
+        if let token = read(from: launching(file)), token.targetVersion == targetVersion,
+           token.matches(applicationURL) {
+            do {
+                try manager.moveItem(at: launching(file), to: initialized(file))
+                return
+            } catch {
+                // The updater may have won the rename while we read the token.
+                guard manager.fileExists(atPath: file.path) else { throw error }
+            }
+        }
+        guard let token = read(from: file), token.targetVersion == targetVersion, token.matches(applicationURL) else { return }
+        let backup = URL(fileURLWithPath: token.backupPath)
+        if manager.fileExists(atPath: backup.path) { try manager.removeItem(at: backup) }
+        try manager.removeItem(at: file)
+    }
+
+    private func matches(_ applicationURL: URL) -> Bool {
+        let backup = URL(fileURLWithPath: backupPath)
+        let name = backup.deletingPathExtension().lastPathComponent
+        let prefix = ".MacPilot-backup-"
+        guard backup.pathExtension == "app", name.hasPrefix(prefix),
+              UUID(uuidString: String(name.dropFirst(prefix.count))) != nil,
+              backup.deletingLastPathComponent().resolvingSymlinksInPath().path ==
+                applicationURL.deletingLastPathComponent().resolvingSymlinksInPath().path,
+              backup.resolvingSymlinksInPath().path != applicationURL.resolvingSymlinksInPath().path
+        else { return false }
+        return true
+    }
 }

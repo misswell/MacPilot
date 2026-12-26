@@ -160,7 +160,7 @@ final class ClipboardHistory: ObservableObject {
         let removed = allItems.filter { !$0.isPinned }
         let kept = allItems.filter(\.isPinned)
         allItems = kept
-        for item in removed { ClipboardContentStore.delete(itemID: item.id) }
+        ClipboardContentStore.delete(itemIDs: Set(removed.map(\.id)))
         updateFilteredItems()
         save()
     }
@@ -242,10 +242,10 @@ final class ClipboardHistory: ObservableObject {
     private func trimToLimit(now: Date = .now) {
         let keptIDs = ClipboardRetentionPolicy.retainedIDs(from: allItems, countLimit: storageLimit, now: now)
         guard keptIDs.count < allItems.count else { return }
-        for item in allItems where !keptIDs.contains(item.id) {
-            ClipboardContentStore.delete(itemID: item.id)
-        }
-        allItems.removeAll { !keptIDs.contains($0.id) }
+        let kept = Set(keptIDs)
+        let removedIDs = Set(allItems.map(\.id)).subtracting(kept)
+        ClipboardContentStore.delete(itemIDs: removedIDs)
+        allItems.removeAll { !kept.contains($0.id) }
     }
 
     private func updateFilteredItems() {

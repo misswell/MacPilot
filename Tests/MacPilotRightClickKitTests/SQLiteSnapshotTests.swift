@@ -58,6 +58,8 @@ final class SQLiteSnapshotTests: XCTestCase {
 
         // 快照之后又写入了新数据；恢复时必须回到快照时间点。
         execute(["INSERT INTO settings (key, value) VALUES ('after_snapshot', 'yes');"], on: live)
+        try SQLiteSnapshot.restore(from: snapshot, to: source)
+        XCTAssertEqual(columnValues("SELECT key FROM settings", database: live), ["before_snapshot"])
         sqlite3_close(live)
 
         // 用快照覆盖原库（与恢复流程一致：staging 后 replace）。

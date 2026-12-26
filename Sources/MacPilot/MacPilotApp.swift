@@ -3076,7 +3076,7 @@ final class MacPilotModel: ObservableObject {
         // Resolve whatever a previous version switch left behind — pending
         // configuration restores and the updater's rollback bookkeeping —
         // before anything reads or writes configuration.
-        VersionSwitchStartup.run()
+        let switchConfirmation = VersionSwitchStartup.run()
         // A previous session may have died while holding a blank screen; replay
         // its saved backlight levels before anything else touches a display.
         DisplayBlankRecovery.recover(store: .standard)
@@ -3332,7 +3332,14 @@ final class MacPilotModel: ObservableObject {
         // can re-enter the graph during layout and make AttributeGraph abort.
         // Let the initial graph finish before starting configured runtimes.
         DispatchQueue.main.async { [weak self] in
-            self?.activateConfiguredRuntimes()
+            guard let self else { return }
+            self.activateConfiguredRuntimes()
+            if let switchConfirmation, self.configurationStore.quarantineDirectory == nil {
+                self.configurationStore.finish()
+                if self.configurationStore.canProtectConfiguration {
+                    switchConfirmation.finish()
+                }
+            }
         }
         if automaticUpdateChecks {
             Task { [weak updater] in
@@ -4296,7 +4303,7 @@ final class MacPilotModel: ObservableObject {
     /// a store that could not reach a clean state refuses the transaction.
     func flushConfigurationForVersionSwitch() throws {
         configurationStore.finish()
-        guard !configurationStore.isDirty else {
+        guard configurationStore.canProtectConfiguration else {
             throw VersionSwitchError.configurationFlushFailed
         }
     }

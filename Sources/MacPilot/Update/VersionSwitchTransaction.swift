@@ -20,6 +20,7 @@ struct VersionSwitchTransaction: Codable, Equatable {
     var restoreSnapshotID: UUID?
     var phase: VersionSwitchPhase
     var updatedAt: Date
+    var installationPath: String? = nil
 }
 
 enum VersionSwitchPhase: String, Codable, Equatable {
@@ -91,6 +92,8 @@ struct PendingConfigurationRestore: Codable, Equatable {
     let transactionID: UUID
     let requestedAt: Date
     let restoreKeychain: Bool
+    var targetVersion: String? = nil
+    var requiresTransaction: Bool? = nil
 }
 
 struct PendingConfigurationRestoreStore {
@@ -146,19 +149,15 @@ enum UpdateSuccessTokenStore {
         )
     }
 
-    /// Deletes every recorded backup and its token. Called only after this
-    /// process has loaded its configuration and initialized — "the new version
-    /// runs" is what the token was waiting for.
-    static func completeAll(rootDirectory: URL) {
-        let directory = directory(rootDirectory: rootDirectory)
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: nil
-        ) else { return }
-        for file in files where file.pathExtension == "json" {
-            if let token = UpdateSuccessToken.read(from: file), !token.backupPath.isEmpty {
-                try? FileManager.default.removeItem(atPath: token.backupPath)
-            }
-            try? FileManager.default.removeItem(at: file)
+    /// Only a confirmed transaction can retire its own sibling rollback bundle.
+    static func complete(rootDirectory: URL, transaction: VersionSwitchTransaction, applicationURL: URL) {
+        let file = directory(rootDirectory: rootDirectory).appendingPathComponent("\(transaction.id.uuidString).json")
+        do {
+            try UpdateSuccessToken.confirmStartup(
+                file, targetVersion: transaction.targetVersion, applicationURL: applicationURL
+            )
+        } catch {
+            DiagnosticLog.write("SoftwareUpdate", "Rollback cleanup failed: \(error.localizedDescription)")
         }
     }
 }

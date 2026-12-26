@@ -55,12 +55,14 @@ struct VersionSwitchRecoveryTests {
         )
         try! store.save(transaction)
 
-        VersionSwitchStartup.run(
+        let confirmation = VersionSwitchStartup.run(
             rootDirectory: base.vm,
             configDirectory: base.config,
-            runningVersion: "1.1.479"
+            runningVersion: "1.1.479", applyPreferences: false
         )
 
+        #expect(store.loadActive()?.phase == .runningTarget)
+        try #require(confirmation).finish()
         #expect(store.loadActive() == nil)
         let archived = (try? fileManager.contentsOfDirectory(
             at: store.directory, includingPropertiesForKeys: nil
@@ -131,7 +133,7 @@ struct VersionSwitchRecoveryTests {
         VersionSwitchStartup.run(
             rootDirectory: base.vm,
             configDirectory: base.config,
-            runningVersion: "1.1.479"
+            runningVersion: "1.1.479", applyPreferences: false
         )
         #expect(store.loadActive() == nil)
         let decoder = JSONDecoder()
@@ -144,31 +146,75 @@ struct VersionSwitchRecoveryTests {
         #expect(record.phase == .failed, "半途失败在崩溃时未替换 App，重启后按 failed 归档")
     }
 
-    @Test func successTokenDeletesTheRollbackBundleOnNextLaunch() {
+    @Test func unrelatedRollbackSurvivesStartup() {
         let base = makeBase()
         defer { try? fileManager.removeItem(at: base.base) }
-
-        // 更新器保留的回滚包（放在 /Applications 同级，测试里放 base 下）。
-        let backup = base.base.appendingPathComponent(".MacPilot-backup-token.app", isDirectory: true)
+        let backup = base.base.appendingPathComponent(".MacPilot-backup-\(UUID()).app")
         try! fileManager.createDirectory(at: backup, withIntermediateDirectories: true)
-        try! Data("app".utf8).write(to: backup.appendingPathComponent("MacPilot"))
-        UpdateSuccessTokenStore.write(
-            rootDirectory: base.vm,
-            id: UUID(),
-            backupPath: backup.path,
-            targetVersion: "1.1.480"
+        UpdateSuccessTokenStore.write(rootDirectory: base.vm, id: UUID(), backupPath: backup.path, targetVersion: "2.0")
+        VersionSwitchStartup.run(rootDirectory: base.vm, configDirectory: base.config, runningVersion: "1.0")
+        #expect(fileManager.fileExists(atPath: backup.path))
+    }
+
+    private func saveTarget(_ base: (base: URL, config: URL, vm: URL), restoreID: UUID? = nil) throws -> UUID {
+        let transaction = VersionSwitchTransaction(
+            id: UUID(), sourceVersion: "1.1.479", sourceChannel: .stable, targetVersion: "1.1.480",
+            targetChannel: .stable, intent: .manualUpgrade, startedAt: Date(), snapshotID: nil,
+            restoreSnapshotID: restoreID, phase: .awaitingRelaunch, updatedAt: Date(),
+            installationPath: base.base.appendingPathComponent("MacPilot.app").resolvingSymlinksInPath().path
+        )
+        try VersionSwitchTransactionStore(rootDirectory: base.vm).save(transaction)
+        return transaction.id
+    }
+
+    @Test func successTokenDeletesTheRollbackBundleOnNextLaunch() throws {
+        let base = makeBase()
+        defer { try? fileManager.removeItem(at: base.base) }
+        let id = try saveTarget(base)
+        let backup = base.base.appendingPathComponent(".MacPilot-backup-\(UUID()).app")
+        try fileManager.createDirectory(at: backup, withIntermediateDirectories: true)
+        UpdateSuccessTokenStore.write(rootDirectory: base.vm, id: id, backupPath: backup.path, targetVersion: "1.1.480")
+        let other = VersionSwitchStartup.run(
+            rootDirectory: base.vm, configDirectory: base.config, runningVersion: "1.1.480",
+            applicationURL: base.base.appendingPathComponent("Other.app")
+        )
+        #expect(other == nil)
+        let confirmation = VersionSwitchStartup.run(
+            rootDirectory: base.vm, configDirectory: base.config, runningVersion: "1.1.480",
+            applicationURL: base.base.appendingPathComponent("MacPilot.app")
         )
         #expect(fileManager.fileExists(atPath: backup.path))
-
-        VersionSwitchStartup.run(
-            rootDirectory: base.vm,
-            configDirectory: base.config,
-            runningVersion: "1.1.480"
-        )
-
-        #expect(!fileManager.fileExists(atPath: backup.path), "新版本稳定启动后回滚包被清理")
+        try #require(confirmation).finish()
+        #expect(!fileManager.fileExists(atPath: backup.path))
         let tokens = UpdateSuccessTokenStore.directory(rootDirectory: base.vm)
-        #expect(((try? fileManager.contentsOfDirectory(at: tokens, includingPropertiesForKeys: nil)) ?? []).isEmpty)
+        #expect(try fileManager.contentsOfDirectory(at: tokens, includingPropertiesForKeys: nil).isEmpty)
+    }
+
+    @Test(arguments: ["wrongVersion", "wrongID", "missingTransaction"])
+    func rollbackNeverConsumesATargetRestore(_ scenario: String) throws {
+        let base = makeBase()
+        defer { try? fileManager.removeItem(at: base.base) }
+        let config = base.config.appendingPathComponent("config.json")
+        write(#"{"version":26}"#, to: config)
+        let snapshot = try makeManager(base).create(context: .init(
+            sourceAppVersion: "1.1.480", sourceChannel: .stable, targetVersion: "1.1.479",
+            targetChannel: .stable, intent: .manualDowngrade, remoteClientIDs: [], mergedConfiguration: nil
+        ))
+        let id = scenario == "missingTransaction" ? UUID() : try saveTarget(base, restoreID: snapshot.manifest.id)
+        let pending = PendingConfigurationRestoreStore(rootDirectory: base.vm)
+        try pending.save(.init(
+            snapshotID: snapshot.manifest.id, transactionID: scenario == "wrongID" ? UUID() : id,
+            requestedAt: Date(), restoreKeychain: false, targetVersion: "1.1.480", requiresTransaction: true
+        ))
+        write(#"{"version":22}"#, to: config)
+        let confirmation = VersionSwitchStartup.run(
+            rootDirectory: base.vm, configDirectory: base.config,
+            runningVersion: scenario == "wrongVersion" ? "1.1.479" : "1.1.480",
+            applicationURL: base.base.appendingPathComponent("MacPilot.app"), applyPreferences: false
+        )
+        #expect(confirmation == nil)
+        #expect(try Data(contentsOf: config) == Data(#"{"version":22}"#.utf8))
+        #expect(pending.load() == nil)
     }
 
     @Test func pendingRestoreAppliesSnapshotFilesAndClearsTheRequest() throws {
@@ -202,7 +248,7 @@ struct VersionSwitchRecoveryTests {
         VersionSwitchStartup.run(
             rootDirectory: base.vm,
             configDirectory: base.config,
-            runningVersion: "1.1.479"
+            runningVersion: "1.1.479", applyPreferences: false
         )
 
         let restored = String(decoding: try Data(contentsOf: base.config.appendingPathComponent("config.json")), as: UTF8.self)
@@ -224,7 +270,7 @@ struct VersionSwitchRecoveryTests {
         VersionSwitchStartup.run(
             rootDirectory: base.vm,
             configDirectory: base.config,
-            runningVersion: "1.1.479"
+            runningVersion: "1.1.479", applyPreferences: false
         )
         #expect(pendingStore.load() == nil, "引用了不存在快照的请求必须清除，否则永远阻塞后续恢复")
     }

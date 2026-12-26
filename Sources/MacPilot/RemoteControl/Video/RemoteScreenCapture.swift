@@ -30,9 +30,7 @@ final class RemoteScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var encodedCount = 0
     private var totalDropped = 0
     private var lastReport = ProcessInfo.processInfo.systemUptime
-    private var lastQualityChange = ProcessInfo.processInfo.systemUptime
-    private var slowSends = 0
-    private var goodSends = 0
+    private var qualityWindow = RemoteQualityWindow(start: ProcessInfo.processInfo.systemUptime)
     private var pendingDiagnostics: Data?
     var onFailure: (@Sendable () -> Void)?
     private let logger = Logger(subsystem: "com.misswell.macpilot", category: "RemoteVideo")
@@ -83,7 +81,7 @@ final class RemoteScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
     func feedback(_ feedback: RemoteVideoFeedback) {
         queue.async {
             if feedback.needsKeyFrame { self.forceKeyFrame = true }
-            if feedback.congested { self.slowSends += 5; self.goodSends = 0 }
+            if feedback.congested { self.qualityWindow.recordCongestion() }
         }
     }
 
@@ -93,8 +91,7 @@ final class RemoteScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
                self.transport.send(RemoteVideoPacket(frameType: .diagnostics, payload: payload)) {
                 self.pendingDiagnostics = nil
             }
-            if milliseconds > 70 { self.slowSends += 1; self.goodSends = 0 }
-            else { self.goodSends += 1 }
+            self.qualityWindow.recordSend(milliseconds: milliseconds)
         }
     }
 
@@ -138,14 +135,8 @@ final class RemoteScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
             pendingDiagnostics = try? JSONEncoder().encode(RemoteVideoDiagnostics(encodeMs: encodeTotal / Double(max(1, encodedCount)), droppedFrames: totalDropped))
             lastReport = now; sent = 0; dropped = 0; bytes = 0; encodeTotal = 0; encodedCount = 0
         }
-        guard now - lastQualityChange >= 8 else { return }
-        let next: RemoteVideoQuality?
-        if slowSends >= 5 { next = RemoteVideoQuality(rawValue: max(0, quality.rawValue - 1)) }
-        else if goodSends >= quality.fps * 8 { next = RemoteVideoQuality(rawValue: min(2, quality.rawValue + 1)) }
-        else { next = nil }
-        slowSends = 0; goodSends = 0
-        guard let next, next != quality else { return }
-        quality = next; lastQualityChange = now
+        guard let next = qualityWindow.evaluate(at: now, quality: quality) else { return }
+        quality = next
         generation += 1; encoding = false; forceKeyFrame = true
         encodingReservation?.cancel(); encodingReservation = nil
         resize()
@@ -172,5 +163,29 @@ final class RemoteScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 Task { try? await stream.stopCapture() }
             }
         }
+    }
+}
+
+/// A decision consumes the entire sample window, even when the tier stays put.
+struct RemoteQualityWindow {
+    private var start: TimeInterval
+    private var slowSends = 0
+    private var goodSends = 0
+
+    init(start: TimeInterval) { self.start = start }
+
+    mutating func recordCongestion() { slowSends += 5; goodSends = 0 }
+
+    mutating func recordSend(milliseconds: Double) {
+        if milliseconds > 70 { slowSends += 1; goodSends = 0 }
+        else { goodSends += 1 }
+    }
+
+    mutating func evaluate(at now: TimeInterval, quality: RemoteVideoQuality) -> RemoteVideoQuality? {
+        guard now - start >= 8 else { return nil }
+        defer { self = RemoteQualityWindow(start: now) }
+        if slowSends >= 5 { return RemoteVideoQuality(rawValue: quality.rawValue - 1) }
+        if goodSends >= quality.fps * 8 { return RemoteVideoQuality(rawValue: quality.rawValue + 1) }
+        return nil
     }
 }

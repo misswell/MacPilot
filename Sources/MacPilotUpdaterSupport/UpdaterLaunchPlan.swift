@@ -10,18 +10,26 @@ public enum UpdaterLaunchPlan {
         startExecutable: () throws -> Void,
         pause: () -> Void
     ) throws {
+        func survivesStartup() -> Bool {
+            for _ in 0..<5 {
+                pause()
+                if !isRunning() { return false }
+            }
+            return true
+        }
         if isRunning() { return }
         do {
             try openBundle()
             for _ in 0..<30 {
                 pause()
-                if isRunning() { return }
+                if isRunning(), survivesStartup() { return }
             }
         } catch {
             // A failed request can race with a separate launch of the same app.
             pause()
         }
-        if !isRunning() { try startExecutable() }
+        if isRunning(), survivesStartup() { return }
+        try startExecutable()
     }
 
     public static func shouldRelaunchAfterFailedUpdate(

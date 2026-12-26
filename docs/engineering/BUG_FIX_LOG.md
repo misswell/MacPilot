@@ -1,5 +1,13 @@
 # 问题与修复速记
 
+## 2026-12-26：版本切换、恢复与后台任务（待 beta，待真机验收）
+
+- 短暂启动、写盘失败、错配恢复请求会提前清理回滚或套用错误配置 → 仅在落盘成功后切换，绑定目标安装路径、版本和事务，进程存活与初始化双确认后清理对应备份 → `ConfigStoreTests`、`VersionSwitchRecoveryTests`、`FinderSyncRegistrationTests`。
+- 快照复用或提前删除安装源、恢复目录错位、压缩阻塞主线程 → 后台归档，按清单验证、按引用保留，退出旧进程后恢复配置和在线 SQLite，启动成功后移交临时目录 → `ConfigurationSnapshotTests`、`SQLiteSnapshotTests`、`VersionSwitchCoordinatorTests`、`FinderSyncRegistrationTests`。
+- 剪贴板补录停用期内容、渲染重复读盘、清理重复遍历、搜索读取全量结果 → 启用重置基线，按需加载和单次遍历，冻结查询后只按下标读取上限内结果 → `ClipboardCaptureTests`、`QuickSearchSpotlightHonestyTests`。
+- 端口刷新与显示助手跨会话回写 → 隔离刷新代次，关闭时取消准备并等待已开始的注销 → `LocalPortsModelTests`、`DisplayControlIntegrationTests`。
+- 远控重启沿用动态端口状态、过时连接回调、画质统计丢失、蓝牙写入堆积 → 按监听器校验归属，完整窗口采样，限制排队字节和帧数并在溢出时结束连接 → `RemoteBonjourPublisherTests`、`RemoteVideoEncoderTests`、`L2CAPStreamTransportTests`。
+
 ## 2026-12-26：咖啡时间菜单栏图标（未发布，待实机验收）
 
 原图标只显示单个系统符号 → 原生按钮与旧版菜单共用电量弧、唤醒蒸汽和四级 Wi-Fi 信号，告警优先，移除图标即取消采样，不重建菜单 → `MenuBarCoffeeIconTests`、`MenuBarCoffeeTelemetryTests`、`MenuBarDisplayControllerTests`、`MenuBarIconLabelTests`。

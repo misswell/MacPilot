@@ -7,9 +7,7 @@ import Testing
 /// UserDefaults 快照，快照后修改全部原始数据，恢复后逐项等于快照。
 struct ConfigurationSnapshotTests {
     private let fileManager = FileManager.default
-    private var root: URL {
-        fileManager.temporaryDirectory.appendingPathComponent("MacPilotSnapshotTests-\(UUID().uuidString)", isDirectory: true)
-    }
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent("MacPilotSnapshotTests-\(UUID().uuidString)", isDirectory: true)
 
     private func makeFixture() -> (config: URL, vm: URL) {
         let config = root.appendingPathComponent("MacPilot", isDirectory: true)
@@ -40,6 +38,32 @@ struct ConfigurationSnapshotTests {
             remoteClientIDs: [],
             mergedConfiguration: merged
         )
+    }
+
+    @Test func archivesSurviveLaterFailuresAndSharedSnapshotDeletion() throws {
+        let (config, vm) = makeFixture()
+        defer { try? fileManager.removeItem(at: config.deletingLastPathComponent()) }
+        let app = config.deletingLastPathComponent().appendingPathComponent("MacPilot.app")
+        try fileManager.createDirectory(at: app, withIntermediateDirectories: true)
+        write("source", to: app.appendingPathComponent("binary"))
+        let recovery = AppRecoveryManager(rootDirectory: vm)
+        let first = try recovery.createRecoveryZIP(appURL: app, version: "1.2.0-beta.4")
+        let manager = ConfigurationSnapshotManager(
+            rootDirectory: vm, configDirectory: config,
+            keychainManager: KeychainSnapshotManager(secretStore: InMemorySecretStore())
+        )
+        for _ in 0..<2 {
+            var context = snapshotContext(target: "1.1.479", intent: .manualDowngrade, merged: nil)
+            context.appRecovery = first
+            _ = try manager.create(context: context)
+        }
+        _ = try recovery.createRecoveryZIP(appURL: app, version: "1.1.479")
+        let records = manager.loadSnapshots()
+        try #require(records.count == 2)
+        try manager.delete(records[0])
+        #expect(try recovery.validatedRecoveryURL(for: first).lastPathComponent == first.fileName)
+        try manager.delete(records[1])
+        #expect(!fileManager.fileExists(atPath: recovery.recoveryURL(for: first).path))
     }
 
     @Test func snapshotCaptureRestoreRoundTripRestoresEverySurface() throws {

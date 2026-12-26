@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Persists independent configuration domains. Existing single-file installs
 /// are read unchanged and migrate only after all three sidecars are written.
@@ -26,6 +27,9 @@ final class ConfigStore {
 
     private let url: URL
     private let writeQueue = DispatchQueue(label: "com.misswell.macpilot.configuration-write", qos: .utility)
+    // The serial writer publishes its result even while finish() blocks the main actor.
+    private let writeError = OSAllocatedUnfairLock<Error?>(initialState: nil)
+    private var queuedWriteID: UUID?
     private var lastQueuedData: Data?
     private var requiresMigration: Bool
     private var pendingData: Data?
@@ -53,7 +57,8 @@ final class ConfigStore {
         lastQueuedData = Self.loadMergedData(at: url)
     }
 
-    var isDirty: Bool { pendingData != nil }
+    var isDirty: Bool { pendingData != nil || queuedWriteID != nil }
+    var canProtectConfiguration: Bool { !writesBlocked && !isDirty }
 
     /// The configuration files a protection snapshot must capture, exactly as
     /// they live on disk (never a merged re-encoding).
@@ -132,7 +137,9 @@ final class ConfigStore {
         requiresMigration = false
         let directory = url.deletingLastPathComponent()
         let originalData = data
-        writeQueue.async { [weak self] in
+        let writeID = UUID()
+        queuedWriteID = writeID
+        writeQueue.async { [weak self, writeError] in
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 let coreURL = directory.appendingPathComponent("config.json")
@@ -150,19 +157,30 @@ final class ConfigStore {
                         try contents.write(to: destination, options: .atomic)
                     }
                 }
+                writeError.withLock { $0 = nil }
             } catch {
-                DispatchQueue.main.async { [weak self] in
-                    self?.lastQueuedData = nil
-                    self?.requiresMigration = true
-                    self?.onError?(error)
-                }
+                writeError.withLock { $0 = error }
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.resolveWrite(writeID)
             }
         }
+    }
+
+    private func resolveWrite(_ id: UUID) {
+        guard id == queuedWriteID else { return }
+        queuedWriteID = nil
+        guard let error = writeError.withLock({ $0 }) else { return }
+        if pendingData == nil { pendingData = lastQueuedData }
+        lastQueuedData = nil
+        requiresMigration = true
+        onError?(error)
     }
 
     func finish() {
         flush()
         writeQueue.sync {}
+        if let id = queuedWriteID { resolveWrite(id) }
     }
 
     private static func partition(_ data: Data, preserveLegacyClipboard: Bool) throws -> [String: Data] {

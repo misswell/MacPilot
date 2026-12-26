@@ -468,6 +468,152 @@ struct DisplayControlIntegrationTests {
         #expect(client.state == .idle)
     }
 
+    @Test func closingDuringHelperPreparationNeverReRegistersTheService() async throws {
+        let client = MockDisplayClient(ready: true)
+        let service = MockRecoveryService()
+        let model = DisplayControlModel(client: client,
+            monitor: UUSessionMonitor(read: { .init(status: .disconnected) }),
+            showsConfirmation: false, prepareVisibleOutputs: { true }, controlStateChanged: { _ in },
+            recoveryService: service)
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        model.start()
+        for _ in 0..<200 where !model.helperReady {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(model.helperReady)
+
+        client.holdStatus = true
+        let preparation = Task { await model.prepareHelperAndRefresh() }
+        for _ in 0..<200 where client.pendingStatus == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(model.isPreparingHelper)
+
+        model.stop()
+        for _ in 0..<200 where model.isServiceCleanupPending { await Task.yield() }
+        #expect(service.status == .notRegistered)
+        #expect(model.snapshot == nil)
+        let registrationsAfterClose = service.registerCount
+
+        client.fails = true
+        client.holdStatus = false
+        client.releaseStatus()
+        await preparation.value
+
+        #expect(service.registerCount == registrationsAfterClose)
+        #expect(service.status == .notRegistered)
+        #expect(model.snapshot == nil)
+        #expect(!model.isPreparingHelper)
+        #expect(model.errorKey == nil)
+    }
+
+    @Test func lateHelperPreparationReplyAfterCloseLeavesTheClosedModelEmpty() async throws {
+        let client = MockDisplayClient(ready: true)
+        let service = MockRecoveryService()
+        let model = DisplayControlModel(client: client,
+            monitor: UUSessionMonitor(read: { .init(status: .disconnected) }),
+            showsConfirmation: false, prepareVisibleOutputs: { true }, controlStateChanged: { _ in },
+            recoveryService: service)
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        model.start()
+        for _ in 0..<200 where !model.helperReady {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(model.helperReady)
+
+        client.holdStatus = true
+        let preparation = Task { await model.prepareHelperAndRefresh() }
+        for _ in 0..<200 where client.pendingStatus == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        model.stop()
+        for _ in 0..<200 where model.isServiceCleanupPending { await Task.yield() }
+        #expect(model.snapshot == nil)
+        #expect(service.status == .notRegistered)
+
+        client.holdStatus = false
+        client.releaseStatus()
+        await preparation.value
+        #expect(model.snapshot == nil)
+        #expect(service.status == .notRegistered)
+        #expect(service.registerCount == 0)
+
+        // A new session still prepares normally after the stale one is ignored.
+        model.start()
+        for _ in 0..<200 where service.registerCount == 0 || !model.helperReady {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(service.registerCount == 1)
+        #expect(service.status == .enabled)
+        #expect(model.helperReady)
+        model.stop()
+        for _ in 0..<200 where model.isServiceCleanupPending { await Task.yield() }
+    }
+
+    @Test func closingAndReenablingWaitForAnInFlightUnregisterWithoutWaitingForItsStatusProbe() async throws {
+        let client = MockDisplayClient(ready: true)
+        let service = MockRecoveryService()
+        let model = DisplayControlModel(client: client,
+            monitor: UUSessionMonitor(read: { .init(status: .disconnected) }),
+            showsConfirmation: false, prepareVisibleOutputs: { true }, controlStateChanged: { _ in },
+            recoveryService: service)
+        defer { service.holdUnregister = false; service.finishUnregister() }
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        model.start()
+        for _ in 0..<200 where !model.helperReady {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(model.helperReady)
+
+        client.fails = true
+        service.holdUnregister = true
+        let preparation = Task { await model.prepareHelperAndRefresh() }
+        for _ in 0..<200 where service.pendingUnregister == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(service.unregisterCount == 1)
+        #expect(model.isPreparingHelper)
+
+        model.stop()
+        for _ in 0..<50 { await Task.yield() }
+        #expect(model.isServiceCleanupPending)
+        #expect(service.unregisterCount == 1)
+        #expect(service.registerCount == 0)
+        #expect(service.status == .enabled)
+
+        // Re-enabling immediately waits for the same removal, then registers once.
+        client.fails = false
+        model.start()
+        for _ in 0..<50 { await Task.yield() }
+        #expect(service.unregisterCount == 1)
+        #expect(service.registerCount == 0)
+        #expect(model.isBusy)
+
+        service.holdUnregister = false
+        service.finishUnregister()
+        await preparation.value
+        for _ in 0..<200 where service.registerCount == 0 || model.isBusy || !model.helperReady {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(service.unregisterCount == 1)
+        #expect(service.registerCount == 1)
+        #expect(service.status == .enabled)
+        #expect(!model.isPreparingHelper)
+        #expect(model.helperReady)
+        #expect(model.snapshot != nil)
+
+        model.stop()
+        for _ in 0..<200 where model.isServiceCleanupPending { await Task.yield() }
+        #expect(service.status == .notRegistered)
+        #expect(service.unregisterCount == 2)
+    }
+
     @Test func unreadyVisibleOutputsRetryInsteadOfMarkingTheSessionApplied() async {
         let client = MockDisplayClient(ready: true)
         let service = MockRecoveryService()
@@ -630,6 +776,8 @@ struct DisplayControlIntegrationTests {
         var state: DisplayControlState = .idle
         let ready: Bool
         var fails = false
+        var holdStatus = false
+        var pendingStatus: CheckedContinuation<Void, Never>?
         var rejectRemotePolicy = false
         var rejectRemotePolicyWithIdle = false
         var activeRemoteSessionID: String?
@@ -639,8 +787,17 @@ struct DisplayControlIntegrationTests {
 
         init(ready: Bool) { self.ready = ready }
 
+        func releaseStatus() {
+            let pending = pendingStatus
+            pendingStatus = nil
+            pending?.resume()
+        }
+
         func send(_ request: DisplayControlRequest) async throws -> DisplayControlResponse {
             requests.append(request)
+            if holdStatus, request.command == .status {
+                await withCheckedContinuation { pendingStatus = $0 }
+            }
             if fails { throw NSError(domain: "test", code: 1) }
             if rejectRemotePolicy, request.remoteSessionID != nil,
                (request.command == .prepareVirtual || request.command == .keepOnly) {

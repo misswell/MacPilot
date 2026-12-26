@@ -173,7 +173,7 @@ struct ConfigurationSnapshotManager {
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         formatter.locale = Locale(identifier: "en_US_POSIX")
         let stamp = formatter.string(from: Date())
-        return "\(stamp)_\(context.sourceAppVersion)_to_\(context.targetVersion)"
+        return "\(stamp)_\(context.sourceAppVersion)_to_\(context.targetVersion)_\(context.snapshotID.uuidString)"
     }
 
     // MARK: - Enumeration & lifecycle
@@ -233,8 +233,13 @@ struct ConfigurationSnapshotManager {
             throw SnapshotManifestError.cannotDeleteActiveSnapshot
         }
         keychainManager.remove(snapshotID: current.id, info: current.keychain)
-        recovery.removeRecoveryZIP(for: current.appRecovery)
         try fileManager.removeItem(at: record.directory)
+        removeUnusedArchive(current.appRecovery)
+    }
+
+    private func removeUnusedArchive(_ info: AppRecoveryInfo?) {
+        guard let info, !loadSnapshots().contains(where: { $0.manifest.appRecovery?.fileName == info.fileName }) else { return }
+        recovery.removeRecoveryZIP(for: info)
     }
 
     /// Keeps at most the newest `maximumArchivedSnapshots` completed
@@ -249,6 +254,7 @@ struct ConfigurationSnapshotManager {
         for record in removable.suffix(from: Self.maximumArchivedSnapshots) {
             keychainManager.remove(snapshotID: record.manifest.id, info: record.manifest.keychain)
             try? fileManager.removeItem(at: record.directory)
+            removeUnusedArchive(record.manifest.appRecovery)
         }
     }
 
@@ -348,7 +354,7 @@ struct ConfigurationSnapshotManager {
             let staged = staging.appendingPathComponent(
                 "right-click/\(Self.rightClickSnapshotFileName)"
             )
-            try commitStaged(staged: staged, destination: rightClickDatabaseURL)
+            try SQLiteSnapshot.restore(from: staged, to: rightClickDatabaseURL)
         }
         if applyPreferences, manifest.includesPreferences {
             try PreferenceSnapshotManager.restore(
