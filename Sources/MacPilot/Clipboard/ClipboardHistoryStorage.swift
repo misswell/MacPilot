@@ -16,6 +16,15 @@ final class ClipboardHistoryStorage {
     let isDefaultStorage: Bool
     private var saveTask: Task<Void, Never>?
 
+    private let writer = DispatchQueue(label: "MacPilot.ClipboardHistory.writer", qos: .utility)
+    private var writesBlocked = false
+    private(set) var needsRecovery = false
+    private var recoveryFolder: URL { storageURL.appendingPathExtension("recovery") }
+    var canCollectAttachments: Bool {
+        isDefaultStorage && !writesBlocked && !needsRecovery &&
+            !FileManager.default.fileExists(atPath: recoveryFolder.path)
+    }
+
     init(storageURL: URL? = nil) {
         let defaultURL = Self.defaultStorageURL()
         let resolved = storageURL ?? defaultURL
@@ -25,45 +34,72 @@ final class ClipboardHistoryStorage {
 
     // MARK: - Load
 
-    /// 读取并解码历史；文件缺失或损坏时返回 nil（调用方按空历史处理）。
     func loadItems() -> [ClipboardItem]? {
-        guard let data = try? Data(contentsOf: storageURL),
-              let decoded = try? JSONDecoder().decode([ClipboardItem].self, from: data) else {
+        let data: Data
+        do {
+            data = try Data(contentsOf: storageURL)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        } catch {
+            writesBlocked = true
+            Self.logger.error("Clipboard history read failed. Preserving original.")
             return nil
         }
-        return decoded
-    }
+        let decoder = JSONDecoder()
+        if let items = try? decoder.decode([ClipboardItem].self, from: data) { return items }
 
-    // MARK: - Save
-
-    /// 300ms 防抖保存，避免复制/粘贴高频路径上的同步磁盘写入。
-    func scheduleSave(_ items: [ClipboardItem]) {
-        saveTask?.cancel()
-        let url = storageURL
-        saveTask = Task.detached(priority: .utility) {
-            do {
-                try await Task.sleep(for: .milliseconds(300))
-            } catch {
-                return
+        // Keep the damaged index in place on a read-only launch. A later edit
+        // must first preserve it, including references from unreadable rows.
+        needsRecovery = true
+        guard let rows = try? JSONSerialization.jsonObject(with: data) as? [Any] else { return nil }
+        return rows.compactMap { row in
+            guard let bytes = try? JSONSerialization.data(withJSONObject: row, options: .fragmentsAllowed) else {
+                return nil
             }
-            guard !Task.isCancelled else { return }
-            do {
-                try Self.persist(items, to: url)
-            } catch {
-                Self.logger.error("failed to save clipboard history: \(error.localizedDescription)")
-            }
+            return try? decoder.decode(ClipboardItem.self, from: bytes)
         }
     }
 
-    /// 应用终止前同步落盘，避免防抖窗口内的变更丢失。
+    func scheduleSave(_ items: [ClipboardItem]) {
+        guard !writesBlocked else { return }
+        if needsRecovery {
+            do {
+                try FileManager.default.createDirectory(at: recoveryFolder, withIntermediateDirectories: true)
+                try FileManager.default.copyItem(
+                    at: storageURL, to: recoveryFolder.appendingPathComponent(UUID().uuidString + ".json")
+                )
+                needsRecovery = false
+            } catch {
+                Self.logger.error("Clipboard recovery copy failed. Preserving original.")
+                return
+            }
+        }
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.enqueueSave(items)
+        }
+    }
+
+    // Submission and cancellation are ordered on MainActor. Even if an old
+    // encode is already in flight, the final write runs after it on the FIFO.
+    func enqueueSave(_ items: [ClipboardItem]) {
+        guard !writesBlocked, !needsRecovery else { return }
+        let url = storageURL
+        writer.async {
+            do { try Self.persist(items, to: url) }
+            catch { Self.logger.error("Clipboard save failed: \(error.localizedDescription)") }
+        }
+    }
+
     func flush(_ items: [ClipboardItem]) {
         saveTask?.cancel()
         saveTask = nil
-        do {
-            try Self.persist(items, to: storageURL)
-        } catch {
-            Self.logger.error("failed to flush clipboard history: \(error.localizedDescription)")
-        }
+        guard !writesBlocked, !needsRecovery else { return }
+        let url = storageURL
+        do { try writer.sync { try Self.persist(items, to: url) } }
+        catch { Self.logger.error("Clipboard flush failed: \(error.localizedDescription)") }
     }
 
     private nonisolated static func persist(_ items: [ClipboardItem], to url: URL) throws {

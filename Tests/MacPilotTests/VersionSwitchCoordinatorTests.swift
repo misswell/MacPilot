@@ -7,6 +7,59 @@ import Testing
 /// Stable→新/旧 Stable、Stable→Beta、Beta→新/旧 Beta、Beta→Stable 全组合。
 @MainActor
 struct VersionSwitchCoordinatorTests {
+    @Test func automaticUpdatesIgnoreTheLazyManualSwitchHandler() throws {
+        let updater = SoftwareUpdater()
+        #expect(try updater.transaction(for: .automatic) == nil)
+        #expect(throws: SoftwareUpdateError.self) { _ = try updater.transaction(for: .manualDowngrade) }
+        updater.manualTransaction = { _, _, _ in Issue.record("Unexpected invocation") }
+        #expect(try updater.transaction(for: .automatic) == nil)
+        #expect(try updater.transaction(for: .manualUpgrade) != nil)
+    }
+
+    @Test func missingRecoveryHelperStopsDowngradeBeforeInstallation() async throws {
+        let world = makeWorld(sourceVersion: "1.1.479", sourceChannel: .stable)
+        defer { try? fileManager.removeItem(at: world.base) }
+        try fileManager.removeItem(at: world.base.appendingPathComponent("App/Contents/MacOS/MacPilotRecovery"))
+        stubInstall(world)
+        world.coordinator.installer = { _, _ in Issue.record("Cannot install without a recovery helper") }
+        await #expect(throws: (any Error).self) {
+            try await world.coordinator.performSwitch(to: self.release("1.1.478"), intent: .manualDowngrade)
+        }
+        #expect(!world.coordinator.isSwitching)
+    }
+
+    @Test func manualDownloadFailureReleasesTheSharedUpdater() async {
+        let world = makeWorld(sourceVersion: "1.1.479", sourceChannel: .stable)
+        defer { try? fileManager.removeItem(at: world.base) }
+        let updater = world.coordinator.updater
+        world.coordinator.packageAcquirer = { release in
+            try await updater.downloadAndValidate(release, fetch: { _ in throw URLError(.notConnectedToInternet) })
+        }
+        await #expect(throws: URLError.self) {
+            try await world.coordinator.performSwitch(to: self.release("1.2.0"), intent: .manualUpgrade)
+        }
+        #expect(!updater.state.isBusy)
+    }
+
+    @Test func protectingCurrentStateDoesNotPruneTheSelectedSnapshot() throws {
+        let world = makeWorld(sourceVersion: "1.2.0", sourceChannel: .stable)
+        defer { try? fileManager.removeItem(at: world.base) }
+        world.coordinator.scheduleRelaunch = {}
+        for _ in 0..<ConfigurationSnapshotManager.maximumArchivedSnapshots {
+            _ = try world.snapshotManager.create(context: .init(
+                sourceAppVersion: "1.2.0", sourceChannel: .stable, targetVersion: "1.2.0",
+                targetChannel: .stable, intent: .configurationRestore,
+                remoteClientIDs: [], mergedConfiguration: nil
+            ))
+        }
+        let oldest = try #require(world.snapshotManager.loadSnapshots().last)
+        try world.coordinator.performConfigurationRestore(of: oldest.manifest)
+        #expect(world.pendingStore.load()?.snapshotID == oldest.id)
+        world.snapshotManager.pruneSnapshots()
+        #expect(world.snapshotManager.loadSnapshots().contains { $0.id == oldest.id })
+        #expect(throws: SnapshotManifestError.snapshotInUse) { try world.snapshotManager.delete(oldest) }
+    }
+
     private let fileManager = FileManager.default
 
     @MainActor
@@ -51,6 +104,10 @@ struct VersionSwitchCoordinatorTests {
         let config = base.appendingPathComponent("MacPilot", isDirectory: true)
         let vmRoot = base.appendingPathComponent("VersionManager", isDirectory: true)
         try! fileManager.createDirectory(at: appDirectory, withIntermediateDirectories: true)
+        let helper = appDirectory.appendingPathComponent("Contents/MacOS/MacPilotRecovery")
+        try! fileManager.createDirectory(at: helper.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! Data("test helper".utf8).write(to: helper)
+        try! fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
         try! fileManager.createDirectory(at: config, withIntermediateDirectories: true)
         try! Data(#"{"quitAfter":30}"#.utf8).write(to: config.appendingPathComponent("config.json"))
 

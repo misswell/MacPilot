@@ -126,6 +126,9 @@ struct ScreenCapturePermissionRecoveryTests {
             .appendingPathComponent("MacPilotRecoveryTest-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
+        var captures = 0
+        model.testScheduledCapture = { captures += 1 }
+        model.testUpdateSettings { $0.smartCaptureEnabled = false }
         model.setEnabled(true)
         model.setScreenshotEnabled(true)
         model.setOutputFolder(folder)
@@ -138,6 +141,16 @@ struct ScreenCapturePermissionRecoveryTests {
         #expect(!model.isPermissionError)
         #expect(model.isLoopRunning)
         model.shutdown()
+        NotificationCenter.default.post(name: .screenRecordingPermissionGranted, object: nil)
+        await Task.yield()
+        #expect(!model.isRunning && !model.isLoopRunning)
+        #expect(model.nextCaptureDate == nil)
+        #expect(captures == 0)
+        model.start()
+        NotificationCenter.default.post(name: .screenRecordingPermissionGranted, object: nil)
+        await awaitCondition { captures == 1 }
+        #expect(model.isLoopRunning)
+        model.stop()
     }
 
     private func awaitCondition(_ condition: () -> Bool) async {

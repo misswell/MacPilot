@@ -438,9 +438,12 @@ struct ConfigurationSnapshotsView: View {
     let isBusy: Bool
 
     var body: some View {
-        if !versionManager.snapshots.isEmpty {
+        if !versionManager.snapshots.isEmpty || versionManager.hasUnsupportedSnapshots {
             VStack(alignment: .leading, spacing: 10) {
                 Text(t("versionManagerProtection")).font(.headline)
+                if versionManager.hasUnsupportedSnapshots {
+                    Text(t("versionManagerUnsupportedSnapshots")).font(.callout).foregroundStyle(.secondary)
+                }
                 ForEach(versionManager.snapshots) { record in
                     snapshotRow(record)
                 }

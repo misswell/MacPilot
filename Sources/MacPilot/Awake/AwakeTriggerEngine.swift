@@ -32,6 +32,9 @@ final class AwakeTriggerEngine: ObservableObject {
     private var pendingTasks: [UUID: Task<Void, Never>] = [:]
     private let observers = ObserverBag()
     private var isShutdown = false
+    private var monitoringEnabled = false
+    private var monitoringGeneration = UUID()
+    private var canMonitor: Bool { monitoringEnabled && !isShutdown }
 
     /// Called after a trigger definition changes so it is stored with the
     /// other MacPilot preferences.
@@ -58,7 +61,8 @@ final class AwakeTriggerEngine: ObservableObject {
             power: self.powerStateProvider.currentPowerState(),
             display: displayStateProvider.currentState
         )
-        if activateImmediately {
+        monitoringEnabled = activateImmediately && sessionManager.settings.isEnabled
+        if monitoringEnabled {
             installSystemObservers()
         }
     }
@@ -79,19 +83,14 @@ final class AwakeTriggerEngine: ObservableObject {
         let oldIDs = Set(triggers.map(\.id))
         for id in oldIDs { endTriggerSession(id) }
         cancelAllPendingTasks()
-        triggers = loadedTriggers
+        var seen = Set<UUID>()
+        triggers = loadedTriggers.filter { seen.insert($0.id).inserted }
         runtimeStates = Dictionary(
-            uniqueKeysWithValues: loadedTriggers.map { ($0.id, TriggerRuntimeState()) }
+            uniqueKeysWithValues: triggers.map { ($0.id, TriggerRuntimeState()) }
         )
         // Nothing may be armed while the Awake master switch is off; the switch
         // calls `setFeatureEnabled(true)` when it is turned back on.
-        guard activate, sessionManager.settings.isEnabled else {
-            setFeatureEnabled(false)
-            return
-        }
-        installSystemObservers()
-        synchronizeMonitors()
-        evaluateAll()
+        setFeatureEnabled(activate && sessionManager.settings.isEnabled)
     }
 
     /// Feature-level switch, driven by the Awake master switch. Unlike
@@ -99,7 +98,9 @@ final class AwakeTriggerEngine: ObservableObject {
     /// re-arms the monitors from the stored triggers.
     func setFeatureEnabled(_ enabled: Bool) {
         guard !isShutdown else { return }
+        monitoringEnabled = enabled
         guard enabled else {
+            monitoringGeneration = UUID()
             for trigger in triggers { endTriggerSession(trigger.id) }
             cancelAllPendingTasks()
             if applicationMonitoring {
@@ -179,7 +180,7 @@ final class AwakeTriggerEngine: ObservableObject {
     }
 
     func refreshAll() {
-        guard !isShutdown else { return }
+        guard canMonitor else { return }
         if applicationMonitoring { applicationStateProvider.refreshNow() }
         if processMonitoring { processStateProvider.refreshNow() }
         if displayMonitoring { displayStateProvider.refreshNow() }
@@ -220,7 +221,8 @@ final class AwakeTriggerEngine: ObservableObject {
     }
 
     private func synchronizeMonitors() {
-        guard !isShutdown else { return }
+        guard canMonitor else { return }
+        let generation = monitoringGeneration
         let required = triggers
             .filter(\.enabled)
             .reduce(into: Set<AwakeTriggerMonitorKind>()) { result, trigger in
@@ -231,6 +233,7 @@ final class AwakeTriggerEngine: ObservableObject {
             if !applicationMonitoring {
                 applicationMonitoring = true
                 applicationStateProvider.startMonitoring { [weak self] in
+                    guard self?.monitoringGeneration == generation else { return }
                     self?.handleApplicationStateChange()
                 }
             }
@@ -243,6 +246,7 @@ final class AwakeTriggerEngine: ObservableObject {
             if !processMonitoring {
                 processMonitoring = true
                 processStateProvider.startMonitoring { [weak self] in
+                    guard self?.monitoringGeneration == generation else { return }
                     self?.handleProcessStateChange()
                 }
             }
@@ -255,6 +259,7 @@ final class AwakeTriggerEngine: ObservableObject {
             if !displayMonitoring {
                 displayMonitoring = true
                 displayStateProvider.startMonitoring { [weak self] in
+                    guard self?.monitoringGeneration == generation else { return }
                     self?.handleDisplayStateChange()
                 }
             }
@@ -266,6 +271,7 @@ final class AwakeTriggerEngine: ObservableObject {
         if required.contains(.power) {
             if powerMonitoringToken == nil {
                 powerMonitoringToken = powerStateProvider.addMonitoringObserver { [weak self] in
+                    guard self?.monitoringGeneration == generation else { return }
                     self?.handlePowerStateChange()
                 }
             }
@@ -284,7 +290,7 @@ final class AwakeTriggerEngine: ObservableObject {
     }
 
     private func evaluateTrigger(_ id: UUID) {
-        guard let trigger = trigger(for: id) else { return }
+        guard canMonitor, let trigger = trigger(for: id) else { return }
         var runtime = runtimeStates[id] ?? TriggerRuntimeState()
         let matches = trigger.matches(systemState)
         runtime.conditionMatched = matches
@@ -420,25 +426,25 @@ final class AwakeTriggerEngine: ObservableObject {
     }
 
     private func handleApplicationStateChange() {
-        guard !isShutdown else { return }
+        guard canMonitor else { return }
         updateSystemState()
         evaluateAll()
     }
 
     private func handleProcessStateChange() {
-        guard !isShutdown else { return }
+        guard canMonitor else { return }
         updateSystemState()
         evaluateAll()
     }
 
     private func handleDisplayStateChange() {
-        guard !isShutdown else { return }
+        guard canMonitor else { return }
         updateSystemState()
         evaluateAll()
     }
 
     private func handlePowerStateChange() {
-        guard !isShutdown else { return }
+        guard canMonitor else { return }
         // Refreshing through the session manager first applies the battery
         // safety policy before a matching trigger can create a new session.
         sessionManager.refreshPowerState()
@@ -446,22 +452,28 @@ final class AwakeTriggerEngine: ObservableObject {
         evaluateAll()
     }
 
+    private func refreshIfCurrent(_ generation: UUID) {
+        guard generation == monitoringGeneration else { return }
+        refreshAll()
+    }
+
     private func installSystemObservers() {
-        guard observers.isEmpty, !isShutdown else { return }
+        guard observers.isEmpty, canMonitor else { return }
+        let generation = monitoringGeneration
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         observers.add(workspaceCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refreshAll() }
+            Task { @MainActor [weak self] in self?.refreshIfCurrent(generation) }
         }, center: workspaceCenter)
         observers.add(workspaceCenter.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refreshAll() }
+            Task { @MainActor [weak self] in self?.refreshIfCurrent(generation) }
         }, center: workspaceCenter)
 
         for name in [
@@ -473,7 +485,7 @@ final class AwakeTriggerEngine: ObservableObject {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.refreshAll() }
+                Task { @MainActor [weak self] in self?.refreshIfCurrent(generation) }
             }, center: .default)
         }
     }

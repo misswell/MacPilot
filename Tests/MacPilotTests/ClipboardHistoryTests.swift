@@ -6,6 +6,46 @@ import Testing
 
 @MainActor
 struct ClipboardHistoryTests {
+    @Test func clearingHistoryWinsOverAlreadySubmittedSaves() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let storage = ClipboardHistoryStorage(storageURL: url)
+        storage.enqueueSave([makeItem("old")])
+        storage.flush([])
+        #expect(storage.loadItems() == [])
+    }
+
+    @Test func damagedHistoryRecoversValidRowsWithoutOverwritingOriginal() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("history.json")
+        let item = makeItem("keep")
+        let bytes = Data("[".utf8) + (try JSONEncoder().encode(item)) + Data(",{}]".utf8)
+        try bytes.write(to: url)
+        let history = makeHistory(url: url)
+        #expect(history.allItems.map(\.id) == [item.id])
+        history.flush()
+        #expect(try Data(contentsOf: url) == bytes)
+        history.add(makeItem("new"))
+        history.flush()
+        let backups = try FileManager.default.contentsOfDirectory(
+            at: url.appendingPathExtension("recovery"), includingPropertiesForKeys: nil
+        )
+        let original = try #require(backups.first)
+        #expect(try Data(contentsOf: original) == bytes)
+        #expect(makeHistory(url: url).allItems.count == 2)
+    }
+
+    @Test func invalidJSONSurvivesAnEmptyFlush() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let input = Data("[{".utf8)
+        try input.write(to: url)
+        makeHistory(url: url).flush()
+        #expect(try Data(contentsOf: url) == input)
+    }
+
     private func waitUntil(
         timeout: TimeInterval = 2.0,
         _ condition: () -> Bool

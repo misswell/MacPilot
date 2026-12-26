@@ -78,32 +78,42 @@ struct KeychainSnapshotManager {
     /// Copies the backup items back to the canonical services. Backup items are
     /// intentionally kept afterwards; they age out together with the snapshot.
     func restore(snapshotID: UUID, info: KeychainSnapshotInfo) throws {
-        let backupService = Self.backupService(for: snapshotID)
+        try prepareRestore(snapshotID: snapshotID, info: info)()
+    }
+
+    /// Resolve every backup before committing any surface. Previous live
+    /// values stay in memory only and are used to undo a partial write.
+    func prepareRestore(snapshotID: UUID, info: KeychainSnapshotInfo) throws -> () throws -> Void {
+        let backup = Self.backupService(for: snapshotID)
+        var items: [(service: String, account: String, label: String, data: Data, old: Data?)] = []
+        func stage(service: String, account: String, label: String, missingName: String? = nil) throws {
+            guard let data = secretStore.read(service: backup, account: account) else {
+                throw SnapshotBackupError.keychainBackupMissing(missingName ?? account)
+            }
+            items.append((service, account, label, data, secretStore.read(service: service, account: account)))
+        }
         for clientID in info.remotePairingAccounts {
             let account = "pairing.\(clientID)"
-            guard let data = secretStore.read(service: backupService, account: account) else {
-                throw SnapshotBackupError.keychainBackupMissing(account)
-            }
-            guard secretStore.write(
-                data,
-                service: remoteService,
-                account: account,
-                label: "MacPilot Remote Pairing"
-            ) else {
-                throw SnapshotBackupError.keychainWriteFailed(account)
-            }
+            try stage(service: remoteService, account: account, label: "MacPilot Remote Pairing")
         }
         if info.screenCredentialPresent {
-            guard let data = secretStore.read(service: backupService, account: screenAccount) else {
-                throw SnapshotBackupError.keychainBackupMissing("screen-unlock")
-            }
-            guard secretStore.write(
-                data,
-                service: screenService,
-                account: screenAccount,
-                label: ScreenCredentialStore.itemLabel
-            ) else {
-                throw SnapshotBackupError.keychainWriteFailed("screen-unlock")
+            try stage(service: screenService, account: screenAccount, label: ScreenCredentialStore.itemLabel, missingName: "screen-unlock")
+        }
+        return { [items] in
+            for (index, item) in items.enumerated() {
+                guard secretStore.write(item.data, service: item.service, account: item.account, label: item.label) else {
+                    // The live store may have deleted the old item before its add failed.
+                    for saved in items[...index].reversed() {
+                        if let old = saved.old {
+                            if !secretStore.write(old, service: saved.service, account: saved.account, label: saved.label) {
+                                DiagnosticLog.write("SoftwareUpdate", "Could not roll back a restored credential")
+                            }
+                        } else {
+                            secretStore.delete(service: saved.service, account: saved.account)
+                        }
+                    }
+                    throw SnapshotBackupError.keychainWriteFailed(item.account)
+                }
             }
         }
     }

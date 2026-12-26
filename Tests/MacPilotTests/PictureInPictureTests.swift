@@ -10,6 +10,20 @@ import Testing
 
 @Suite(.serialized)
 struct PictureInPictureTests {
+    @Test @MainActor func stoppedPictureInPictureIgnoresPermissionRecovery() {
+        let model = PictureInPictureModel()
+        var settings = PictureInPictureSettings()
+        settings.isEnabled = false
+        model.applyLoadedSettings(settings)
+        model.start()
+        model.stop()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        NotificationCenter.default.post(name: .screenRecordingPermissionGranted, object: nil)
+        #expect(!model.isRunning)
+        #expect(model.activeEventTapCount == 0)
+    }
+
     @Test @MainActor func stallMonitorRunsOnlyForAnActiveCapture() {
         let source = PiPSource(windowID: 1, processID: 1, appName: "Test", bundleIdentifier: nil,
                                title: "Test", frame: CGRect(x: 0, y: 0, width: 800, height: 600))

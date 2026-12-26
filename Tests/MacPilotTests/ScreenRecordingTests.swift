@@ -20,6 +20,39 @@ private struct SaveOnlyRecording: ScreenRecordingSession {
 }
 
 struct ScreenRecordingTests {
+    @Test @MainActor func mobileRecordingWaitsForFailureAndIgnoresLateCallbacks() throws {
+        var recording = MobileRecordingLifecycle()
+        var results: [URL?] = []
+        let firstID = recording.begin { results.append($0) }
+        let first = try #require(firstID)
+        let stop = recording.requestStop()
+        let repeated = recording.requestStop()
+        let overlapping = recording.begin { _ in }
+        #expect(stop && !repeated && overlapping == nil)
+        let failure = recording.finish(first)
+        let failed = try #require(failure)
+        failed(nil)
+        #expect(!recording.isActive)
+        let secondID = recording.begin { results.append($0) }
+        let second = try #require(secondID)
+        let stale = recording.finish(first)
+        #expect(stale == nil)
+        #expect(recording.isActive)
+        let finished = recording.finish(second)
+        let success = try #require(finished)
+        let url = URL(fileURLWithPath: "/tmp/fixture.mov")
+        success(url)
+        #expect(results == [nil, url])
+    }
+
+    @Test func unknownRecordingOptionsPreserveTheRestOfTheSection() throws {
+        let data = Data(#"{"isEnabled":false,"outputFolder":"keep","format":"future","encoder":"future","captureMode":"future","audioFormat":"new"}"#.utf8)
+        let settings = try JSONDecoder().decode(ScreenRecordingSettings.self, from: data)
+        #expect(!settings.isEnabled)
+        #expect(settings.outputFolder == "keep")
+        #expect(settings.format == .mov && settings.captureMode == .area && settings.encoder == .h264)
+    }
+
     @Test @MainActor func disablingWhileRecordingPausedOrSavingFinishesTheExistingWriter() async throws {
         for phase in [ScreenRecordingState.recording, .paused, .stopping] {
             let model = ScreenRecordingModel()

@@ -344,6 +344,36 @@ struct ScreenCaptureImageCapturePipeline {
     }
 }
 
+// Only scheduled captures created here are eligible for retention. A copy,
+// replacement, edit, or volume without xattr support defaults to preservation.
+enum ScheduledCaptureOwnership {
+    private static let key = "com.misswell.macpilot.scheduled-capture"
+
+    private static func identity(_ url: URL) -> Data? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let inode = attributes[.systemFileNumber] as? NSNumber,
+              let modified = attributes[.modificationDate] as? Date else { return nil }
+        return Data("\(inode):\(modified.timeIntervalSince1970):\(url.lastPathComponent)".utf8)
+    }
+
+    static func mark(_ url: URL) {
+        guard let data = identity(url) else { return }
+        _ = data.withUnsafeBytes {
+            setxattr(url.path, key, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+        }
+    }
+
+    static func matches(_ url: URL) -> Bool {
+        guard let expected = identity(url) else { return false }
+        var actual = Data(count: expected.count)
+        let length = actual.withUnsafeMutableBytes {
+            getxattr(url.path, key, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+        }
+        return length == expected.count && actual == expected
+    }
+}
+
 private enum ScreenCaptureStorage {
     private static let imageExtensions: Set<String> = ["heic", "jpg", "jpeg", "png"]
 
@@ -393,6 +423,7 @@ private enum ScreenCaptureStorage {
         } catch {
             throw ScreenCaptureError.encodingFailed
         }
+        ScheduledCaptureOwnership.mark(artifact.url)
         return ScreenCaptureSavedImage(url: artifact.url, size: artifact.byteCount)
     }
 
@@ -439,8 +470,9 @@ private enum ScreenCaptureStorage {
         folder: String,
         maximumAgeInDays: Int,
         now: Date = Date()
-    ) -> ScreenCaptureStorageStatistics {
+    ) async -> ScreenCaptureStorageStatistics {
         var deleted = ScreenCaptureStorageStatistics()
+        guard maximumAgeInDays > 0 else { return deleted }
         let folderURL = URL(fileURLWithPath: folder)
         let calendar = Calendar.current
         let formatter = DateFormatter()
@@ -454,18 +486,25 @@ private enum ScreenCaptureStorage {
         ) else { return deleted }
 
         for dayURL in dayURLs {
-            let values = try? dayURL.resourceValues(forKeys: [.isDirectoryKey])
-            guard values?.isDirectory == true,
+            let values = try? dayURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values?.isDirectory == true, values?.isSymbolicLink == false,
                   let dayDate = formatter.date(from: dayURL.lastPathComponent) else { continue }
             let daysOld = calendar.dateComponents([.day], from: dayDate, to: now).day ?? 0
             guard daysOld > maximumAgeInDays else { continue }
-            let directoryStatistics = statistics(at: dayURL)
-            do {
-                try FileManager.default.removeItem(at: dayURL)
-                deleted.bytes += directoryStatistics.bytes
-                deleted.count += directoryStatistics.count
-            } catch {
-                continue
+            guard let files = try? FileManager.default.contentsOfDirectory(
+                at: dayURL, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]
+            ) else { continue }
+            for file in files where file.lastPathComponent.hasPrefix("MacPilot_") {
+                guard imageExtensions.contains(file.pathExtension.lowercased()),
+                      ScheduledCaptureOwnership.matches(file),
+                      await ClipboardArtifactLeaseManager.shared.canReclaim(url: file),
+                      !Task.isCancelled, ScheduledCaptureOwnership.matches(file) else { continue }
+                let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                // unlink never recursively removes a directory, even if the path changed.
+                if unlink(file.path) == 0 {
+                    deleted.count += 1
+                    deleted.bytes += Int64(size)
+                }
             }
         }
         return deleted
@@ -499,7 +538,7 @@ enum ScreenCaptureResetExecution: Sendable {
 @MainActor
 final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     let identifier = "capture"
-    var isRunning: Bool { smartCapture != nil || isLoopRunning }
+    private(set) var isRunning = false
     var activeEventTapCount: Int { smartCapture?.activeEventTapCount ?? 0 }
     func start() { activateFromConfiguration() }
     func stop() { shutdown() }
@@ -526,6 +565,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     /// Test seam: force the delivery clipboard result so the failure branch can
     /// be exercised without a rejecting pasteboard.
     var testFailClipboardWrite = false
+    var testScheduledCapture: (() -> Void)?
     #endif
 
     var persist: (() -> Void)?
@@ -664,8 +704,16 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     }
 
     func shutdown() {
-        captureTask?.cancel()
-        captureTask = nil
+        isRunning = false
+        stopCaptureLoop()
+        if let permissionRecoveryObserver {
+            NotificationCenter.default.removeObserver(permissionRecoveryObserver)
+            self.permissionRecoveryObserver = nil
+        }
+        if let historyChangeObserver {
+            NotificationCenter.default.removeObserver(historyChangeObserver)
+            self.historyChangeObserver = nil
+        }
         permissionPollTask?.cancel()
         permissionPollTask = nil
         DelayedCaptureCountdownController.shared.close()
@@ -707,6 +755,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     }
 
     func activateFromConfiguration() {
+        isRunning = true
         installPermissionRecovery()
         installHistoryChangeObserver()
         CloudManager.shared.apply(settings: settings.imageHosting)
@@ -2031,6 +2080,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     /// app update). Clear every latched denied state and bring the auto loop
     /// back, so re-confirming consent never requires an app restart.
     func handleScreenRecordingPermissionGranted() {
+        guard isRunning else { return }
         hasScreenPermission = true
         // The permission failure paths report through different strings
         // (localized hint vs. enum description); the flag, not the text,
@@ -2060,7 +2110,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     // MARK: - Capture loop
 
     func checkAndStartCapture() {
-        guard settings.isEnabled else { stopCaptureLoop(); return }
+        guard isRunning, settings.isEnabled else { stopCaptureLoop(); return }
         guard settings.screenshotEnabled else { stopCaptureLoop(); return }
         guard settings.isOutputFolderValid else {
             errorMessage = ScreenCaptureError.noOutputFolder.errorDescription
@@ -2081,13 +2131,13 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         captureTask?.cancel()
         isLoopRunning = true
         captureTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.isRunning else { return }
             // Immediate first capture when the loop starts.
             await self.performCapture()
             while !Task.isCancelled {
-                let interval = await MainActor.run { self.settings.currentIntervalMinutes() }
+                let interval = self.settings.currentIntervalMinutes()
                 let next = Date().addingTimeInterval(TimeInterval(interval * 60))
-                await MainActor.run { self.nextCaptureDate = next }
+                self.nextCaptureDate = next
                 do {
                     try await Task.sleep(for: .seconds(interval * 60))
                 } catch {
@@ -2130,6 +2180,10 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     // MARK: - Capture execution
 
     private func performCapture() async {
+        guard !Task.isCancelled else { return }
+        #if DEBUG
+        if let testScheduledCapture { testScheduledCapture(); return }
+        #endif
         guard !isCapturing else { return }
         guard settings.isOutputFolderValid else {
             errorMessage = ScreenCaptureError.noOutputFolder.errorDescription
@@ -2143,6 +2197,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
 
         do {
             let saved = try await captureAndSaveAllDisplays()
+            guard !Task.isCancelled else { return }
             if !saved.isEmpty {
                 lastCaptureDate = Date()
                 let savedBytes = saved.reduce(Int64(0)) { $0 + $1.size }
@@ -2264,7 +2319,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         let cutoff = settings.maxRetentionDays
         let revision = diskUsageRevision
         let deleted = await Task.detached(priority: .utility) {
-            ScreenCaptureStorage.cleanup(folder: folder, maximumAgeInDays: cutoff)
+            await ScreenCaptureStorage.cleanup(folder: folder, maximumAgeInDays: cutoff)
         }.value
         guard settings.outputFolder == folder, deleted.count > 0 else { return }
         guard diskUsageRevision == revision else {

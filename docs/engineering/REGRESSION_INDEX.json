@@ -7,7 +7,7 @@
     "baseline_extra_filters": [
       "Awake", "AwakeAssertionControllerTests", "AwakePolicyEngineTests",
       "Clipboard", "SecondarySelectionRegressionTests",
-      "ScreenRecordingTests", "RecordingEngineTests", "ScreenRecordingPermissionWatcherTests", "CaptureEnhancementsTests",
+      "ScreenRecordingTests", "RecordingEngineTests", "ScreenRecordingPermissionWatcherTests", "ScreenCapturePermissionRecoveryTests", "CaptureEnhancementsTests",
       "RemoteControlAppStoreInfoTests", "RemoteNavigationControlTests", "MouseInjectorEventTests", "RemoteInputCoordinatorTests",
       "RemoteTextInputTests", "RemoteMediaControlTests", "RemoteVideoEncoderTests",
       "RemoteVideoTransportTests", "RemoteBonjourPublisherTests", "LocalNetworkSessionDiagnosisTests",
@@ -161,6 +161,7 @@
             "ClipboardArtifactLeaseTests",
             "CaptureHistoryServiceTests",
             "ScreenCaptureTests",
+            "ScreenCapturePermissionRecoveryTests",
             "ScreenCaptureClipboardRegressionTests",
             "SnapzyCaptureTests",
             "SnapzySingleFrameCaptureTests",
@@ -196,6 +197,7 @@
             "CaptureWindowFocusResolverTests",
             "CapturePixelSizeTests",
             "ScreenCaptureTests",
+            "ScreenCapturePermissionRecoveryTests",
             "SnapzyCaptureTests"
           ],
           "extra_test_commands": [],
@@ -225,6 +227,7 @@
             "CaptureCompositeValidatorTests",
             "CaptureChromeWindowRegistryTests",
             "ScreenCaptureTests",
+            "ScreenCapturePermissionRecoveryTests",
             "SnapzyCaptureTests",
             "SecondarySelectionRegressionTests"
           ],

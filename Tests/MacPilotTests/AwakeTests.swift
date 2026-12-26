@@ -894,7 +894,10 @@ struct AwakeTriggerTests {
             name: "Display",
             conditions: [.externalDisplay(minimumCount: 1)]
         )
-        engine.applyLoadedTriggers([powerTrigger, displayTrigger])
+        var duplicate = powerTrigger
+        duplicate.name = "Duplicate"
+        engine.applyLoadedTriggers([powerTrigger, displayTrigger, duplicate])
+        #expect(engine.triggers.map(\.name) == ["Power", "Display"])
         #expect(powerProvider.isMonitoring)
         #expect(displayProvider.isMonitoring)
 
@@ -905,6 +908,12 @@ struct AwakeTriggerTests {
             externalDisplayCount: 1,
             mirroringActive: false
         ))
+        #expect(manager.activeSessionCount == 2)
+        engine.setFeatureEnabled(false)
+        engine.refreshAll()
+        #expect(manager.activeSessionCount == 0)
+        #expect(!powerProvider.isMonitoring && !displayProvider.isMonitoring)
+        engine.setFeatureEnabled(true)
         #expect(manager.activeSessionCount == 2)
 
         powerProvider.setState(PowerState(batteryLevel: 80, charging: false, onExternalPower: false))

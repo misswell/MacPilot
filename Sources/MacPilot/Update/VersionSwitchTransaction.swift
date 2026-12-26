@@ -94,6 +94,8 @@ struct PendingConfigurationRestore: Codable, Equatable {
     let restoreKeychain: Bool
     var targetVersion: String? = nil
     var requiresTransaction: Bool? = nil
+    var protectionID: UUID? = nil
+    var applying: Bool? = nil
 }
 
 struct PendingConfigurationRestoreStore {

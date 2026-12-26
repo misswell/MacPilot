@@ -88,12 +88,27 @@ final class RemoteAppModel: ObservableObject {
         let startedAt = Date()
     }
 
-    /// The newest level the user asked for. Held rather than sent immediately
-    /// because a drag emits updates faster than the link can answer them.
-    private struct PendingLevel {
-        let kind: RemoteLevelKind
-        let value: Double
-        let muted: Bool?
+    /// Keep one unsent change per slider, in order of first pending edit.
+    struct PendingLevels {
+        struct Change {
+            let kind: RemoteLevelKind
+            let value: Double
+            let muted: Bool?
+        }
+        private var changes: [Change] = []
+
+        mutating func set(_ kind: RemoteLevelKind, value: Double, muted: Bool? = nil) {
+            let value = min(max(value, 0), 1)
+            if let index = changes.firstIndex(where: { $0.kind == kind }) {
+                changes[index] = Change(kind: kind, value: value, muted: muted ?? changes[index].muted)
+            } else {
+                changes.append(Change(kind: kind, value: value, muted: muted))
+            }
+        }
+
+        mutating func next() -> Change? {
+            changes.isEmpty ? nil : changes.removeFirst()
+        }
     }
 
     @Published private(set) var connectionState: RemoteConnectionState = .idle
@@ -230,9 +245,7 @@ final class RemoteAppModel: ObservableObject {
     private var hasEverConnected = false
     private var didStart = false
     private var discoveryStartedAt: Date?
-    /// Coalescing state for slider drags: at most one level request is in
-    /// flight, and `pendingLevel` always holds the last value produced.
-    private var pendingLevel: PendingLevel?
+    private var pendingLevels = PendingLevels()
     private var isSendingLevel = false
     /// Guards the state refresh so a connect plus a foreground event cannot both
     /// send one.
@@ -1097,7 +1110,7 @@ final class RemoteAppModel: ObservableObject {
         runningNavigationKey = nil
         latencyMs = nil
         metrics.commandRTTMs = nil
-        pendingLevel = nil
+        pendingLevels = PendingLevels()
         isSendingLevel = false
         isRefreshingState = false
         isRefreshingDockGroups = false
@@ -1222,6 +1235,7 @@ final class RemoteAppModel: ObservableObject {
     }
 
     private func handleDisconnected() {
+        pendingLevels = PendingLevels()
         authenticatedDeviceID = nil
         finishBLEIdentityProbe()
         // The iPad list belongs to the link that reported it, so it goes with
@@ -1388,7 +1402,7 @@ final class RemoteAppModel: ObservableObject {
         launchingDockAppID = nil
         clearSidecarState()
         lastSidecarDeviceID = nil
-        pendingLevel = nil
+        pendingLevels = PendingLevels()
         isSendingLevel = false
         isRefreshingState = false
         hasEverConnected = false
@@ -1956,7 +1970,7 @@ final class RemoteAppModel: ObservableObject {
             errorKey = "errorNotPaired"
             return
         }
-        pendingLevel = PendingLevel(kind: kind, value: min(max(value, 0), 1), muted: muted)
+        pendingLevels.set(kind, value: value, muted: muted)
         guard !isSendingLevel else { return }
         isSendingLevel = true
         let manager = connection
@@ -1982,8 +1996,7 @@ final class RemoteAppModel: ObservableObject {
     }
 
     private func drainPendingLevels(using manager: RemoteConnectionManager) async {
-        while isCurrent(manager), let next = pendingLevel {
-            pendingLevel = nil
+        while isCurrent(manager), connectionState.isConnected, let next = pendingLevels.next() {
             do {
                 let payload = try RemoteLevelRequest(value: next.value, muted: next.muted).encoded()
                 let response = try await manager.send(next.kind.command, payload: payload)

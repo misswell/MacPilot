@@ -30,15 +30,27 @@ struct AppRecoveryManager {
     /// must still be the pre-switch bundle when this runs.
     func createRecoveryZIP(
         appURL: URL,
-        version: String
+        version: String,
+        prior: AppRecoveryInfo? = nil
     ) throws -> AppRecoveryInfo {
         try fileManager.createDirectory(at: recoveryDirectory, withIntermediateDirectories: true)
         let name = recoveryZIPName(for: version)
         let destination = recoveryDirectory.appendingPathComponent(name)
-        if !fileManager.fileExists(atPath: destination.path) {
-            let partial = recoveryDirectory.appendingPathComponent("\(UUID().uuidString).partial.zip")
-            defer { try? fileManager.removeItem(at: partial) }
-            try Self.runArchive(source: appURL, destination: partial)
+        if let prior, prior.fileName == name, prior.sourceAppVersion == version,
+           (try? validatedRecoveryURL(for: prior)) == destination,
+           Self.archiveIsReadable(destination, matching: appURL) {
+            return prior
+        }
+        // A digest computed from an unknown existing file cannot establish its provenance.
+        let partial = recoveryDirectory.appendingPathComponent("\(UUID().uuidString).partial.zip")
+        defer { try? fileManager.removeItem(at: partial) }
+        try Self.runArchive(source: appURL, destination: partial)
+        if fileManager.fileExists(atPath: destination.path) {
+            guard try destination.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw SnapshotBackupError.configurationFileMissing(name)
+            }
+            _ = try fileManager.replaceItemAt(destination, withItemAt: partial)
+        } else {
             try fileManager.moveItem(at: partial, to: destination)
         }
         let attributes = try fileManager.attributesOfItem(atPath: destination.path)
@@ -69,6 +81,33 @@ struct AppRecoveryManager {
         guard let info, !info.sourceAppVersion.contains("/"),
               info.fileName == recoveryZIPName(for: info.sourceAppVersion) else { return }
         try? fileManager.removeItem(at: recoveryURL(for: info))
+    }
+
+    // Older builds could record the digest of an already damaged ZIP.
+    private static func archiveIsReadable(_ url: URL, matching app: URL) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        process.arguments = ["-tqq", url.path]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return false }
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let live = try? Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")) else { return false }
+
+        // Match the full build metadata, including the beta version and build number.
+        let readInfo = Process()
+        readInfo.executableURL = process.executableURL
+        readInfo.arguments = ["-p", url.path, app.lastPathComponent + "/Contents/Info.plist"]
+        let output = Pipe()
+        readInfo.standardOutput = output
+        readInfo.standardInput = FileHandle.nullDevice
+        readInfo.standardError = FileHandle.nullDevice
+        do { try readInfo.run() } catch { return false }
+        let archived = output.fileHandleForReading.readDataToEndOfFile()
+        readInfo.waitUntilExit()
+        return readInfo.terminationStatus == 0 && archived == live
     }
 
     private static func runArchive(source: URL, destination: URL) throws {

@@ -1,5 +1,24 @@
 # 问题与修复速记
 
+## 2026-12-26 代码审查的 18 项修复（待 Beta 发布）
+
+- P1 ① 清理截图时误删日期目录 → 只删带当前文件归属标记且无租约的过期截图，保留旧文件和链接 → `ScreenCaptureTests`。
+- P1 ② 关闭截图后权限回调重启循环 → 停止时注销观察、取消首次捕获并检查运行状态 → `ScreenCapturePermissionRecoveryTests`。
+- P1 ③ 单条坏记录拖垮整个剪贴板索引 → 逐条读取、原件先备份，恢复前禁止空写和孤儿回收 → `ClipboardHistoryTests`。
+- P1 ④ 保护快照挤掉恢复目标 → 创建、等待重启时同时保护目标和撤销点 → `VersionSwitchCoordinatorTests`。
+- P1 ⑤ 跨存储恢复部分写入 → 校验暂存、回退文件与钥匙串，中断后按持久化标记恢复保护快照，失败请求不重放 → `ConfigurationSnapshotTests`、`KeychainSnapshotTests`、`VersionSwitchRecoveryTests`。
+- ⑥ 旧保存晚于清空提交 → 防抖提交和退出写入共用串行队列 → `ClipboardHistoryTests`。
+- ⑦ 同版本坏包和缺失助手可进入降级 → 校验历史摘要、压缩内容、构建信息和助手，失败时保留旧助手并停止降级 → `ConfigurationSnapshotTests`、`VersionSwitchCoordinatorTests`。
+- ⑧ 未知格式参与恢复 → 主程序和独立恢复器隔离未知快照，界面提示兼容版本 → `ConfigurationSnapshotTests`。
+- ⑨⑩ 手动失败占用更新器、访问版本管理改变自动更新 → 失败释放忙碌状态，按安装意图区分路径 → `VersionSwitchCoordinatorTests`。
+- ⑪⑫ 防休眠迟到事件重启会话、重复 ID 导致启动失败 → 按启用状态和监控轮次过滤事件，载入保留首条并隔离原始配置 → `AwakeTriggerTests`。
+- ⑬⑭ 未知录屏选项清空整段设置、设备录屏回调串台 → 枚举逐字段回退并备份原始配置，按录制 ID 一次性完成成功和失败回调 → `ScreenRecordingTests`。
+- ⑮ 输入法二次延迟丢失最后修改 → 立即交给配置存储，在退出和切换版本时同步写完 → `ConfigStoreTests`。
+- ⑯⑰ 远程桌面误用上次协商的屏幕、音量覆盖亮度 → 默认屏重新协商，指定屏不可用时等待选择，每类控制保留最新值 → PilotNest 的 `RemoteVideoZoomTests`、`RemoteConnectionRetryTests`。
+- ⑱ 画中画停止后权限通知重装监听 → 注销观察并拒绝停止后的回调 → `PictureInPictureTests`。
+
+既有测试主要覆盖正常读写与单次启停，本次补充混合目录、损坏输入、写入失败、启动中断和跨会话事件。实际授权变化、设备断连、显示器热插拔与跨版本恢复仍待隔离实机验收。
+
 ## 2026-12-26：更新时旧进程慢退出（待 Beta 发布、待实机升级验收）
 
 合盖防睡眠退出清理的同步 XPC 阻塞约 591 秒，旧更新器已在一分钟后放弃，未执行替换或重启 → 两秒期限覆盖连接、发送和回调，失败保留服务端看门狗恢复；更新器兼容旧版慢退出，核实进程退出、安装目录未变且未重开才替换 → `ClosedLidPowerHelperShutdownReleaseTests`、`ClosedLidSleepTests`、`UpdaterLaunchPlanTests`、`FinderSyncRegistrationTests`。

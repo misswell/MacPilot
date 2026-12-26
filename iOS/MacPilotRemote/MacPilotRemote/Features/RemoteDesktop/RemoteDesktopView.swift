@@ -23,6 +23,7 @@ struct RemoteDesktopView: View {
                 Spacer()
                 if !desktop.displays.isEmpty {
                     Menu {
+                        Button(appModel.text("desktopMainDisplay")) { desktop.selectDisplay(nil) }
                         ForEach(desktop.displays) { display in
                             Button(display.name) { desktop.selectDisplay(display.id) }
                         }

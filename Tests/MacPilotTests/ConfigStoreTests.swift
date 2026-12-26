@@ -4,6 +4,49 @@ import Testing
 
 @Suite @MainActor
 struct ConfigStoreTests {
+    @Test func repairedOptionsAndDuplicateTriggersPreserveOriginalDataForRecovery() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent("config.json")
+        let trigger = AwakeTrigger(name: "Duplicate", conditions: [.powerAdapter(connected: true)])
+        let triggers = try JSONSerialization.jsonObject(with: JSONEncoder().encode([trigger, trigger]))
+        let input = try JSONSerialization.data(withJSONObject: [
+            "enabledFeatures": [], "awakeTriggers": triggers,
+            "screenRecording": ["format": "new-format", "isEnabled": false, "outputFolder": "keep"]
+        ])
+        try input.write(to: url)
+        let store = ConfigStore(url: url)
+        let configuration = try #require(store.loadConfiguration())
+        #expect(Set(configuration.unreadableSections) == ["screenRecording", "awakeTriggers"])
+        #expect(!configuration.screenRecording.isEnabled && configuration.screenRecording.outputFolder == "keep")
+        let backup = try #require(store.quarantineDirectory)
+        store.markDirty(try JSONEncoder().encode(configuration))
+        store.finish()
+        #expect(try Data(contentsOf: backup.appendingPathComponent("config.json")) == input)
+        #expect(ConfigStore(url: url).loadConfiguration()?.screenRecording.outputFolder == "keep")
+    }
+
+    @Test(arguments: [false, true])
+    func immediateFinishIncludesTheLastInputSourceChange(_ switching: Bool) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("config.json")
+        let store = ConfigStore(url: url)
+        let sources = InputSourceModel()
+        sources.persist = { [weak sources] in
+            guard let settings = sources?.settings,
+                  let data = try? JSONEncoder().encode(["inputSources": settings]) else { return }
+            store.markDirty(data)
+        }
+        sources.setShowIndicator(true)
+        sources.setShowIndicator(false)
+        store.isVersionSwitching = switching
+        store.finish()
+        let loaded = try #require(ConfigStore(url: url).loadConfiguration())
+        #expect(!loaded.inputSources.showIndicator)
+    }
+
     @Test func failedSidecarWriteRemainsDirtyUntilRetried() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

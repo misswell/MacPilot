@@ -11,6 +11,7 @@ final class VersionManager: ObservableObject {
     let snapshotManager: ConfigurationSnapshotManager
 
     @Published private(set) var snapshots: [ConfigurationSnapshotManager.SnapshotRecord] = []
+    @Published private(set) var hasUnsupportedSnapshots = false
     @Published var lastErrorMessage: String?
     @Published var pendingInstall: CatalogRelease?
     @Published var pendingRestoreRecord: ConfigurationSnapshotManager.SnapshotRecord?
@@ -45,6 +46,7 @@ final class VersionManager: ObservableObject {
 
     func reloadSnapshots() {
         snapshots = snapshotManager.loadSnapshots()
+        hasUnsupportedSnapshots = snapshotManager.hasUnsupportedSnapshots
     }
 
     var activeSnapshot: ConfigurationSnapshotManager.SnapshotRecord? {

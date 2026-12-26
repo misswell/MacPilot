@@ -2043,6 +2043,7 @@ final class PictureInPictureModel: ObservableObject, ManagedFeature {
     /// lazily per window, so refreshing the latched permission state and
     /// ensuring the monitor is up is all the recovery that is needed.
     func handleScreenRecordingPermissionGranted() {
+        guard permissionRecoveryObserver != nil else { return }
         hasScreenPermission = true
         if errorMessage == PictureInPictureError.permissionRequired.errorDescription {
             errorMessage = nil
@@ -2078,6 +2079,10 @@ final class PictureInPictureModel: ObservableObject, ManagedFeature {
     }
 
     func shutdown() {
+        if let permissionRecoveryObserver {
+            NotificationCenter.default.removeObserver(permissionRecoveryObserver)
+            self.permissionRecoveryObserver = nil
+        }
         occlusionController.shutdown()
         stopMonitoring()
         closeAll()

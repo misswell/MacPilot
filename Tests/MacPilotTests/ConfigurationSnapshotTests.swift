@@ -6,6 +6,96 @@ import Testing
 /// ConfigStore 全部拆分文件、Dock Groups（含自定义图标）、RightClick SQLite、
 /// UserDefaults 快照，快照后修改全部原始数据，恢复后逐项等于快照。
 struct ConfigurationSnapshotTests {
+    @Test func failedLiveCredentialWriteRollsBackFilesAndSecrets() throws {
+        final class FailingStore: SecretStore {
+            let storage = InMemorySecretStore()
+            func read(service: String, account: String) -> Data? { storage.read(service: service, account: account) }
+            func write(_ data: Data, service: String, account: String, label: String) -> Bool {
+                if service == "live", data == Data([1]) {
+                    storage.delete(service: service, account: account)
+                    return false
+                }
+                return storage.write(data, service: service, account: account, label: label)
+            }
+            func delete(service: String, account: String) { storage.delete(service: service, account: account) }
+        }
+        let (config, vm) = makeFixture()
+        defer { try? fileManager.removeItem(at: root) }
+        let store = FailingStore()
+        let manager = ConfigurationSnapshotManager(rootDirectory: vm, configDirectory: config,
+            keychainManager: KeychainSnapshotManager(secretStore: store, screenService: "live", screenAccount: "test"))
+        let url = config.appendingPathComponent("config.json")
+        store.storage.write(Data([1]), service: "live", account: "test", label: "test")
+        write("{}", to: url)
+        let snapshot = try manager.create(context: snapshotContext(target: "1.2.0", intent: .configurationRestore, merged: nil))
+        store.storage.write(Data([2]), service: "live", account: "test", label: "test")
+        write(#"{"v":2}"#, to: url)
+        #expect(throws: SnapshotBackupError.self) {
+            try manager.restore(snapshot.manifest, applyPreferences: false, restoreKeychain: true)
+        }
+        #expect(try read(url) == #"{"v":2}"#)
+        #expect(store.read(service: "live", account: "test") == Data([2]))
+    }
+
+    @Test func missingCredentialLeavesLiveConfigurationIntact() throws {
+        let (config, vm) = makeFixture()
+        defer { try? fileManager.removeItem(at: root) }
+        let url = config.appendingPathComponent("config.json")
+        let store = InMemorySecretStore()
+        let keys = KeychainSnapshotManager(secretStore: store, screenService: "test", screenAccount: "test")
+        _ = store.write(Data([1]), service: "test", account: "test", label: "test")
+        let manager = ConfigurationSnapshotManager(rootDirectory: vm, configDirectory: config, keychainManager: keys)
+        write(#"{"v":1}"#, to: url)
+        let snapshot = try manager.create(context: snapshotContext(target: "1.2.0", intent: .configurationRestore, merged: nil))
+        keys.remove(snapshotID: snapshot.manifest.id, info: snapshot.manifest.keychain)
+        write(#"{"v":2}"#, to: url)
+        #expect(throws: SnapshotBackupError.self) {
+            try manager.restore(snapshot.manifest, applyPreferences: false, restoreKeychain: true)
+        }
+        #expect(try read(url) == #"{"v":2}"#)
+    }
+
+    @Test func futureSnapshotIsLeftUntouched() throws {
+        let (config, vm) = makeFixture()
+        defer { try? fileManager.removeItem(at: root) }
+        let manager = ConfigurationSnapshotManager(rootDirectory: vm, configDirectory: config,
+            keychainManager: KeychainSnapshotManager(secretStore: InMemorySecretStore()))
+        let snapshot = try manager.create(context: snapshotContext(target: "1.2.0", intent: .configurationRestore, merged: nil))
+        let url = snapshot.directory.appendingPathComponent("manifest.json")
+        var json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        json["schemaVersion"] = 99
+        try JSONSerialization.data(withJSONObject: json).write(to: url)
+        #expect(manager.hasUnsupportedSnapshots)
+        manager.pruneSnapshots()
+        #expect(manager.loadSnapshots().isEmpty)
+        #expect(throws: SnapshotManifestError.self) {
+            try manager.restore(snapshot.manifest, applyPreferences: false, restoreKeychain: false)
+        }
+        #expect(fileManager.fileExists(atPath: url.path))
+    }
+
+    @Test func corruptRecoveryArchiveIsRebuiltFromTheCurrentApp() throws {
+        let (_, vm) = makeFixture()
+        defer { try? fileManager.removeItem(at: root) }
+        let app = root.appendingPathComponent("MacPilot.app")
+        try fileManager.createDirectory(at: app, withIntermediateDirectories: true)
+        write("source", to: app.appendingPathComponent("binary"))
+        let recovery = AppRecoveryManager(rootDirectory: vm)
+        let first = try recovery.createRecoveryZIP(appURL: app, version: "1.2.0")
+        let url = recovery.recoveryURL(for: first)
+        let info = app.appendingPathComponent("Contents/Info.plist")
+        try fileManager.createDirectory(at: info.deletingLastPathComponent(), withIntermediateDirectories: true)
+        write("updated build", to: info)
+        let current = try recovery.createRecoveryZIP(appURL: app, version: "1.2.0", prior: first)
+        #expect(current.sha256 != first.sha256)
+        #expect(try recovery.createRecoveryZIP(appURL: app, version: "1.2.0", prior: current) == current)
+        write("not an archive", to: url)
+        let damaged = AppRecoveryInfo(fileName: current.fileName, size: 14,
+                                      sha256: try UpdatePackageValidator.sha256(of: url), sourceAppVersion: "1.2.0")
+        let next = try recovery.createRecoveryZIP(appURL: app, version: "1.2.0", prior: damaged)
+        #expect(try Data(contentsOf: recovery.validatedRecoveryURL(for: next)).starts(with: [0x50, 0x4b]))
+    }
+
     private let fileManager = FileManager.default
     private let root = FileManager.default.temporaryDirectory.appendingPathComponent("MacPilotSnapshotTests-\(UUID().uuidString)", isDirectory: true)
 

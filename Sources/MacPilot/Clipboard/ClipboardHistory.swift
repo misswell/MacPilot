@@ -63,13 +63,17 @@ final class ClipboardHistory: ObservableObject {
             return
         }
         allItems = decoded
+        guard !storage.needsRecovery else {
+            updateFilteredItems()
+            return
+        }
         // 旧版历史里图片/大数据是内联存进 JSON 的，加载时迁移到磁盘，
         // 之后内存只保留文件引用，彻底释放旧数据占用的内存。
         let migrated = migrateInlineContentToDisk()
         let countBeforeTrim = allItems.count
         trimToLimit()
         // 仅默认存储位置才回收孤儿文件，避免测试目录误删真实内容文件。
-        if storage.isDefaultStorage {
+        if storage.canCollectAttachments {
             let referencedFiles = Set(allItems.flatMap { item in
                 item.contents.compactMap(\.file)
             })
@@ -102,6 +106,7 @@ final class ClipboardHistory: ObservableObject {
 
     /// Enforce count/byte bounds during idle time too; age alone never expires history.
     func pruneExpiredContent(now: Date = .now) {
+        guard !storage.needsRecovery else { return }
         let previousCount = allItems.count
         trimToLimit(now: now)
         guard allItems.count != previousCount else { return }

@@ -274,7 +274,16 @@ final class SoftwareUpdater: ObservableObject {
     var isVersionSwitchInProgress: () -> Bool = { false }
     /// Pre-install transaction for manual version switches (freeze, snapshot,
     /// channel change). Installed by the model; automatic updates run without.
-    var manualTransaction: ((SoftwareRelease, InstallationIntent, VerifiedUpdatePackage) async throws -> Void)?
+    typealias ManualTransaction = (SoftwareRelease, InstallationIntent, VerifiedUpdatePackage) async throws -> Void
+    var manualTransaction: ManualTransaction?
+
+    func transaction(for intent: InstallationIntent) throws -> ManualTransaction? {
+        if intent == .automatic { return nil }
+        guard intent != .configurationRestore, let manualTransaction else {
+            throw SoftwareUpdateError.installationUnavailable
+        }
+        return manualTransaction
+    }
 
     init(
         currentVersion: String = AppVersionInfo.current().version,
@@ -329,6 +338,7 @@ final class SoftwareUpdater: ObservableObject {
             guard release.version != SoftwareVersion(currentVersion) else { return }
         }
         do {
+            let manualTransaction = try transaction(for: intent)
             let package = try await downloadAndValidate(release)
             guard let manualTransaction else {
                 try launchInstaller(for: package)
@@ -339,12 +349,13 @@ final class SoftwareUpdater: ObservableObject {
             // coordinator terminates the app after the updater takes over.
             try await manualTransaction(release, intent, package)
         } catch {
-            // The user-facing message groups several distinct checks; keep the
-            // exact reason in the diagnostic log so a failed update stays
-            // diagnosable without reading the validator source.
-            DiagnosticLog.write("SoftwareUpdate", "Update failed: \(String(describing: error))")
-            state = .failed(SoftwareUpdateFailure(error))
+            finishFailedInstall(error)
         }
+    }
+
+    func finishFailedInstall(_ error: Error) {
+        DiagnosticLog.write("SoftwareUpdate", "Update failed: \(String(describing: error))")
+        state = .failed(SoftwareUpdateFailure(error))
     }
 
     func downloadAndInstall() async {

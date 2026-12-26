@@ -252,6 +252,9 @@ enum ScreenRecordingCaptureMode: String, CaseIterable, Codable, Identifiable, Se
 }
 
 struct ScreenRecordingSettings: Codable, Equatable, Sendable {
+    /// Decode-only signal for ConfigStore to quarantine the unmodified input.
+    private(set) var usedUnknownOptionFallback = false
+
     /// The default recording shortcut deliberately adds Option to macOS's
     /// built-in Command-Shift-5 screenshot shortcut.  Keeping the default
     /// outside the system-owned combination makes the setting immediately
@@ -421,33 +424,41 @@ struct ScreenRecordingSettings: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        var usedFallback = false
+        func option<T: Decodable>(_ key: CodingKeys, default fallback: T) -> T {
+            do { return try container.decodeIfPresent(T.self, forKey: key) ?? fallback }
+            catch {
+                usedFallback = true
+                return fallback
+            }
+        }
         self.init(
             outputFolder: try container.decodeIfPresent(String.self, forKey: .outputFolder) ?? "",
             isEnabled: try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true,
-            format: try container.decodeIfPresent(ScreenRecordingFormat.self, forKey: .format) ?? .mov,
-            captureMode: try container.decodeIfPresent(ScreenRecordingCaptureMode.self, forKey: .captureMode) ?? .area,
+            format: option(.format, default: .mov),
+            captureMode: option(.captureMode, default: .area),
             framesPerSecond: try container.decodeIfPresent(Int.self, forKey: .framesPerSecond) ?? 30,
             showsCursor: try container.decodeIfPresent(Bool.self, forKey: .showsCursor) ?? true,
             capturesSystemAudio: try container.decodeIfPresent(Bool.self, forKey: .capturesSystemAudio) ?? false,
             capturesMicrophone: try container.decodeIfPresent(Bool.self, forKey: .capturesMicrophone) ?? false,
             microphoneEchoCancellation: try container.decodeIfPresent(Bool.self, forKey: .microphoneEchoCancellation) ?? true,
-            encoder: try container.decodeIfPresent(ScreenRecordingVideoEncoder.self, forKey: .encoder) ?? .h264,
+            encoder: option(.encoder, default: .h264),
             shortcut: try container.decodeIfPresent(SmartCaptureShortcutBinding.self, forKey: .shortcut)
                 ?? Self.defaultShortcut,
-            audioFormat: try container.decodeIfPresent(ScreenRecordingAudioFormat.self, forKey: .audioFormat) ?? .aac,
-            audioQuality: try container.decodeIfPresent(ScreenRecordingAudioQuality.self, forKey: .audioQuality) ?? .high,
+            audioFormat: option(.audioFormat, default: .aac),
+            audioQuality: option(.audioQuality, default: .high),
             withAlpha: try container.decodeIfPresent(Bool.self, forKey: .withAlpha) ?? false,
             recordHDR: try container.decodeIfPresent(Bool.self, forKey: .recordHDR) ?? false,
             highRes: try container.decodeIfPresent(Bool.self, forKey: .highRes) ?? true,
-            pixelFormat: try container.decodeIfPresent(ScreenRecordingPixelFormat.self, forKey: .pixelFormat) ?? .automatic,
-            background: try container.decodeIfPresent(ScreenRecordingBackground.self, forKey: .background) ?? .wallpaper,
+            pixelFormat: option(.pixelFormat, default: .automatic),
+            background: option(.background, default: .wallpaper),
             customBackgroundHex: try container.decodeIfPresent(String.self, forKey: .customBackgroundHex) ?? "#000000",
-            videoQuality: try container.decodeIfPresent(ScreenRecordingVideoQuality.self, forKey: .videoQuality) ?? .high,
+            videoQuality: option(.videoQuality, default: .high),
             countdownSeconds: try container.decodeIfPresent(Int.self, forKey: .countdownSeconds) ?? 0,
             autoStopMinutes: try container.decodeIfPresent(Int.self, forKey: .autoStopMinutes) ?? 0,
             remuxAudio: try container.decodeIfPresent(Bool.self, forKey: .remuxAudio) ?? true,
             microphoneDeviceName: try container.decodeIfPresent(String.self, forKey: .microphoneDeviceName) ?? "default",
-            audioDuckingLevel: try container.decodeIfPresent(ScreenRecordingAudioDuckingLevel.self, forKey: .audioDuckingLevel) ?? .mid,
+            audioDuckingLevel: option(.audioDuckingLevel, default: .mid),
             highlightMouse: try container.decodeIfPresent(Bool.self, forKey: .highlightMouse) ?? false,
             hideDesktopFiles: try container.decodeIfPresent(Bool.self, forKey: .hideDesktopFiles) ?? false,
             hideControlCenter: try container.decodeIfPresent(Bool.self, forKey: .hideControlCenter) ?? false,
@@ -464,6 +475,7 @@ struct ScreenRecordingSettings: Codable, Equatable, Sendable {
             gifMaximumWidth: try container.decodeIfPresent(Int.self, forKey: .gifMaximumWidth) ?? 960,
             migrateLegacyDefaultShortcut: true
         )
+        usedUnknownOptionFallback = usedFallback
     }
 
     /// Recording with an alpha channel forces the HEVC encoder and a MOV

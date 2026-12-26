@@ -7,6 +7,54 @@ import Testing
 /// 完成归档与半途失败归档。
 @MainActor
 struct VersionSwitchRecoveryTests {
+    @Test func interruptedRestoreUsesItsProtectionSnapshotOnlyOnce() throws {
+        let base = makeBase()
+        defer { try? fileManager.removeItem(at: base.base) }
+        let manager = makeManager(base)
+        let url = base.config.appendingPathComponent("config.json")
+        func snapshot(_ version: Int) throws -> UUID {
+            write("{\"v\":\(version)}", to: url)
+            return try manager.create(context: .init(
+                sourceAppVersion: "1.2.0", sourceChannel: .stable, targetVersion: "1.2.0",
+                targetChannel: .stable, intent: .configurationRestore, remoteClientIDs: [], mergedConfiguration: nil
+            )).manifest.id
+        }
+        let target = try snapshot(1)
+        let protection = try snapshot(2)
+        let pending = PendingConfigurationRestoreStore(rootDirectory: base.vm)
+        try pending.save(.init(snapshotID: target, transactionID: UUID(), requestedAt: Date(),
+                               restoreKeychain: false, protectionID: protection, applying: true))
+        write(#"{"partial":true}"#, to: url)
+        VersionSwitchStartup.run(rootDirectory: base.vm, configDirectory: base.config, applyPreferences: false)
+        #expect(try Data(contentsOf: url) == Data(#"{"v":2}"#.utf8))
+        #expect(pending.load() == nil)
+        write("{}", to: url)
+        VersionSwitchStartup.run(rootDirectory: base.vm, configDirectory: base.config, applyPreferences: false)
+        #expect(try Data(contentsOf: url) == Data("{}".utf8))
+    }
+
+    @Test func failedStartupRestoreIsNeverReplayedOverLaterEdits() throws {
+        let base = makeBase()
+        defer { try? fileManager.removeItem(at: base.base) }
+        let manager = makeManager(base)
+        let config = base.config.appendingPathComponent("config.json")
+        write("{}", to: config)
+        let snapshot = try manager.create(context: .init(
+            sourceAppVersion: "1.2.0", sourceChannel: .stable, targetVersion: "1.2.0",
+            targetChannel: .stable, intent: .configurationRestore, remoteClientIDs: [], mergedConfiguration: nil
+        ))
+        let copy = snapshot.directory.appendingPathComponent("configuration/config.json")
+        write("damaged", to: copy)
+        let pending = PendingConfigurationRestoreStore(rootDirectory: base.vm)
+        try pending.save(.init(snapshotID: snapshot.manifest.id, transactionID: UUID(), requestedAt: Date(), restoreKeychain: false))
+        VersionSwitchStartup.run(rootDirectory: base.vm, configDirectory: base.config, applyPreferences: false)
+        #expect(pending.load() == nil)
+        write("{}", to: copy)
+        write(#"{"new":true}"#, to: config)
+        VersionSwitchStartup.run(rootDirectory: base.vm, configDirectory: base.config, applyPreferences: false)
+        #expect(try Data(contentsOf: config) == Data(#"{"new":true}"#.utf8))
+    }
+
     private let fileManager = FileManager.default
 
     private func write(_ string: String, to url: URL) {

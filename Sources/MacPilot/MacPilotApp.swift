@@ -1328,6 +1328,7 @@ enum AppText {
         "versionManagerStatusCorrupted": "已损坏",
         "versionManagerStatusReady": "可用",
         "versionManagerSnapshotDeleteFailed": "无法删除快照：%@",
+        "versionManagerUnsupportedSnapshots": "已保留当前版本无法读取的快照。请使用创建这些快照的 MacPilot 版本恢复。",
         "versionManagerConfirmDowngradeTitle": "降级 MacPilot",
         "versionManagerConfirmInstallTitle": "安装 %@",
         "versionManagerProtectTitle": "安装前将自动保护：",
@@ -1395,6 +1396,7 @@ enum AppText {
         "versionManagerStatusCorrupted": "Corrupted",
         "versionManagerStatusReady": "Available",
         "versionManagerSnapshotDeleteFailed": "Couldn't delete the snapshot: %@",
+        "versionManagerUnsupportedSnapshots": "Some snapshots use an unsupported format and were kept. Restore them with the MacPilot version that created them.",
         "versionManagerConfirmDowngradeTitle": "Downgrade MacPilot",
         "versionManagerConfirmInstallTitle": "Install %@",
         "versionManagerProtectTitle": "The following will be protected before installing:",
@@ -2792,6 +2794,7 @@ final class MacPilotModel: ObservableObject {
             fileCompression = Self.section(FolderCompressionSettings.self, forKey: .fileCompression, in: container, default: FolderCompressionSettings(), degraded: &degraded)
             screenCapture = Self.section(ScreenCaptureSettings.self, forKey: .screenCapture, in: container, default: ScreenCaptureSettings(), degraded: &degraded)
             screenRecording = Self.section(ScreenRecordingSettings.self, forKey: .screenRecording, in: container, default: ScreenRecordingSettings(), degraded: &degraded)
+            if screenRecording.usedUnknownOptionFallback { degraded.append(CodingKeys.screenRecording.stringValue) }
             pictureInPicture = Self.section(PictureInPictureSettings.self, forKey: .pictureInPicture, in: container, default: PictureInPictureSettings(), degraded: &degraded)
             inputSources = Self.section(InputSourceSettings.self, forKey: .inputSources, in: container, default: InputSourceSettings(), degraded: &degraded)
             windowSwitcher = Self.section(WindowSwitcherSettings.self, forKey: .windowSwitcher, in: container, default: WindowSwitcherSettings(), degraded: &degraded)
@@ -2799,6 +2802,9 @@ final class MacPilotModel: ObservableObject {
             clipboard = Self.section(ClipboardSettings.self, forKey: .clipboard, in: container, default: ClipboardSettings(), degraded: &degraded)
             awake = Self.section(AwakeSettings.self, forKey: .awake, in: container, default: .standard, degraded: &degraded)
             awakeTriggers = Self.section([AwakeTrigger].self, forKey: .awakeTriggers, in: container, default: [], degraded: &degraded)
+            if Set(awakeTriggers.map(\.id)).count != awakeTriggers.count {
+                degraded.append(CodingKeys.awakeTriggers.stringValue)
+            }
             awakeProfiles = Self.section([AwakeSessionProfile].self, forKey: .awakeProfiles, in: container, default: [], degraded: &degraded)
             remoteControl = Self.section(RemoteControlSettings.self, forKey: .remoteControl, in: container, default: RemoteControlSettings(), degraded: &degraded)
             dockGroups = Self.section(DockGroupsSettings.self, forKey: .dockGroups, in: container, default: DockGroupsSettings(), degraded: &degraded)
@@ -3037,7 +3043,6 @@ final class MacPilotModel: ObservableObject {
     private var quitTasks: [UUID: Task<Void, Never>] = [:]
     private var quitWakeDeadlines: [UUID: Date] = [:]
     private let safetyCheckTask = BackgroundTask()
-    private var inputSourceSaveTask: Task<Void, Never>?
     private let workspaceObservers = ObserverBag()
     var resourceRuntimeCounts: ResourceRuntimeCounts {
         ResourceRuntimeCounts(
@@ -3298,7 +3303,9 @@ final class MacPilotModel: ObservableObject {
             }
         )
         pictureInPicture.persist = { [weak self] in self?.saveIfReady() }
-        inputSources.persist = { [weak self] in self?.scheduleInputSourceSave() }
+        // ConfigStore already debounces disk writes. Queue the edit now so
+        // finish() includes it even on an immediate quit or version switch.
+        inputSources.persist = { [weak self] in self?.saveIfReady() }
         windowSwitcher.persist = { [weak self] in self?.saveIfReady() }
         smoothScrolling.persist = { [weak self] in self?.saveIfReady() }
         clipboard.persist = { [weak self] in self?.saveIfReady() }
@@ -4065,8 +4072,6 @@ final class MacPilotModel: ObservableObject {
         guard !hasShutdown else { return }
         hasShutdown = true
         configurationStore.finish()
-        inputSourceSaveTask?.cancel()
-        inputSourceSaveTask = nil
 
         screenRecording.shutdown()
         featureLifecycle.stopAll()
@@ -4176,21 +4181,6 @@ final class MacPilotModel: ObservableObject {
         displayControl.applyLoadedSettings(configuration.displayControl)
         imageViewer.applyLoadedSettings(configuration.imageViewer)
         appPresence = configuration.appPresence.normalized()
-    }
-
-    private func scheduleInputSourceSave() {
-        guard !isLoading else { return }
-        inputSourceSaveTask?.cancel()
-        inputSourceSaveTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(300))
-            } catch {
-                return
-            }
-            guard let self, !Task.isCancelled else { return }
-            self.inputSourceSaveTask = nil
-            self.save()
-        }
     }
 
     private func save() {

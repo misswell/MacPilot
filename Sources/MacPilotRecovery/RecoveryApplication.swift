@@ -48,6 +48,7 @@ private struct SnapshotManifest: Decodable, Sendable {
         let sha256: String
     }
 
+    let schemaVersion: Int
     let sourceAppVersion: String
     let targetAppVersion: String
     let status: String
@@ -58,7 +59,7 @@ private struct SnapshotManifest: Decodable, Sendable {
     var directory = URL(fileURLWithPath: "/")
 
     enum CodingKeys: CodingKey {
-        case sourceAppVersion, targetAppVersion, status, files, includesPreferences, appRecovery, createdAt
+        case schemaVersion, sourceAppVersion, targetAppVersion, status, files, includesPreferences, appRecovery, createdAt
     }
 }
 
@@ -109,6 +110,7 @@ private func loadLatestSnapshot() -> SnapshotManifest? {
     let manifests: [SnapshotManifest] = contents.compactMap { directory in
         guard let data = try? Data(contentsOf: directory.appendingPathComponent("manifest.json")),
               var manifest = try? decoder.decode(SnapshotManifest.self, from: data),
+              manifest.schemaVersion == 1,
               manifest.status == "downgradeActive" || manifest.status == "ready" else { return nil }
         manifest.directory = directory
         return manifest

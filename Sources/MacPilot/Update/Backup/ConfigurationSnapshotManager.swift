@@ -66,7 +66,7 @@ struct ConfigurationSnapshotManager {
         let directory: URL
     }
 
-    func create(context: SnapshotContext, additionalBytes: UInt64 = 0) throws -> CreateResult {
+    func create(context: SnapshotContext, additionalBytes: UInt64 = 0, preserving targetID: UUID? = nil) throws -> CreateResult {
         let estimatedBytes = estimateConfigurationBytes() + additionalBytes + Self.safetyMarginBytes
         try ensureDiskSpace(availableForImportantUsage: estimatedBytes)
 
@@ -152,7 +152,7 @@ struct ConfigurationSnapshotManager {
         for existing in loadSnapshots() where existing.manifest.status == .downgradeActive {
             updateStatus(of: existing, to: .ready)
         }
-        pruneSnapshots()
+        pruneSnapshots(preserving: Set([targetID, manifest.id].compactMap { $0 }))
         return CreateResult(manifest: manifest, directory: directory)
     }
 
@@ -203,13 +203,25 @@ struct ConfigurationSnapshotManager {
             .sorted { $0.manifest.createdAt > $1.manifest.createdAt }
     }
 
+    var hasUnsupportedSnapshots: Bool {
+        struct Header: Decodable { let schemaVersion: Int }
+        let directories = (try? fileManager.contentsOfDirectory(at: snapshotsDirectory, includingPropertiesForKeys: nil)) ?? []
+        return directories.contains { directory in
+            guard let data = try? Data(contentsOf: directory.appendingPathComponent(Self.manifestFileName)),
+                  let header = try? JSONDecoder().decode(Header.self, from: data) else { return false }
+            return header.schemaVersion != ConfigurationSchemaSnapshot.manifestSchemaVersion
+        }
+    }
+
     func readManifest(at directory: URL) -> ConfigurationSnapshotManifest? {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent(Self.manifestFileName)) else {
             return nil
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(ConfigurationSnapshotManifest.self, from: data)
+        guard let manifest = try? decoder.decode(ConfigurationSnapshotManifest.self, from: data),
+              manifest.schemaVersion == ConfigurationSchemaSnapshot.manifestSchemaVersion else { return nil }
+        return manifest
     }
 
     func updateStatus(of record: SnapshotRecord, to status: SnapshotStatus) {
@@ -229,6 +241,7 @@ struct ConfigurationSnapshotManager {
         guard let current = readManifest(at: record.directory) else {
             throw SnapshotManifestError.missingManifest
         }
+        guard !protectedIDs.contains(current.id) else { throw SnapshotManifestError.snapshotInUse }
         guard current.status != .downgradeActive else {
             throw SnapshotManifestError.cannotDeleteActiveSnapshot
         }
@@ -238,20 +251,27 @@ struct ConfigurationSnapshotManager {
     }
 
     private func removeUnusedArchive(_ info: AppRecoveryInfo?) {
-        guard let info, !loadSnapshots().contains(where: { $0.manifest.appRecovery?.fileName == info.fileName }) else { return }
+        guard let info, !hasUnsupportedSnapshots, !loadSnapshots().contains(where: { $0.manifest.appRecovery?.fileName == info.fileName }) else { return }
         recovery.removeRecoveryZIP(for: info)
+    }
+
+    private var protectedIDs: Set<UUID> {
+        let pending = PendingConfigurationRestoreStore(rootDirectory: rootDirectory).load()
+        let active = VersionSwitchTransactionStore(rootDirectory: rootDirectory).loadActive()
+        return Set([pending?.snapshotID, pending?.protectionID, active?.snapshotID, active?.restoreSnapshotID].compactMap { $0 })
     }
 
     /// Keeps at most the newest `maximumArchivedSnapshots` completed
     /// snapshots. Active protection and corrupted-but-unresolved records are
     /// never auto-removed.
-    func pruneSnapshots() {
+    func pruneSnapshots(preserving extra: Set<UUID> = []) {
+        let protected = protectedIDs.union(extra)
         let records = loadSnapshots()
         let removable = records.filter {
             $0.manifest.status == .ready || $0.manifest.status == .restored || $0.manifest.status == .archived
         }
-        guard removable.count > Self.maximumArchivedSnapshots else { return }
-        for record in removable.suffix(from: Self.maximumArchivedSnapshots) {
+        let excess = max(0, removable.count - Self.maximumArchivedSnapshots)
+        for record in removable.reversed().filter({ !protected.contains($0.id) }).prefix(excess) {
             keychainManager.remove(snapshotID: record.manifest.id, info: record.manifest.keychain)
             try? fileManager.removeItem(at: record.directory)
             removeUnusedArchive(record.manifest.appRecovery)
@@ -263,7 +283,8 @@ struct ConfigurationSnapshotManager {
     /// Re-hashes every captured file and re-parses JSON / plist / SQLite so a
     /// half-written snapshot can never masquerade as a valid restore point.
     func verify(_ manifest: ConfigurationSnapshotManifest) throws {
-        guard let directory = directory(for: manifest) else {
+        guard manifest.schemaVersion == ConfigurationSchemaSnapshot.manifestSchemaVersion,
+              let directory = directory(for: manifest) else {
             throw SnapshotManifestError.missingManifest
         }
         for entry in manifest.files {
@@ -325,7 +346,8 @@ struct ConfigurationSnapshotManager {
             "restore-staging-\(UUID().uuidString)", isDirectory: true
         )
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
-        defer { try? fileManager.removeItem(at: staging) }
+        var keepRollback = false
+        defer { if !keepRollback { try? fileManager.removeItem(at: staging) } }
 
         for entry in manifest.files {
             let source = directory.appendingPathComponent(entry.relativePath)
@@ -334,35 +356,89 @@ struct ConfigurationSnapshotManager {
                 at: staged.deletingLastPathComponent(), withIntermediateDirectories: true
             )
             try fileManager.copyItem(at: source, to: staged)
+            guard try UpdatePackageValidator.sha256(of: staged) == entry.sha256 else {
+                throw SnapshotManifestError.integrityVerificationFailed(entry.relativePath)
+            }
+            try validateReadable(entry: entry, url: staged)
         }
 
-        // Commit only after the staging copies passed the same verification.
-        for entry in manifest.files where entry.relativePath.hasPrefix("configuration/") {
-            try commitStaged(
-                staged: staging.appendingPathComponent(entry.relativePath),
-                destination: configDirectory.appendingPathComponent(entry.dropConfigurationPrefix)
-            )
-        }
-        for entry in manifest.files where entry.relativePath.hasPrefix("dock-groups/") {
-            let remainder = String(entry.relativePath.dropFirst("dock-groups/".count))
-            try commitStaged(
-                staged: staging.appendingPathComponent(entry.relativePath),
-                destination: dockGroupsDirectory.appendingPathComponent(remainder)
-            )
-        }
-        if manifest.includesRightClickDatabase {
-            let staged = staging.appendingPathComponent(
-                "right-click/\(Self.rightClickSnapshotFileName)"
-            )
-            try SQLiteSnapshot.restore(from: staged, to: rightClickDatabaseURL)
-        }
-        if applyPreferences, manifest.includesPreferences {
-            try PreferenceSnapshotManager.restore(
-                from: staging.appendingPathComponent(Self.preferencesFileName)
-            )
-        }
+        let preferences = applyPreferences && manifest.includesPreferences
+            ? try PreferenceSnapshotManager.readSnapshot(from: staging.appendingPathComponent(Self.preferencesFileName))
+            : nil
+        var applyKeys: (() throws -> Void)?
         if restoreKeychain, let info = manifest.keychain, info.keychainSnapshot {
-            try keychainManager.restore(snapshotID: manifest.id, info: info)
+            applyKeys = try keychainManager.prepareRestore(snapshotID: manifest.id, info: info)
+        }
+
+        // Prepare the undo set before changing the first live file. SQLite
+        // needs a logical backup even when the live database has a WAL.
+        let rollback = staging.appendingPathComponent("rollback")
+        try fileManager.createDirectory(at: rollback, withIntermediateDirectories: true)
+        var files: [(source: URL, destination: URL, previous: URL?)] = []
+        for entry in manifest.files {
+            let destination: URL
+            if entry.relativePath.hasPrefix("configuration/") {
+                destination = configDirectory.appendingPathComponent(entry.dropConfigurationPrefix)
+            } else if entry.relativePath.hasPrefix("dock-groups/") {
+                destination = dockGroupsDirectory.appendingPathComponent(String(entry.relativePath.dropFirst("dock-groups/".count)))
+            } else {
+                continue
+            }
+            var previous: URL?
+            if fileManager.fileExists(atPath: destination.path) {
+                guard try destination.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                    throw SnapshotManifestError.integrityVerificationFailed(entry.relativePath)
+                }
+                let copy = rollback.appendingPathComponent(String(files.count))
+                try fileManager.copyItem(at: destination, to: copy)
+                previous = copy
+            }
+            files.append((staging.appendingPathComponent(entry.relativePath), destination, previous))
+        }
+        let databaseBackup = rollback.appendingPathComponent(Self.rightClickSnapshotFileName)
+        let hadDatabase = manifest.includesRightClickDatabase && fileManager.fileExists(atPath: rightClickDatabaseURL.path)
+        if hadDatabase { try SQLiteSnapshot.create(from: rightClickDatabaseURL, to: databaseBackup) }
+        var committed = 0
+        var attemptedDatabase = false
+        do {
+            for file in files {
+                try commitStaged(staged: file.source, destination: file.destination)
+                committed += 1
+            }
+            if manifest.includesRightClickDatabase {
+                attemptedDatabase = true
+                try SQLiteSnapshot.restore(
+                    from: staging.appendingPathComponent("right-click/\(Self.rightClickSnapshotFileName)"),
+                    to: rightClickDatabaseURL
+                )
+            }
+            try applyKeys?()
+        } catch {
+            if attemptedDatabase {
+                do {
+                    if hadDatabase {
+                        try SQLiteSnapshot.restore(from: databaseBackup, to: rightClickDatabaseURL)
+                    } else if fileManager.fileExists(atPath: rightClickDatabaseURL.path) {
+                        try fileManager.removeItem(at: rightClickDatabaseURL)
+                    }
+                } catch { keepRollback = true }
+            }
+            for file in files.prefix(committed).reversed() {
+                do {
+                    if let previous = file.previous {
+                        try commitStaged(staged: previous, destination: file.destination)
+                    } else {
+                        try fileManager.removeItem(at: file.destination)
+                    }
+                } catch { keepRollback = true }
+            }
+            if keepRollback {
+                DiagnosticLog.write("SoftwareUpdate", "Incomplete rollback retained in \(staging.lastPathComponent)")
+            }
+            throw error
+        }
+        if let preferences {
+            PreferenceSnapshotManager.apply(preferences)
         }
 
         if let record = loadSnapshots().first(where: { $0.manifest.id == manifest.id }) {
@@ -376,6 +452,7 @@ struct ConfigurationSnapshotManager {
         )
         let temporary = destination.deletingLastPathComponent()
             .appendingPathComponent(".restore-\(UUID().uuidString)")
+        defer { try? fileManager.removeItem(at: temporary) }
         try fileManager.copyItem(at: staged, to: temporary)
         if fileManager.fileExists(atPath: destination.path) {
             _ = try fileManager.replaceItemAt(destination, withItemAt: temporary)

@@ -558,6 +558,7 @@ final class ScreenRecordingModel: ObservableObject {
                 guard let self else { return }
                 self.isDeviceRecording = false
                 self.selectedDeviceName = ""
+                guard let url else { return }
                 self.lastRecordingURL = url
                 if self.runtimeGeneration == generation, self.settings.showPreviewAfterRecord { self.onCompleted?(url) }
             }
@@ -573,8 +574,6 @@ final class ScreenRecordingModel: ObservableObject {
     func stopDeviceRecording() {
         guard isDeviceRecording else { return }
         mobileRecorder.stopRecording()
-        isDeviceRecording = false
-        selectedDeviceName = ""
     }
 
     // MARK: - Start / stop

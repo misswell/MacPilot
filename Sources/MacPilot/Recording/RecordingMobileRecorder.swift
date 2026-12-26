@@ -22,14 +22,9 @@ final class ScreenRecordingMobileRecorder: NSObject {
     private var previewSession: AVCaptureSession?
     private var movieOutput: AVCaptureMovieFileOutput?
     private var previewWindow: NSPanel?
-    private var completion: ((URL) -> Void)?
+    private var recording = MobileRecordingLifecycle()
     private var previewClosedHandler: (() -> Void)?
-
-    private lazy var recordingDelegate = MobileRecordingDelegate { [weak self] url, error in
-        Task { @MainActor in
-            self?.handleRecordingFinished(url: url, error: error)
-        }
-    }
+    private var recordingDelegate: MobileRecordingDelegate?
 
     // MARK: - Floating preview
 
@@ -115,8 +110,9 @@ final class ScreenRecordingMobileRecorder: NSObject {
     func startRecording(
         named deviceName: String,
         settings: ScreenRecordingSettings,
-        onCompleted: @escaping (URL) -> Void
+        onCompleted: @escaping (URL?) -> Void
     ) -> Bool {
+        guard !recording.isActive else { return false }
         // The flag must be on before the device exposes its screen for capture.
         ScreenRecordingDeviceDiscovery.enableMobileDeviceScreenCapture()
         guard let device = ScreenRecordingDeviceDiscovery.availableMobileDevices().first(where: { $0.localizedName == deviceName }) else {
@@ -160,12 +156,17 @@ final class ScreenRecordingMobileRecorder: NSObject {
         let timestamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let url = folder.appendingPathComponent("MacPilot-\(timestamp).\(settings.effectiveFormat.fileExtension)")
 
-        session.startRunning()
-        output.startRecording(to: url, recordingDelegate: recordingDelegate)
-
+        guard let id = recording.begin(onCompleted) else { return false }
+        let delegate = MobileRecordingDelegate { [weak self] url, error in
+            Task { @MainActor in
+                self?.handleRecordingFinished(id: id, url: url, error: error)
+            }
+        }
+        recordingDelegate = delegate
         captureSession = session
         movieOutput = output
-        completion = onCompleted
+        session.startRunning()
+        output.startRecording(to: url, recordingDelegate: delegate)
 
         // Keep the floating preview available while recording.
         showPreview(named: deviceName) {}
@@ -173,20 +174,23 @@ final class ScreenRecordingMobileRecorder: NSObject {
     }
 
     func stopRecording() {
-        guard let output = movieOutput else { return }
+        guard let output = movieOutput, recording.requestStop() else { return }
         // Always ask the output to stop. Gating on `isRunning` skipped the stop
         // when the session had already been interrupted, which left the movie
         // output, the session and its open file retained with no completion.
         output.stopRecording()
     }
 
-    private func handleRecordingFinished(url: URL, error: Error?) {
+    private func handleRecordingFinished(id: UUID, url: URL, error: Error?) {
+        guard let complete = recording.finish(id) else { return }
+        recordingDelegate = nil
         if captureSession?.isRunning == true { captureSession?.stopRunning() }
         if previewSession?.isRunning == true { previewSession?.stopRunning() }
         captureSession = nil
         movieOutput = nil
         closePreview()
-        if let error {
+        if let error, (error as NSError).userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool != true {
+            complete(nil)
             Self.logger.error("Device recording failed: \(error.localizedDescription, privacy: .public)")
             ScreenRecordingNotifications.show(
                 titleKey: "scRecordingSaveFailedTitle",
@@ -199,9 +203,40 @@ final class ScreenRecordingMobileRecorder: NSObject {
                 bodyKey: "scRecordingCompletedBody",
                 arguments: [url.lastPathComponent]
             )
-            completion?(url)
+            complete(url)
         }
-        completion = nil
+    }
+}
+
+/// A stop is a request. The output owns the file until the delegate
+/// reports success or failure. Only the current session can complete it.
+@MainActor
+struct MobileRecordingLifecycle {
+    private var activeID: UUID?
+    private var completion: ((URL?) -> Void)?
+    private var stopping = false
+    var isActive: Bool { activeID != nil }
+
+    mutating func begin(_ completion: @escaping (URL?) -> Void) -> UUID? {
+        guard !isActive else { return nil }
+        let id = UUID()
+        activeID = id
+        self.completion = completion
+        stopping = false
+        return id
+    }
+
+    mutating func requestStop() -> Bool {
+        guard isActive, !stopping else { return false }
+        stopping = true
+        return true
+    }
+
+    mutating func finish(_ id: UUID) -> ((URL?) -> Void)? {
+        guard activeID == id else { return nil }
+        activeID = nil
+        defer { completion = nil }
+        return completion
     }
 }
 

@@ -51,7 +51,14 @@ enum PreferenceSnapshotManager {
         bundleIdentifier: String = AppIdentity.bundleIdentifier,
         defaults: UserDefaults = .standard
     ) throws {
-        let domain = try readSnapshot(from: url)
+        apply(try readSnapshot(from: url), bundleIdentifier: bundleIdentifier, defaults: defaults)
+    }
+
+    static func apply(
+        _ domain: [String: Any],
+        bundleIdentifier: String = AppIdentity.bundleIdentifier,
+        defaults: UserDefaults = .standard
+    ) {
         defaults.setPersistentDomain(applyingDenylist(domain), forName: bundleIdentifier)
         defaults.synchronize()
     }

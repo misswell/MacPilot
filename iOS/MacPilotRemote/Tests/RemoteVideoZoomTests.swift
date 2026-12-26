@@ -3,6 +3,17 @@ import Testing
 @testable import PilotNest
 
 struct RemoteVideoZoomTests {
+    @Test func automaticDisplayRenegotiatesWhileAnExplicitSelectionNeverFallsBackSilently() {
+        var selection = RemoteDisplaySelection()
+        selection.negotiatedID = 42
+        #expect(selection.requestedID == nil && selection.canRetryUnavailableDisplay)
+        selection.requestedID = 42
+        #expect(!selection.canRetryUnavailableDisplay)
+        #expect(selection.requestedID == 42)
+        selection.requestedID = nil
+        #expect(selection.requestedID == nil && selection.canRetryUnavailableDisplay)
+    }
+
     @Test func zoomKeepsTheImagePointUnderThePinchStationary() {
         let size = CGSize(width: 400, height: 300)
         let anchor = CGPoint(x: 100, y: 100)

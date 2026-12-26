@@ -43,6 +43,31 @@ private struct ScreenCaptureTestFrame: @unchecked Sendable {
 }
 
 struct ScreenCaptureTests {
+    @Test @MainActor func retentionPreservesUnownedFilesAndSymlinks() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let day = root.appendingPathComponent("2020-01-01")
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        let names = ["notes.txt", "user.png", "MacPilot_2020-01-01_12-00-01.png", ".hidden"]
+        for name in names { try Data([42]).write(to: day.appendingPathComponent(name)) }
+        let owned = day.appendingPathComponent("MacPilot_2020-01-01_12-00-02.png")
+        try Data([1, 2]).write(to: owned)
+        ScheduledCaptureOwnership.mark(owned)
+        let alias = root.appendingPathComponent("2020-01-02")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: day)
+        let model = ScreenCaptureModel()
+        model.testUpdateSettings { $0.outputFolder = root.path }
+        let leases = ClipboardArtifactLeaseManager.shared
+        leases.retain(url: owned, consumer: "retention-test")
+        await model.cleanupOldScreenshots()
+        #expect(FileManager.default.fileExists(atPath: owned.path))
+        leases.release(url: owned, consumer: "retention-test")
+        await model.cleanupOldScreenshots()
+        #expect(!FileManager.default.fileExists(atPath: owned.path))
+        for name in names { #expect(FileManager.default.fileExists(atPath: day.appendingPathComponent(name).path)) }
+        #expect(FileManager.default.fileExists(atPath: alias.path))
+    }
+
     @MainActor
     private func waitUntil(
         timeout: TimeInterval = 2.0,

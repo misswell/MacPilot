@@ -12,7 +12,7 @@ enum VersionManagerPaths {
     }
 
     /// Where the standalone recovery helper lives inside a version switch.
-    static var recoveryHelperDirectory: URL {
+    static func recoveryHelperDirectory(in rootDirectory: URL) -> URL {
         rootDirectory.appendingPathComponent("Recovery", isDirectory: true)
     }
 
@@ -123,7 +123,7 @@ final class VersionSwitchCoordinator: ObservableObject {
         targetSupportsRestore: Bool = false,
         restoreSnapshot: ConfigurationSnapshotManifest? = nil
     ) async throws {
-        guard !isSwitching else { throw VersionSwitchError.alreadyRunning }
+        guard !isSwitching, !updater.state.isBusy else { throw VersionSwitchError.alreadyRunning }
         guard release.version != SoftwareVersion(currentVersion()) else {
             throw VersionSwitchError.sameVersion
         }
@@ -186,14 +186,16 @@ final class VersionSwitchCoordinator: ObservableObject {
                 mergedConfiguration: mergedConfiguration(),
                 appRecovery: nil
             )
-            _ = try snapshotManager.create(context: context)
+            try snapshotManager.verify(manifest)
+            let protection = try snapshotManager.create(context: context, preserving: manifest.id)
             try pendingRestoreStore.save(PendingConfigurationRestore(
                 snapshotID: manifest.id,
                 transactionID: UUID(),
                 requestedAt: Date(),
                 restoreKeychain: true,
                 targetVersion: currentVersion(),
-                requiresTransaction: false
+                requiresTransaction: false,
+                protectionID: protection.manifest.id
             ))
             scheduleRelaunch()
         } catch {
@@ -265,6 +267,9 @@ final class VersionSwitchCoordinator: ObservableObject {
             // disk), then the configuration snapshot. Both sizes were part of
             // the disk-space estimate inside the snapshot manager.
             let sourceURL = applicationURL()
+            if release.relation(to: currentVersion()) == .older {
+                try copyRecoveryHelper(from: sourceURL)
+            }
             let context = ConfigurationSnapshotManager.SnapshotContext(
                 sourceAppVersion: currentVersion(),
                 sourceChannel: currentChannel(),
@@ -286,9 +291,11 @@ final class VersionSwitchCoordinator: ObservableObject {
                     rootDirectory: root, configDirectory: config, keychainManager: keychain, recovery: recovery
                 )
                 var input = context
-                let info = try recovery.createRecoveryZIP(appURL: sourceURL, version: input.sourceAppVersion)
+                let prior = manager.loadSnapshots().compactMap(\.manifest.appRecovery)
+                    .first { $0.sourceAppVersion == input.sourceAppVersion }
+                let info = try recovery.createRecoveryZIP(appURL: sourceURL, version: input.sourceAppVersion, prior: prior)
                 input.appRecovery = info
-                return try manager.create(context: input, additionalBytes: info.size)
+                return try manager.create(context: input, additionalBytes: info.size, preserving: restoreSnapshot?.id)
             }.value
             try Task.checkCancellation()
             transaction.snapshotID = snapshot.manifest.id
@@ -314,10 +321,10 @@ final class VersionSwitchCoordinator: ObservableObject {
                     requestedAt: Date(),
                     restoreKeychain: true,
                     targetVersion: transaction.targetVersion,
-                    requiresTransaction: true
+                    requiresTransaction: true,
+                    protectionID: snapshot.manifest.id
                 ))
             }
-            copyRecoveryHelperIfNeeded()
 
             if intent == .manualDowngrade || (restoreSnapshot == nil && release.relation(to: currentVersion()) == .older) {
                 let records = snapshotManager.loadSnapshots()
@@ -341,6 +348,7 @@ final class VersionSwitchCoordinator: ObservableObject {
             try? transactionStore.save(transaction)
             terminateAfterInstall()
         } catch {
+            if prevalidatedPackage == nil { updater.finishFailedInstall(error) }
             var failed = transaction
             failed.phase = .failed
             failed.updatedAt = Date()
@@ -363,14 +371,25 @@ final class VersionSwitchCoordinator: ObservableObject {
 
     /// Ships the standalone recovery helper next to the snapshots so a
     /// downgrade to a Version-Manager-less release keeps an external way back.
-    private func copyRecoveryHelperIfNeeded() {
-        let bundledHelper = applicationURL().appendingPathComponent("Contents/MacOS/MacPilotRecovery")
-        guard fileManager.isExecutableFile(atPath: bundledHelper.path) else { return }
-        try? fileManager.createDirectory(at: VersionManagerPaths.recoveryHelperDirectory, withIntermediateDirectories: true)
-        let destination = VersionManagerPaths.recoveryHelperDirectory
-            .appendingPathComponent("MacPilotRecovery", isDirectory: false)
-        try? fileManager.removeItem(at: destination)
-        try? fileManager.copyItem(at: bundledHelper, to: destination)
+    private func copyRecoveryHelper(from app: URL) throws {
+        let source = app.appendingPathComponent("Contents/MacOS/MacPilotRecovery")
+        let directory = VersionManagerPaths.recoveryHelperDirectory(in: snapshotManager.rootDirectory)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let destination = directory.appendingPathComponent("MacPilotRecovery")
+        let temporary = directory.appendingPathComponent(UUID().uuidString)
+        defer { try? fileManager.removeItem(at: temporary) }
+        guard try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+              fileManager.isExecutableFile(atPath: source.path) else { throw SoftwareUpdateError.updaterHelperMissing }
+        try fileManager.copyItem(at: source, to: temporary)
+        guard fileManager.isExecutableFile(atPath: temporary.path) else { throw SoftwareUpdateError.updaterHelperMissing }
+        if fileManager.fileExists(atPath: destination.path) {
+            guard try destination.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw SoftwareUpdateError.updaterHelperMissing
+            }
+            _ = try fileManager.replaceItemAt(destination, withItemAt: temporary, options: .usingNewMetadataOnly)
+        } else {
+            try fileManager.moveItem(at: temporary, to: destination)
+        }
     }
 }
 
@@ -449,7 +468,7 @@ enum VersionSwitchStartup {
             }
         }
 
-        if let pending = pendingStore.load() {
+        if var pending = pendingStore.load() {
             // Legacy standalone requests have neither a target nor an active transaction.
             let matches = active.map {
                 $0.id == pending.transactionID && $0.restoreSnapshotID == pending.snapshotID
@@ -459,16 +478,30 @@ enum VersionSwitchStartup {
                 return nil
             }
             let manager = ConfigurationSnapshotManager(rootDirectory: rootDirectory, configDirectory: configDirectory)
-            guard let record = manager.loadSnapshots().first(where: { $0.manifest.id == pending.snapshotID }) else {
+            // If the process died between writes, undo the interrupted
+            // operation before any model reads the half-restored configuration.
+            let interrupted = pending.applying == true
+            let sourceID = interrupted ? pending.protectionID : pending.snapshotID
+            guard let sourceID, let record = manager.loadSnapshots().first(where: { $0.manifest.id == sourceID }) else {
                 rejectRestore()
                 return nil
             }
             do {
+                if !interrupted {
+                    pending.applying = true
+                    try pendingStore.save(pending)
+                }
                 try manager.restore(
                     record.manifest, applyPreferences: applyPreferences, restoreKeychain: pending.restoreKeychain
                 )
+                if interrupted {
+                    rejectRestore()
+                    DiagnosticLog.write("SoftwareUpdate", "Reverted an interrupted configuration restore")
+                    return nil
+                }
                 pendingStore.clear()
             } catch {
+                rejectRestore()
                 DiagnosticLog.write("SoftwareUpdate", "Version switch restore failed: \(error.localizedDescription)")
                 return nil
             }
