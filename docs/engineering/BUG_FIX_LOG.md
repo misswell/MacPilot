@@ -12,7 +12,11 @@
 - 端口刷新与显示助手跨会话回写 → 隔离刷新代次，关闭时取消准备并等待已开始的注销 → `LocalPortsModelTests`、`DisplayControlIntegrationTests`。
 - 远控重启沿用动态端口状态、过时连接回调、画质统计丢失、蓝牙写入堆积 → 按监听器校验归属，完整窗口采样，限制排队字节和帧数并在溢出时结束连接 → `RemoteBonjourPublisherTests`、`RemoteVideoEncoderTests`、`L2CAPStreamTransportTests`。
 
-## 2026-12-26：咖啡杯图标与系统图标比例（待随 v1.2.5-beta.18 发布）
+## 2026-12-26：菜单栏充电状态（待随 v1.2.5-beta.20 发布）
+
+电量弧无法区分充电与已充满 → 同一电源快照读取系统充电标志，外圈右上角显示闪电或对勾，暂停充电不推断为已满 → `MenuBarCoffeeTelemetryTests`、`MenuBarCoffeeIconTests`，真实插拔和充满状态待验收。
+
+## 2026-12-26：咖啡杯图标与系统图标比例（待随 v1.2.5-beta.20 发布）
 
 beta.17 的 22 pt 图标在 1× 和 2× 菜单栏中偏大 → 改为 19 pt，外圈减细，杯身收窄 5%，四点上移 0.3 pt，保持蒸汽线宽与按钮点击区域 → `MenuBarCoffeeIconTests`，更新后双屏观感待验收。
 

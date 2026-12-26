@@ -54,8 +54,113 @@ struct MenuBarCoffeeTelemetryTests {
 
         #expect(telemetry.batteryPercent == 72)
         #expect(telemetry.wifiDots == 3)
+        #expect(telemetry.chargeState == .idle)
         #expect(telemetry == MenuBarCoffeeTelemetry(batteryPercent: 72, wifiDots: 3))
         #expect(telemetry != MenuBarCoffeeTelemetry(batteryPercent: nil, wifiDots: 0))
+    }
+
+    @Test func chargeStateRequiresAnInternalBatteryOnACPower() {
+        let charging = powerSource(
+            type: kIOPSInternalBatteryType,
+            state: kIOPSACPowerValue,
+            charging: true
+        )
+        let unplugged = powerSource(
+            type: kIOPSInternalBatteryType,
+            state: kIOPSBatteryPowerValue,
+            charging: true,
+            charged: true
+        )
+        let ups = powerSource(
+            type: kIOPSUPSType,
+            state: kIOPSACPowerValue,
+            charging: true
+        )
+
+        #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: charging) == .charging)
+        #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: unplugged) == .idle)
+        #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: ups) == .idle)
+    }
+
+    @Test func chargeStateUsesPowerFlagsWithoutGuessingFromPercent() {
+        let chargingAtFull = powerSource(
+            current: 100,
+            maximum: 100,
+            state: kIOPSACPowerValue,
+            charging: true,
+            charged: false
+        )
+        let chargedAtPartial = powerSource(
+            current: 50,
+            maximum: 100,
+            state: kIOPSACPowerValue,
+            charging: false,
+            charged: true
+        )
+        let pausedAtFull = powerSource(
+            current: 100,
+            maximum: 100,
+            state: kIOPSACPowerValue,
+            charging: false,
+            charged: false
+        )
+        let bothFlags = powerSource(
+            current: 80,
+            maximum: 100,
+            state: kIOPSACPowerValue,
+            charging: true,
+            charged: true
+        )
+
+        #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: chargingAtFull) == .charging)
+        #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: chargedAtPartial) == .charged)
+        #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: pausedAtFull) == .idle)
+        #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: bothFlags) == .charging)
+    }
+
+    @Test func missingOrUnknownPowerSignalsStayIdle() {
+        #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: [:]) == .idle)
+
+        let missingState = powerSource(
+            state: nil,
+            charging: true,
+            charged: true
+        )
+        let missingFlags = powerSource(
+            state: kIOPSACPowerValue,
+            charging: nil,
+            charged: nil
+        )
+        let nonBooleanFlags: [String: Any] = [
+            kIOPSTypeKey: kIOPSInternalBatteryType,
+            kIOPSPowerSourceStateKey: kIOPSACPowerValue,
+            kIOPSIsChargingKey: "unknown",
+            kIOPSIsChargedKey: "unknown"
+        ]
+
+        #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: missingState) == .idle)
+        #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: missingFlags) == .idle)
+        #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: nonBooleanFlags) == .idle)
+    }
+
+    @Test func telemetryEqualityIncludesChargeState() {
+        let charging = MenuBarCoffeeTelemetry(
+            batteryPercent: 72,
+            wifiDots: 3,
+            chargeState: .charging
+        )
+
+        #expect(charging.chargeState == .charging)
+        #expect(charging == MenuBarCoffeeTelemetry(
+            batteryPercent: 72,
+            wifiDots: 3,
+            chargeState: .charging
+        ))
+        #expect(charging != MenuBarCoffeeTelemetry(
+            batteryPercent: 72,
+            wifiDots: 3,
+            chargeState: .charged
+        ))
     }
 
     private func battery(current: Int, maximum: Int) -> Int? {
@@ -65,5 +170,30 @@ struct MenuBarCoffeeTelemetryTests {
             kIOPSMaxCapacityKey: NSNumber(value: maximum)
         ]
         return MenuBarCoffeeTelemetry.batteryPercent(fromPowerSource: description)
+    }
+
+    private func powerSource(
+        type: String = kIOPSInternalBatteryType,
+        current: Int = 50,
+        maximum: Int = 100,
+        state: String?,
+        charging: Bool?,
+        charged: Bool? = false
+    ) -> [String: Any] {
+        var description: [String: Any] = [
+            kIOPSTypeKey: type,
+            kIOPSCurrentCapacityKey: NSNumber(value: current),
+            kIOPSMaxCapacityKey: NSNumber(value: maximum)
+        ]
+        if let state {
+            description[kIOPSPowerSourceStateKey] = state
+        }
+        if let charging {
+            description[kIOPSIsChargingKey] = NSNumber(value: charging)
+        }
+        if let charged {
+            description[kIOPSIsChargedKey] = NSNumber(value: charged)
+        }
+        return description
     }
 }

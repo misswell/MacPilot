@@ -51,7 +51,25 @@ struct MenuBarCoffeeIconTests {
         #expect(full(22, 11.65) == 255)
     }
 
-    private func render(_ percent: Int?, _ dots: Int, _ awake: Bool) throws -> (Double, Double) -> UInt8 {
+    @Test func chargeMarksDoNotReplaceSteamOrSignalAndRemainVisibleAtLowBattery() throws {
+        let idle = try render(1, 2, true)
+        let charging = try render(1, 2, true, .charging)
+        let charged = try render(100, 2, true, .charged)
+        #expect(idle(18.8, 3.5) < 100)
+        #expect(charging(18.8, 3.5) > 200)
+        #expect(charged(18.8, 3.5) == 0)
+        #expect(charged(18.1, 5.9) > 200)
+        #expect(charged(22, 11.65) > 200)
+        #expect(charging(22, 11.65) < 100)
+        for alpha in [idle, charging, charged] {
+            #expect(alpha(9.45, 6.5) > 200)
+            #expect(alpha(10.3, 20.77) > 200)
+            #expect(alpha(13.7, 20.77) < 100)
+        }
+    }
+
+    private func render(_ percent: Int?, _ dots: Int, _ awake: Bool,
+                        _ state: MenuBarCoffeeTelemetry.ChargeState = .idle) throws -> (Double, Double) -> UInt8 {
         let context = try #require(CGContext(data: nil, width: 240, height: 240, bitsPerComponent: 8,
                                             bytesPerRow: 240, space: CGColorSpaceCreateDeviceGray(),
                                             bitmapInfo: CGImageAlphaInfo.none.rawValue))
@@ -59,7 +77,7 @@ struct MenuBarCoffeeIconTests {
         context.fill(CGRect(x: 0, y: 0, width: 240, height: 240))
         context.translateBy(x: 0, y: 240)
         context.scaleBy(x: 10, y: -10)
-        let sample = MenuBarCoffeeTelemetry(batteryPercent: percent, wifiDots: dots)
+        let sample = MenuBarCoffeeTelemetry(batteryPercent: percent, wifiDots: dots, chargeState: state)
         MenuBarCoffeeIcon.cup(awake: awake, telemetry: sample).draw(in: context)
         let pixels = Array(UnsafeBufferPointer(start: try #require(context.data).assumingMemoryBound(to: UInt8.self),
                                                count: 240 * 240))

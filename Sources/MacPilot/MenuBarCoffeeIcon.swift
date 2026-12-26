@@ -59,12 +59,25 @@ enum MenuBarCoffeeIcon: Equatable, Sendable {
         c.setFillColor(gray: 0, alpha: 1)
         c.setLineCap(.round)
         c.setLineWidth(1.85)
-        func ring(_ fraction: CGFloat, alpha: CGFloat) {
-            c.setAlpha(alpha)
+        // Reserve the upper-right arc for power state, away from the steam.
+        // Measure progress along the visible arcs so the gap never hides a change.
+        let marked = telemetry.chargeState != .idle
+        func arc(start: CGFloat, length: CGFloat) {
+            guard length > 0 else { return }
             c.addArc(center: CGPoint(x: 12, y: 11.65), radius: 10,
-                     startAngle: 138 * .pi / 180, endAngle: (138 + fraction * 264) * .pi / 180,
+                     startAngle: start * .pi / 180, endAngle: (start + length) * .pi / 180,
                      clockwise: false)
             c.strokePath()
+        }
+        func ring(_ fraction: CGFloat, alpha: CGFloat) {
+            c.setAlpha(alpha)
+            if marked {
+                let length = 214 * fraction
+                arc(start: 138, length: min(length, 149))
+                arc(start: 337, length: length - 149)
+            } else {
+                arc(start: 138, length: 264 * fraction)
+            }
         }
         // A uniform mid-tone track distinguishes a desktop Mac from 0% or 100%.
         ring(1, alpha: telemetry.batteryPercent == nil ? 0.55 : 0.23)
@@ -73,6 +86,27 @@ enum MenuBarCoffeeIcon: Equatable, Sendable {
         }
 
         c.setAlpha(1)
+        switch telemetry.chargeState {
+        case .idle:
+            break
+        case .charging:
+            c.move(to: CGPoint(x: 20.1, y: 0.8))
+            c.addLine(to: CGPoint(x: 16.1, y: 4.9))
+            c.addLine(to: CGPoint(x: 18.35, y: 4.9))
+            c.addLine(to: CGPoint(x: 17.45, y: 7.85))
+            c.addLine(to: CGPoint(x: 21.45, y: 3.65))
+            c.addLine(to: CGPoint(x: 19.2, y: 3.65))
+            c.closePath()
+            c.fillPath()
+        case .charged:
+            c.setLineWidth(1.7)
+            c.setLineJoin(.round)
+            c.move(to: CGPoint(x: 16.35, y: 4.1))
+            c.addLine(to: CGPoint(x: 18.1, y: 5.95))
+            c.addLine(to: CGPoint(x: 21.35, y: 2.25))
+            c.strokePath()
+        }
+
         // Narrow the silhouette around the bowl's center, keeping the steam aligned.
         c.saveGState()
         c.translateBy(x: 11, y: 0)
