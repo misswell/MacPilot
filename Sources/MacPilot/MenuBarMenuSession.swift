@@ -1,18 +1,37 @@
 import AppKit
+import SwiftUI
 
 /// A popup owns a fixed AppKit tree. SwiftUI may keep updating the source
 /// hosting menu, but cannot replace a submenu the user is currently selecting.
 @MainActor
 final class MenuBarMenuSession {
     let menu: NSMenu
-    private let source: NSMenu
+    private let source: NSMenu?
     private var actions: [ActionRelay] = []
+
+    // Only one-shot sources created here may be detached. A caller-owned
+    // NSMenu (including the legacy live menu) must remain untouched.
+    private struct SnapshotContent: View {
+        let commands: AnyView
+        var body: some View { commands }
+    }
+
+    @available(macOS 14.4, *)
+    static func hostingSource(_ commands: some View) -> NSMenu {
+        NSHostingMenu(rootView: SnapshotContent(commands: AnyView(commands)))
+    }
 
     /// Builds the snapshot in a new menu, or fills `destination` when the
     /// status item already owns the menu AppKit will display. Filling in place
     /// lets the final rows exist before AppKit sizes and places the popup.
     init(source: NSMenu, installingInto destination: NSMenu? = nil) {
-        self.source = source
+        // A one-shot hosting tree would keep processing model changes behind
+        // the fixed popup. Its action senders and targets live in the relays.
+        if #available(macOS 14.4, *), source is NSHostingMenu<SnapshotContent> {
+            self.source = nil
+        } else {
+            self.source = source
+        }
         var actions: [ActionRelay] = []
         let menu = destination ?? NSMenu(title: source.title)
         Self.fill(menu, from: source, actions: &actions)

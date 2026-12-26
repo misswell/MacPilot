@@ -17,21 +17,29 @@ final class ProcessIconStore: ObservableObject {
     func image(for path: String) -> NSImage? { images[path] }
 
     func request(paths: [String]) {
-        let wanted = Set(paths.prefix(100))
+        var wanted = Set<String>()
+        let unique = paths.prefix(100).filter { wanted.insert($0).inserted }
         if !Set(images.keys).isSubset(of: wanted) {
             images = images.filter { wanted.contains($0.key) }
         }
-        queuedPaths = paths.prefix(100).filter { images[$0] == nil }
-        guard loadTask == nil else { return }
+        queuedPaths = unique.filter { images[$0] == nil }
+        guard !queuedPaths.isEmpty, loadTask == nil else { return }
         let currentGeneration = generation
         loadTask = Task { [weak self] in
             while let self, self.generation == currentGeneration,
                   !Task.isCancelled, !self.queuedPaths.isEmpty {
-                let path = self.queuedPaths.removeFirst()
+                // Every visible row observes this store. Decode serially and
+                // publish a small batch instead of invalidating all rows per icon.
+                let batch = Array(self.queuedPaths.prefix(8))
                 let worker = Task.detached(priority: .utility) {
-                    DockGroupIconThumbnail.pngData(
-                        forFileAt: URL(fileURLWithPath: path), pointSize: 26
-                    )
+                    var results: [String: Data] = [:]
+                    for path in batch {
+                        guard !Task.isCancelled else { break }
+                        results[path] = DockGroupIconThumbnail.pngData(
+                            forFileAt: URL(fileURLWithPath: path), pointSize: 26
+                        )
+                    }
+                    return results
                 }
                 let data = await withTaskCancellationHandler {
                     await worker.value
@@ -39,9 +47,15 @@ final class ProcessIconStore: ObservableObject {
                     worker.cancel()
                 }
                 guard self.generation == currentGeneration, !Task.isCancelled else { return }
-                if let data, let image = NSImage(data: data) {
-                    self.images[path] = image
+                // A newer sample may have replaced the queue while we waited.
+                // Consume only paths that are still requested, including misses.
+                var loaded: [String: NSImage] = [:]
+                self.queuedPaths.removeAll { path in
+                    guard batch.contains(path) else { return false }
+                    if let bytes = data[path] { loaded[path] = NSImage(data: bytes) }
+                    return true
                 }
+                if !loaded.isEmpty { self.images.merge(loaded) { _, new in new } }
             }
             if let self, self.generation == currentGeneration { self.loadTask = nil }
         }

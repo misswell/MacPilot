@@ -146,7 +146,7 @@ final class MacPilotAppServices: ObservableObject {
                 if model.isFeatureEnabled(.localPorts) {
                     model.localPorts.refreshForMenu(allowsRefresh: true)
                 }
-                return NSHostingMenu(rootView: MenuBarView.mainMenu(model: model, context: context,
+                return MenuBarMenuSession.hostingSource(MenuBarView.mainMenu(model: model, context: context,
                     showMainWindow: {
                         opener.requestOpen()
                     }).environmentObject(model))
@@ -4859,6 +4859,34 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
     }
 }
 
+/// The native list can paint the selection before the detail builds its
+/// controls. Only the latest destination survives a burst of key repeats.
+@MainActor @Observable
+final class SidebarNavigation {
+    private(set) var selection: MainSection = .home
+    private(set) var detail: MainSection = .home
+    private var scheduled = false
+
+    func select(_ section: MainSection,
+                schedule: (@escaping @MainActor () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) }) {
+        guard section != selection else { return }
+        selection = section
+        guard !scheduled else { return }
+        scheduled = true
+        schedule { [weak self] in
+            guard let self else { return }
+            scheduled = false
+            if detail != selection { detail = selection }
+        }
+    }
+
+    // Deep links, restoration and disabled features must take effect immediately.
+    func show(_ section: MainSection) {
+        selection = section
+        detail = section
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject private var model: MacPilotModel
     @State private var showingAdd = false
@@ -4866,17 +4894,13 @@ struct ContentView: View {
     @State private var showingLaunchAdd = false
     @State private var editingLaunchRule: LaunchRule?
     @State private var isDropTarget = false
-    @State private var section: MainSection = .home
+    @State private var navigation = SidebarNavigation()
 
     var body: some View {
         NavigationSplitView {
-            Sidebar(section: $section, enabledSections: model.enabledSections, language: model.language)
+            SidebarNavigationView(navigation: navigation, enabledSections: model.enabledSections, language: model.language)
         } detail: {
-            VStack(alignment: .leading, spacing: 0) {
-                sectionContent
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .windowBackgroundColor))
+            SidebarDetail(navigation: navigation, content: sectionContent)
         }
         .navigationSplitViewStyle(.prominentDetail)
         .sheet(isPresented: $showingAdd) { RuleEditor(rule: nil).environmentObject(model) }
@@ -4916,24 +4940,23 @@ struct ContentView: View {
         .onDrop(of: [.fileURL], isTargeted: $isDropTarget, perform: acceptDrop)
         .onChange(of: model.requestedSection) { _, newValue in
             if let s = newValue {
-                section = model.isSectionAvailable(s) ? s : .home
+                navigation.show(model.isSectionAvailable(s) ? s : .home)
                 model.requestedSection = nil
             }
         }
         .onChange(of: model.enabledSections) { _, _ in
-            if !model.isSectionAvailable(section) {
-                section = .home
+            if !model.isSectionAvailable(navigation.selection) {
+                navigation.show(.home)
+            } else if !model.isSectionAvailable(navigation.detail) {
+                navigation.show(navigation.selection)
             }
         }
         .onAppear {
-            section = model.isSectionAvailable(model.lastMainSection) ? model.lastMainSection : .home
+            navigation.show(model.isSectionAvailable(model.lastMainSection) ? model.lastMainSection : .home)
             if let s = model.requestedSection {
-                section = model.isSectionAvailable(s) ? s : .home
+                navigation.show(model.isSectionAvailable(s) ? s : .home)
                 model.requestedSection = nil
             }
-        }
-        .onChange(of: section) { _, newValue in
-            model.lastMainSection = newValue
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             // Approving the background power service happens in System Settings,
@@ -4953,7 +4976,7 @@ struct ContentView: View {
     }
 
     @ViewBuilder
-    private var sectionContent: some View {
+    private func sectionContent(_ section: MainSection) -> some View {
         switch section {
         case .home:
             HomeView(awake: model.awake, windowSwitcher: model.windowSwitcher)
@@ -5114,8 +5137,42 @@ private struct SidebarLabelStyle: LabelStyle {
     }
 }
 
+// Keep detail changes local to the column. The window, its sheets and the
+// sidebar do not need to be reconciled when the selected page is mounted.
+private struct SidebarDetail<Content: View>: View {
+    @EnvironmentObject private var model: MacPilotModel
+    let navigation: SidebarNavigation
+    let content: (MainSection) -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            content(navigation.detail)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onChange(of: navigation.detail) { _, section in
+            model.lastMainSection = section
+        }
+    }
+}
+
 // The list only depends on navigation state. Background model publications
 // (for example rule deadlines) must not invalidate every row.
+// Constructing a Binding reads its current value. Keep that dependency
+// here so a highlight never rebuilds the outgoing detail's list of rules.
+private struct SidebarNavigationView: View {
+    let navigation: SidebarNavigation
+    let enabledSections: Set<MainSection>
+    let language: AppLanguage
+
+    var body: some View {
+        Sidebar(
+            section: Binding(get: { navigation.selection }, set: { navigation.select($0) }),
+            enabledSections: enabledSections, language: language
+        )
+    }
+}
+
 struct Sidebar: View {
     @Binding var section: MainSection
     let enabledSections: Set<MainSection>

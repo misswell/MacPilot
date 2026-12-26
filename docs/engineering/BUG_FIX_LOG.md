@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-26：侧栏反馈、监控列表和菜单跟踪（待 Beta 发布）
+
+侧栏高亮等重页面布局，菜单跟踪时隐藏的命令树仍响应刷新 → 单独提交选中态并合并连续改选，原生快照只释放一次性源菜单，保留动作目标到关闭后派发完毕，监控图标去重、分批发布且不回填过期路径 → `ProcessIconStoreTests`、`FeatureSelectionTests`、`MenuBarMenuSessionTests`、`MenuBarOwnedMenuTests`。
+
 ## 2026-12-26：保持唤醒设置与菜单栏时长同步（待 Beta 发布）
 
 设置页仅列出到 4 小时，较长预设回显为自定义 → 会话设置、方案编辑与菜单栏共用小时档位，按原分钟数保存，指定日期优先，自定义输入不中断 → `AwakeProfileOptionParityTests`、`AwakeTests`，实机长时运行待验收。

@@ -6,6 +6,25 @@ import Testing
 
 @MainActor
 struct MenuBarMenuSessionTests {
+    @Test func snapshotDetachesLiveCommandsButStillDispatchesNestedActions() throws {
+        guard #available(macOS 14.4, *) else { return }
+        let state = LiveHostingMenuState()
+        weak var source: NSMenu?
+        let session = autoreleasepool {
+            let menu = MenuBarMenuSession.hostingSource(LiveMenuProbe(state: state))
+            source = menu
+            return MenuBarMenuSession(source: menu)
+        }
+        state.titles = ["Updated"]
+        #expect(source == nil)
+        let item = try #require(findItem(titled: "Action", in: session.menu))
+        let action = try #require(item.action)
+        withExtendedLifetime(session) {
+            #expect(NSApplication.shared.sendAction(action, to: item.target, from: item))
+            #expect(state.actionCount == 1)
+        }
+    }
+
     @Test func sessionKeepsSubmenuIdentityAndRowsWhenSourceMenuRefreshes() throws {
         let sourceMenu = makeMenu(
             screenTitle: "Current Screen",
