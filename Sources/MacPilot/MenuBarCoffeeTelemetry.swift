@@ -56,10 +56,11 @@ struct MenuBarCoffeeTelemetry: Equatable, Sendable {
               description[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue else {
             return .idle
         }
-        if boolValue(description[kIOPSIsChargingKey]) == true {
+        let charging = boolValue(description[kIOPSIsChargingKey])
+        if charging == true {
             return .charging
         }
-        if boolValue(description[kIOPSIsChargedKey]) == true {
+        if charging == false, boolValue(description[kIOPSIsChargedKey]) == true {
             return .charged
         }
         return .idle

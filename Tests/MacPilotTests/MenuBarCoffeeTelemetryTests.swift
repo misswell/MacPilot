@@ -131,6 +131,11 @@ struct MenuBarCoffeeTelemetryTests {
             charging: nil,
             charged: nil
         )
+        let missingChargingFlag = powerSource(
+            state: kIOPSACPowerValue,
+            charging: nil,
+            charged: true
+        )
         let nonBooleanFlags: [String: Any] = [
             kIOPSTypeKey: kIOPSInternalBatteryType,
             kIOPSPowerSourceStateKey: kIOPSACPowerValue,
@@ -140,6 +145,7 @@ struct MenuBarCoffeeTelemetryTests {
 
         #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: missingState) == .idle)
         #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: missingFlags) == .idle)
+        #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: missingChargingFlag) == .idle)
         #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: nonBooleanFlags) == .idle)
     }
 
