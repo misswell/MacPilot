@@ -658,6 +658,38 @@
             { "sha": "61381d4", "date": "2026-10-28", "subject": "badge 默认关闭（同族防复发簇）" },
             { "sha": "f745b3f", "date": "2026-10-28", "subject": "降低后台菜单 CPU（同族防复发簇）" }
           ]
+        },
+        {
+          "id": "menu-005-per-app-spacing",
+          "module": "menu-bar-lifecycle",
+          "title": "菜单栏间距按实际位置展示且仅修改目标应用的本机偏好",
+          "status": "confirmed-potential",
+          "risk_level": "high",
+          "affected_paths": [
+            "Sources/MacPilot/MenuBarSpacing/**",
+            "Tests/MacPilotTests/MenuBarSpacing*Tests.swift"
+          ],
+          "invariants": [
+            "按主屏位置排列，保留同应用多个图标，重复观测不重复展示。",
+            "按应用调整 1 pt，不写全局偏好或选中留白，不强退应用。",
+            "单独及全部恢复覆盖离线应用，保留原始值、缺省状态及后续外部修改。"
+          ],
+          "test_filters": [
+            "MenuBarSpacingTests",
+            "MenuBarSpacingRegistrationTests",
+            "FeatureSelectionTests",
+            "ConfigurationSchemaContractTests",
+            "MenuBarOwnedMenuTests",
+            "AppPresenceTests",
+            "MenuBarDisplayControllerTests",
+            "MenuBarMenuSessionTests",
+            "MainWindowOpenerTests"
+          ],
+          "extra_test_commands": [],
+          "manual_checks": [
+            "拖动重排后刷新，重开目标应用验证占宽和恢复。检查折叠、权限和多显示器场景。"
+          ],
+          "evidence_commits": []
         }
       ]
     },

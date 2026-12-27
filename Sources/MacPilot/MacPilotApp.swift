@@ -2493,6 +2493,7 @@ enum AppText {
             versionManagerChinese,
             quickSearchChinese,
             displayControlChinese,
+            menuBarSpacingChinese,
             imageViewerChinese
         ]
     }
@@ -2510,6 +2511,7 @@ enum AppText {
             versionManagerEnglish,
             quickSearchEnglish,
             displayControlEnglish,
+            menuBarSpacingEnglish,
             imageViewerEnglish
         ]
     }
@@ -5046,7 +5048,7 @@ extension MacPilotModel {
             quickSearch.setEnabled(true)
         case .displayControl:
             displayControl.setEnabled(true)
-        case .home, .exit, .launch, .compression, .rightClick, .memoryMonitor, .cpuMonitor, .localPorts, .imageViewer, .settings:
+        case .home, .exit, .launch, .compression, .rightClick, .memoryMonitor, .cpuMonitor, .localPorts, .imageViewer, .menuBarSpacing, .settings:
             break
         }
     }
@@ -5093,14 +5095,14 @@ extension MacPilotModel {
         case .imageViewer:
             imageViewer.keepRuntimeWhenIdle()
             featureLifecycle.start(imageViewer.identifier)
-        case .memoryMonitor, .cpuMonitor, .localPorts:
+        case .memoryMonitor, .cpuMonitor, .localPorts, .menuBarSpacing:
             break
         }
     }
 
     private func deactivateFeatureRuntime(_ section: MainSection) {
         switch section {
-        case .home, .settings:
+        case .home, .settings, .menuBarSpacing:
             break
         case .exit:
             featureLifecycle.stop(exitFeature.identifier)
@@ -5156,7 +5158,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
     case home
     case exit, launch, awake, ble, remoteControl, inputSources, compression, capture, screenRecording
     case pictureInPicture, windowSwitcher, smoothScrolling, clipboard, rightClick
-    case dockGroups, memoryMonitor, cpuMonitor, localPorts, quickSearch, displayControl, imageViewer, settings
+    case dockGroups, memoryMonitor, cpuMonitor, localPorts, quickSearch, displayControl, imageViewer, menuBarSpacing, settings
 
     var id: Self { self }
 
@@ -5181,6 +5183,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
         case .memoryMonitor: "memoryMonitor"
         case .cpuMonitor: "cpuMonitor"
         case .localPorts: "localPorts"
+        case .menuBarSpacing: "menuBarSpacing"
         case .quickSearch: "quickSearch"
         case .displayControl: "displayControl"
         case .imageViewer: "imageViewer"
@@ -5209,6 +5212,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
         case .memoryMonitor: "memorychip"
         case .cpuMonitor: "cpu"
         case .localPorts: "network"
+        case .menuBarSpacing: "arrow.left.and.right.square"
         case .quickSearch: "magnifyingglass.circle"
         case .displayControl: "display.2"
         case .imageViewer: "photo.on.rectangle.angled"
@@ -5227,7 +5231,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
     static let utilitySections: [MainSection] = [
         .compression, .capture, .screenRecording, .pictureInPicture,
         .windowSwitcher, .smoothScrolling, .clipboard, .rightClick,
-        .memoryMonitor, .cpuMonitor, .localPorts, .dockGroups, .quickSearch, .displayControl, .imageViewer
+        .memoryMonitor, .cpuMonitor, .localPorts, .dockGroups, .menuBarSpacing, .quickSearch, .displayControl, .imageViewer
     ]
 
     static var featureSections: [MainSection] {
@@ -5235,7 +5239,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
     }
 
     static var legacyEnabledFeatures: [String] {
-        featureSections.filter { $0 != .displayControl && $0 != .imageViewer }.map(\.rawValue)
+        featureSections.filter { $0 != .displayControl && $0 != .imageViewer && $0 != .menuBarSpacing }.map(\.rawValue)
     }
 
     var featureDescriptionKey: String {
@@ -5259,6 +5263,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
         case .memoryMonitor: "memoryMonitorSubtitle"
         case .cpuMonitor: "cpuMonitorSubtitle"
         case .localPorts: "localPortsSubtitle"
+        case .menuBarSpacing: "menuBarSpacingSubtitle"
         case .quickSearch: "quickSearchSubtitle"
         case .displayControl: "displayControlSubtitle"
         case .imageViewer: "imageViewerSubtitle"
@@ -5432,6 +5437,8 @@ struct ContentView: View {
             CPUMonitorView(monitor: model.cpuMonitor, lifecycle: model.featureLifecycle, language: model.language)
         case .localPorts:
             LocalPortsView(model: model.localPorts)
+        case .menuBarSpacing:
+            MenuBarSpacingView()
         case .quickSearch:
             QuickSearchSettingsView(quickSearch: model.quickSearch)
         case .displayControl:

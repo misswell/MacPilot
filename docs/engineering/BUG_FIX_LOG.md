@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-27 菜单栏间距（待多显示器和第三方应用验收）
+
+- 全局间距会连带其他应用，按钮宽度也可能小于实际占宽 → 按屏幕位置排序，按应用调整本机留白，保留首次修改前的值并支持离线恢复 → `menu-005`、`MenuBarSpacingTests`、`MenuBarSpacingRegistrationTests`。
+
 ## 2026-12-27 录屏三阶段回归（待实机验收）
 
 - 异步取消、目标失效和退出可能错录或丢片，混音和裁剪可能漏音、覆盖文件 → 固定目标和声源，等待唯一一次收尾，校验成品并防止覆盖，历史与预览独立 → `shot-006`、`RecordingWorkflowTests`、`RecordingDeliveryTests`、`RecordingMediaRegressionTests`、[实机清单](acceptance/recording-workflow-2026-12-27.md)。

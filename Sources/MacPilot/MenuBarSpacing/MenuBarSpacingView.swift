@@ -1,0 +1,229 @@
+import SwiftUI
+
+struct MenuBarSpacingView: View {
+    @EnvironmentObject private var model: MacPilotModel
+    @StateObject private var store = MenuBarSpacingStore()
+    @State private var items: [MenuBarSpacingItem] = []
+    @State private var values: [String: Int] = [:]
+    @State private var icons: [pid_t: NSImage] = [:]
+    @State private var refreshID = 0
+    @State private var scanning = true
+    @State private var permissionNeeded = false
+    @State private var notice: String?
+
+    private var offline: [String] {
+        let visible = Set(items.map(\.bundleID))
+        return store.records.keys.filter { !visible.contains($0) }.sorted()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(model.t("menuBarSpacing")).font(.system(size: 30, weight: .bold))
+                Text(model.t("spacingInstructions")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 12) {
+                    Text(model.t("spacingOrder")).font(.headline)
+                    if scanning { ProgressView().controlSize(.small) }
+                    Spacer()
+                    Button(model.t("refresh"), systemImage: "arrow.clockwise") { refreshID += 1 }
+                        .disabled(scanning)
+                    Button(model.t("spacingRestoreAll")) {
+                        let failures = store.restoreAll()
+                        notice = failures.isEmpty ? nil : model.t("spacingIncomplete", failures.joined(separator: ", "))
+                        readValues()
+                    }
+                    .disabled(store.records.isEmpty)
+                }
+                .padding(.top, 12)
+                if permissionNeeded {
+                    InlineWarningBox {
+                        HStack {
+                            Text(model.t("spacingPermission"))
+                            Spacer()
+                            Button(model.t("openAccessibilitySettings")) { model.openAccessibilitySettings() }
+                        }
+                    }
+                }
+                if !store.canEdit {
+                    InlineWarningBox { Text(model.t("spacingRecovery")) }
+                } else if let notice {
+                    InlineWarningBox { Text(notice) }
+                }
+            }
+            .padding(.horizontal, 36)
+            .padding(.top, 34)
+            .padding(.bottom, 22)
+
+            List {
+                if items.isEmpty && !scanning && !permissionNeeded {
+                    Text(model.t("spacingEmpty")).foregroundStyle(.secondary)
+                }
+                ForEach(items.filter { !$0.collapsed }) { item in
+                    itemRow(item)
+                }
+                if items.contains(where: \.collapsed) {
+                    Section(model.t("spacingCollapsed")) {
+                        ForEach(items.filter(\.collapsed)) { item in
+                            itemRow(item)
+                        }
+                    }
+                }
+                if !offline.isEmpty {
+                    Section(model.t("spacingOffline")) {
+                        ForEach(offline, id: \.self) { id in
+                            if let record = store.records[id] {
+                                row(id: id, name: record.name, icon: nil, linked: 0, currentWidth: nil)
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.inset(alternatesRowBackgrounds: false))
+            .padding(.horizontal, 22)
+            .padding(.bottom, 20)
+        }
+        .task(id: refreshID) {
+            scanning = true
+            // Coalesce launch/activation bursts and let the new item settle.
+            if refreshID > 0 { try? await Task.sleep(for: .milliseconds(350)) }
+            guard !Task.isCancelled else { return }
+            let result = await MenuBarSpacingScanner.scan()
+            guard !Task.isCancelled else { return }
+            permissionNeeded = result == nil
+            items = result ?? []
+            icons = [:]
+            for pid in Set(items.map(\.pid)) {
+                icons[pid] = NSRunningApplication(processIdentifier: pid)?.icon
+            }
+            readValues()
+            scanning = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshID += 1
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)
+            .merge(with: NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification))) { _ in
+            refreshID += 1
+        }
+    }
+
+    private func itemRow(_ item: MenuBarSpacingItem) -> some View {
+        let linked = items.filter { $0.bundleID == item.bundleID }.count
+        return row(id: item.bundleID, name: item.name, icon: icons[item.pid], linked: linked,
+                   currentWidth: item.hosted ? item.frame.width : nil)
+    }
+
+    private func row(id: String, name: String, icon: NSImage?, linked: Int, currentWidth: CGFloat?) -> some View {
+        let visible = linked > 0
+        return HStack(spacing: 12) {
+            Group {
+                if let icon {
+                    Image(nsImage: icon).resizable().scaledToFit()
+                } else {
+                    Image(systemName: "menubar.rectangle").font(.title2).foregroundStyle(.secondary)
+                }
+            }.frame(width: 28, height: 28)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name.isEmpty ? model.t("spacingUnknown") : name).lineLimit(1).help(id)
+                if visible && linked > 1 && values[id] != nil {
+                    Text(model.t("spacingLinked", linked)).font(.caption).foregroundStyle(.secondary)
+                } else if !visible {
+                    Text(id).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer()
+            if let currentWidth {
+                Text(model.t("spacingCurrent", Double(currentWidth)))
+                    .monospacedDigit().foregroundStyle(.secondary).fixedSize()
+            }
+            if visible, let spacing = values[id] {
+                Text(model.t("spacingPadding")).foregroundStyle(.secondary)
+                Text("\(spacing) pt").monospacedDigit().frame(minWidth: 44, alignment: .trailing)
+                Stepper(model.t("spacingPadding"), value: Binding(
+                    get: { values[id] ?? spacing },
+                    set: { value in
+                        update(id) { try store.change(id, name: name, to: value) }
+                    }
+                ), in: MenuBarSpacingStore.range, step: 1)
+                .labelsHidden()
+                .accessibilityLabel("\(name) \(model.t("spacingPadding"))")
+                .accessibilityValue("\(spacing) pt")
+                .disabled(!store.canEdit)
+            } else if visible {
+                Text(model.t("spacingReadOnly")).foregroundStyle(.secondary)
+            }
+            Button(model.t("spacingRestore")) { update(id) { try store.restore(id) } }
+                .fixedSize()
+                .disabled(store.records[id] == nil)
+                .help(model.t("spacingRestoreHelp"))
+        }
+        .listRowInsets(EdgeInsets(top: 7, leading: 14, bottom: 7, trailing: 14))
+    }
+
+    private func update(_ id: String, action: () throws -> Void) {
+        do {
+            try action()
+            notice = nil
+        } catch MenuBarSpacingError.externalChange {
+            notice = model.t("spacingConflict")
+        } catch {
+            notice = model.t("spacingWriteFailed")
+        }
+        values[id] = try? store.value(for: id)
+    }
+
+    private func readValues() {
+        values = [:]
+        for id in Set(items.filter(\.editable).map(\.bundleID)) {
+            values[id] = try? store.value(for: id)
+        }
+    }
+}
+
+extension AppText {
+    static let menuBarSpacingChinese = [
+        "menuBarSpacing": "菜单栏间距",
+        "menuBarSpacingSubtitle": "按应用调整菜单栏图标占用的宽度。",
+        "spacingInstructions": "左右留白总量每调 1 pt，图标占宽随之变化 1 pt。重开对应应用后生效，部分应用可能不支持。关闭此功能会保留调整。",
+        "spacingOrder": "主屏幕 · 从左到右",
+        "spacingRestoreAll": "全部恢复默认",
+        "spacingRestore": "恢复默认",
+        "spacingRestoreHelp": "恢复首次调整前的设置。原来没有单独设置时，跟随系统。",
+        "spacingPermission": "需要辅助功能权限来读取图标顺序。仍可恢复已保存的调整。",
+        "spacingReadOnly": "只读",
+        "spacingEmpty": "未读到可见图标。请展开菜单栏并刷新。",
+        "spacingUnknown": "未知项目",
+        "spacingCollapsed": "折叠项目 · 展开后刷新可查看顺序",
+        "spacingOffline": "已调整 · 当前未显示",
+        "spacingLinked": "%d 个图标联动",
+        "spacingPadding": "留白",
+        "spacingCurrent": "当前占宽 %g pt",
+        "spacingConflict": "此应用的设置已在别处修改，已保留外部设置。",
+        "spacingRecovery": "无法读取原始设置记录。为保护已有调整，暂时停用修改。",
+        "spacingWriteFailed": "未能确认设置已保存。请刷新后重试。",
+        "spacingIncomplete": "以下应用的设置已被其他工具修改或暂时无法恢复，已保留现值。%@"
+    ]
+
+    static let menuBarSpacingEnglish = [
+        "menuBarSpacing": "Menu Bar Spacing",
+        "menuBarSpacingSubtitle": "Adjust the width of menu bar icons by app.",
+        "spacingInstructions": "Each 1 pt of total horizontal padding changes the icon’s width by 1 pt. Reopen the app to apply. Some apps may ignore this setting. Changes stay in place when this feature is off.",
+        "spacingOrder": "Main display · Left to right",
+        "spacingRestoreAll": "Restore All Defaults",
+        "spacingRestore": "Reset",
+        "spacingRestoreHelp": "Restore the original app setting, or follow the system if there was none.",
+        "spacingPermission": "Allow Accessibility access to read icon order. You can still restore saved changes.",
+        "spacingReadOnly": "Read-only",
+        "spacingEmpty": "No icons detected. Reveal the menu bar and refresh.",
+        "spacingUnknown": "Unknown item",
+        "spacingCollapsed": "Collapsed items · Expand and refresh to see their order",
+        "spacingOffline": "Adjusted but currently hidden",
+        "spacingLinked": "%d linked icons",
+        "spacingPadding": "Padding",
+        "spacingCurrent": "Width %g pt",
+        "spacingConflict": "This app’s setting changed elsewhere. The external value was preserved.",
+        "spacingRecovery": "The original settings could not be read. Editing is disabled to protect your changes.",
+        "spacingWriteFailed": "Could not verify the saved setting. Refresh and try again.",
+        "spacingIncomplete": "These apps were changed elsewhere or could not be restored. Their current settings were kept. %@"
+    ]
+}
