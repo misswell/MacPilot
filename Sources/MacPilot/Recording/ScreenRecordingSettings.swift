@@ -232,7 +232,7 @@ enum ScreenRecordingHotKeyPurpose: String, CaseIterable, Codable, Identifiable, 
 /// The recording region chosen before the ScreenCaptureKit stream starts.
 /// Snapzy opens the area selector by default, while keeping fullscreen and
 /// application-window capture available as explicit modes. `audio` records
-/// system audio (plus an optional microphone track) without video.
+/// the selected audio sources without video.
 enum ScreenRecordingCaptureMode: String, CaseIterable, Codable, Identifiable, Sendable {
     case area
     case fullscreen
@@ -305,6 +305,7 @@ struct ScreenRecordingSettings: Codable, Equatable, Sendable {
     var excludeSelf: Bool
     var preventSleep: Bool
     var showPreviewAfterRecord: Bool
+    var keepRecordingHistory: Bool
     var showRecordingController: Bool
     /// 浮光-style ready-to-record bar: let the user toggle audio and framing
     /// after the selection instead of starting immediately.
@@ -325,7 +326,7 @@ struct ScreenRecordingSettings: Codable, Equatable, Sendable {
         case background, customBackgroundHex, videoQuality
         case countdownSeconds, autoStopMinutes, remuxAudio, microphoneDeviceName
         case audioDuckingLevel, highlightMouse, hideDesktopFiles, hideControlCenter
-        case includeMenuBar, excludeSelf, preventSleep, showPreviewAfterRecord
+        case includeMenuBar, excludeSelf, preventSleep, showPreviewAfterRecord, keepRecordingHistory
         case showRecordingController, showsPrepareBar, presenterOverlaySafeDelay, blocklist, hotkeys
         case gifFramesPerSecond, gifMaximumWidth
     }
@@ -363,6 +364,7 @@ struct ScreenRecordingSettings: Codable, Equatable, Sendable {
         excludeSelf: Bool = true,
         preventSleep: Bool = true,
         showPreviewAfterRecord: Bool = true,
+        keepRecordingHistory: Bool = true,
         showRecordingController: Bool = true,
         showsPrepareBar: Bool = true,
         presenterOverlaySafeDelay: Int = 1,
@@ -393,10 +395,10 @@ struct ScreenRecordingSettings: Codable, Equatable, Sendable {
         self.audioFormat = audioFormat
         self.audioQuality = audioQuality
         self.withAlpha = withAlpha
-        self.recordHDR = recordHDR
+        self.recordHDR = recordHDR && !withAlpha
         self.highRes = highRes
         self.pixelFormat = pixelFormat
-        self.background = background
+        self.background = background == .clear && self.recordHDR ? .wallpaper : background
         self.customBackgroundHex = customBackgroundHex
         self.videoQuality = videoQuality
         self.countdownSeconds = min(99, max(0, countdownSeconds))
@@ -411,6 +413,7 @@ struct ScreenRecordingSettings: Codable, Equatable, Sendable {
         self.excludeSelf = excludeSelf
         self.preventSleep = preventSleep
         self.showPreviewAfterRecord = showPreviewAfterRecord
+        self.keepRecordingHistory = keepRecordingHistory
         self.showRecordingController = showRecordingController
         self.showsPrepareBar = showsPrepareBar
         self.presenterOverlaySafeDelay = min(99, max(0, presenterOverlaySafeDelay))
@@ -466,6 +469,7 @@ struct ScreenRecordingSettings: Codable, Equatable, Sendable {
             excludeSelf: try container.decodeIfPresent(Bool.self, forKey: .excludeSelf) ?? true,
             preventSleep: try container.decodeIfPresent(Bool.self, forKey: .preventSleep) ?? true,
             showPreviewAfterRecord: try container.decodeIfPresent(Bool.self, forKey: .showPreviewAfterRecord) ?? true,
+            keepRecordingHistory: option(.keepRecordingHistory, default: true),
             showRecordingController: try container.decodeIfPresent(Bool.self, forKey: .showRecordingController) ?? true,
             showsPrepareBar: try container.decodeIfPresent(Bool.self, forKey: .showsPrepareBar) ?? true,
             presenterOverlaySafeDelay: try container.decodeIfPresent(Int.self, forKey: .presenterOverlaySafeDelay) ?? 1,
@@ -481,7 +485,7 @@ struct ScreenRecordingSettings: Codable, Equatable, Sendable {
     /// Recording with an alpha channel forces the HEVC encoder and a MOV
     /// container regardless of the configured encoder and format.
     var effectiveEncoder: ScreenRecordingVideoEncoder {
-        withAlpha ? .hevc : encoder
+        withAlpha || recordHDR ? .hevc : encoder
     }
 
     var effectiveFormat: ScreenRecordingFormat {
@@ -489,3 +493,17 @@ struct ScreenRecordingSettings: Codable, Equatable, Sendable {
     }
 }
 
+
+extension ScreenRecordingSettings {
+    // CAF can carry one FLAC stream. Keep the work file lossless and
+    // multi-track until both inputs can be mixed to the requested CAF.
+    var needsLosslessMix: Bool {
+        captureMode == .audio && audioFormat == .flac && capturesMicrophone && capturesSystemAudio
+    }
+    var recordingWorkType: AVFileType {
+        captureMode == .audio ? (needsLosslessMix ? .mov : audioFormat.fileType) : effectiveFormat.fileType
+    }
+    var recordingTrackFormat: ScreenRecordingAudioFormat {
+        captureMode == .audio ? (needsLosslessMix ? .alac : audioFormat) : .aac
+    }
+}

@@ -614,9 +614,11 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
         if selectionMode == .recording {
             switch action {
             case .recordingAspectLandscape:
+                guard recordingSelectionConfiguration?.windowOnly != true else { return }
                 reframeRecordingSelection(to: 16.0 / 9.0)
                 return
             case .recordingAspectPortrait:
+                guard recordingSelectionConfiguration?.windowOnly != true else { return }
                 reframeRecordingSelection(to: 9.0 / 16.0)
                 return
             default:
@@ -669,6 +671,9 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
     }
 
     func areaSelectionWindow(_ window: AreaSelectionWindow, didChangeSelectionRect rect: CGRect) {
+        if selectionMode == .recording, recordingSelectionConfiguration?.windowOnly == true {
+            return
+        }
         guard selectedWindow === window,
               let updated = result(for: .rect(rect), in: window) else { return }
         selectedResult = updated
@@ -1141,7 +1146,9 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
             // Enter follows the visible primary action: plain selections copy,
             // inline annotation matches the checkmark, scrolling starts stitching.
             let action: AreaSelectionAction
-            if hasInlineAnnotationSession {
+            if selectionMode == .recording {
+                action = .recordingStart
+            } else if hasInlineAnnotationSession {
                 action = .capture
             } else if selectionMode == .scrollingCapture {
                 action = .scrollingCapture

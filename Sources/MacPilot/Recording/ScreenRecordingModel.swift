@@ -29,6 +29,9 @@ enum ScreenRecordingError: Error, Equatable, Sendable {
     case microphonePermissionRequired
     case cameraPermissionRequired
     case noDisplayFound
+    case targetUnavailable
+    case targetExcluded
+    case invalidRegion
     case alreadyRecording
     case notRecording
     case writerCreationFailed
@@ -43,6 +46,9 @@ enum ScreenRecordingError: Error, Equatable, Sendable {
         case .microphonePermissionRequired: return "scRecordingMicPermissionRequired"
         case .cameraPermissionRequired: return "scRecordingCameraPermissionRequired"
         case .noDisplayFound: return "scRecordingNoDisplay"
+        case .targetUnavailable: return "recTargetUnavailable"
+        case .targetExcluded: return "recTargetExcluded"
+        case .invalidRegion: return "recInvalidRegion"
         case .alreadyRecording: return "scRecordingAlreadyRunning"
         case .notRecording: return "scRecordingNotRunning"
         case .writerCreationFailed: return "scRecordingWriterFailed"
@@ -56,6 +62,26 @@ enum ScreenRecordingError: Error, Equatable, Sendable {
 }
 
 enum ScreenRecordingOutput {
+    static func prepareFolder(for settings: ScreenRecordingSettings) throws -> URL {
+        let directory = folder(for: settings)
+        let manager = FileManager.default
+        if settings.outputFolder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        // Never recreate an offline custom volume under its former mount path.
+        var isDirectory: ObjCBool = false
+        guard manager.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue,
+              manager.isWritableFile(atPath: directory.path) else { throw CocoaError(.fileWriteNoPermission) }
+        if let free = availableSpace(in: directory), free < 32 * 1024 * 1024 {
+            throw CocoaError(.fileWriteOutOfSpace)
+        }
+        return directory
+    }
+
+    static func availableSpace(in folder: URL) -> Int64? {
+        try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+    }
+
     static func folder(for settings: ScreenRecordingSettings) -> URL {
         let trimmed = settings.outputFolder.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
@@ -116,7 +142,61 @@ final class ScreenRecordingModel: ObservableObject {
     /// screenshot entry point. Standalone model tests and previews can leave
     /// this unset.
     var isShortcutInUse: ((SmartCaptureShortcutBinding) -> Bool)?
-    var onCompleted: ((URL) -> Void)?
+    var onCompleted: ((URL, Bool) -> Void)?
+    var onCancelSelection: (() -> Void)?
+    @Published private(set) var isSelecting = false
+    @Published private(set) var systemAudioLevel: Double = 0
+    @Published private(set) var activeSettings: ScreenRecordingSettings?
+    @Published private(set) var lastGIFURL: URL?
+    @Published private(set) var gifProgress = 0.0
+    private(set) var gifTask: Task<Void, Never>?
+    private var gifGeneration = UUID()
+    private var interruption: String?
+    private var deliveryFailed = false
+    private var deviceCompletion: CheckedContinuation<Void, Never>?
+    private(set) var isFinishingForQuit = false
+    private(set) var quitDrained = false
+    var isPending: Bool { isSelecting || isPreparingRecording || isCountingDown || state == .preparing }
+    var isBusy: Bool { isPending || state != .idle || isDeviceRecording || isFinishingForQuit }
+    var hasValidSources: Bool {
+        settings.captureMode != .audio || settings.capturesMicrophone || settings.capturesSystemAudio
+    }
+
+    var microphoneChoice: String {
+        let selected = settings.microphoneDeviceName
+        if selected == "default" || availableMicrophones.contains(where: { $0.uniqueID == selected }) { return selected }
+        let legacy = availableMicrophones.filter { $0.localizedName == selected }
+        return legacy.count == 1 ? legacy[0].uniqueID : selected
+    }
+
+    var hasSelectedMicrophone: Bool {
+        microphoneChoice == "default" || availableMicrophones.contains { $0.uniqueID == microphoneChoice }
+    }
+
+    var canSaveFrame: Bool {
+        (state == .recording || state == .paused) && !isDeviceRecording && activeSettings?.captureMode != .audio
+    }
+    var canShowOverlays: Bool {
+        guard !isDeviceRecording else { return false }
+        let mode = activeSettings?.captureMode ?? settings.captureMode
+        return mode == .area || mode == .fullscreen
+    }
+    var hasPendingWork: Bool { isBusy || isConvertingGIF || discardTask != nil }
+    var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    private var selectionGeneration = UUID()
+    var selectedTarget: AreaSelectionResult?
+    private var cameraOpenedForSession = false
+    private var cameraGeneration = UUID()
+    @Published private(set) var presenterActive = false
+    @Published private(set) var selectedCameraID = ""
+    @Published private(set) var selectedDeviceID = ""
+    nonisolated(unsafe) private var deviceObservers = [NSObjectProtocol]()
+    private var previewGeneration = UUID()
+    private var deviceGeneration = UUID()
+    private var notificationRequested = false
+    private var discardTask: Task<Void, Never>?
+    enum QuitChoice { case save, keepRecording, discard }
+    static weak var terminationOwner: ScreenRecordingModel?
     /// Requests the shared screenshot selection overlay for area/application
     /// recording. The callback is intentionally injected so the recording
     /// model remains independent from the overlay controller.
@@ -128,11 +208,17 @@ final class ScreenRecordingModel: ObservableObject {
     /// iPhone/iPad capture recorder.
     let mobileRecorder = ScreenRecordingMobileRecorder()
 
-    var presentCountdown: (Int, @escaping () -> Void) -> Void = { seconds, completion in
-        ScreenRecordingCountdownPanel.shared.show(seconds: seconds, atEnd: completion)
+    lazy var presentCountdown: (Int, @escaping () -> Void) -> Void = { [weak self] seconds, completion in
+        guard let self else { return }
+        ScreenRecordingCountdownPanel.shared.show(seconds: seconds, language: self.language, onCancel: { [weak self] in
+            self?.stop()
+        }, atEnd: completion)
     }
     var hasCaptureAccess: () -> Bool = CGPreflightScreenCaptureAccess
-    var showNotification: @MainActor (String, String, [CVarArg]) -> Void = ScreenRecordingNotifications.show
+    lazy var showNotification: @MainActor (String, String, [CVarArg]) -> Void = { [weak self] title, body, args in
+        guard let self, Bundle.main.bundleIdentifier == "com.misswell.macpilot" else { return }
+        ScreenRecordingNotifications.show(titleKey: title, bodyKey: body, arguments: args, language: self.language)
+    }
 
     private var session: (any ScreenRecordingSession)?
     private var stoppingSession: (any ScreenRecordingSession)?
@@ -141,16 +227,17 @@ final class ScreenRecordingModel: ObservableObject {
     private(set) var stopTask: Task<Void, Never>?
     private var stopGeneration = UUID()
     private var timerTask: Task<Void, Never>?
-    private var startedAt: Date?
-    private var pauseStartedAt: Date?
+    private var startedAt: TimeInterval?
+    private var pauseStartedAt: TimeInterval?
     private var accumulatedPauseDuration: TimeInterval = 0
     private var shortcutContext: ScreenRecordingShortcutContext?
-    private var countdownID: UUID?
-    private var isCountingDown: Bool { countdownID != nil }
-    private var runtimeGeneration = UUID()
-    /// Registered Carbon hot keys in registration order. Index 0 is always
-    /// the primary toggle shortcut.
-    private var hotKeyRefs: [EventHotKeyRef?] = []
+    @Published private var countdownID: UUID?
+    var isCountingDown: Bool { countdownID != nil }
+    private var bindingsByID: [UInt32: SmartCaptureShortcutBinding] = [:]
+    private var unregisterByID: [UInt32: () -> Void] = [:]
+    private var nextShortcutID: UInt32 = 0
+    var registerShortcut: ((SmartCaptureShortcutBinding, UInt32) -> (() -> Void)?)?
+    @Published private(set) var unavailableShortcuts = Set<SmartCaptureShortcutBinding>()
     private var hotKeyEventHandler: EventHandlerRef?
     /// Only touched from the main actor and from deinit, which runs after the
     /// last strong reference is gone — no concurrent access is possible.
@@ -186,6 +273,8 @@ final class ScreenRecordingModel: ObservableObject {
         startTask?.cancel()
         stopTask?.cancel()
         timerTask?.cancel()
+        gifTask?.cancel()
+        for observer in deviceObservers { NotificationCenter.default.removeObserver(observer) }
         if let permissionRecoveryObserver {
             NotificationCenter.default.removeObserver(permissionRecoveryObserver)
         }
@@ -201,6 +290,7 @@ final class ScreenRecordingModel: ObservableObject {
         // cameras, microphones and Continuity devices at launch.
         guard settings.isEnabled else { return }
         isRuntimeActive = true
+        observeDeviceChanges()
         registerAllHotKeys()
         refreshCaptureDeviceLists()
     }
@@ -219,13 +309,9 @@ final class ScreenRecordingModel: ObservableObject {
     /// until the existing stop task has delivered the user's recording.
     func deactivate() {
         isRuntimeActive = false
-        runtimeGeneration = UUID()
-        switch state {
-        case .recording, .paused: stop()
-        case .preparing: cancel()
-        case .idle, .stopping: break
-        }
-        stopDeviceRecording()
+        cancelGIF()
+        stop()
+        stopObservingDevices()
         unregisterAllHotKeys()
         closeAuxiliaryCaptureSurfaces()
     }
@@ -241,8 +327,10 @@ final class ScreenRecordingModel: ObservableObject {
     /// Releases windows, monitors and preview surfaces that outlive a single
     /// recording. Shared by the disable path and app termination.
     private func closeAuxiliaryCaptureSurfaces() {
-        selectedCameraName = ""
-        cameraOverlay.close()
+        closeCamera()
+        previewGeneration = UUID()
+        selectedDeviceName = ""
+        selectedDeviceID = ""
         ScreenRecordingFloatingController.shared.close()
         cancelPendingStart()
         ScreenRecordingMouseHighlighter.shared.stopMonitoring()
@@ -251,8 +339,15 @@ final class ScreenRecordingModel: ObservableObject {
     }
 
     private func cancelPendingStart() {
+        if isSelecting {
+            isSelecting = false
+            onCancelSelection?()
+        }
+        selectionGeneration = UUID()
+        selectedTarget = nil
         countdownID = nil
         isPreparingRecording = false
+        closeSessionCamera()
         ScreenRecordingPrepareBarController.shared.close()
         ScreenRecordingCountdownPanel.shared.close()
     }
@@ -267,8 +362,8 @@ final class ScreenRecordingModel: ObservableObject {
 
     // MARK: - Settings mutation
 
-    func setOutputFolder(_ url: URL) {
-        updateSettings { $0.outputFolder = url.standardizedFileURL.resolvingSymlinksInPath().path }
+    func setOutputFolder(_ url: URL?) {
+        updateSettings { $0.outputFolder = url?.standardizedFileURL.resolvingSymlinksInPath().path ?? "" }
     }
 
     func setFormat(_ format: ScreenRecordingFormat) {
@@ -318,6 +413,7 @@ final class ScreenRecordingModel: ObservableObject {
             $0.withAlpha = value
             if value {
                 $0.encoder = .hevc
+                $0.recordHDR = false
                 $0.format = .mov
             } else if $0.background == .clear {
                 $0.background = .wallpaper
@@ -326,7 +422,14 @@ final class ScreenRecordingModel: ObservableObject {
     }
 
     func setRecordHDR(_ value: Bool) {
-        updateSettings { $0.recordHDR = value }
+        updateSettings {
+            $0.recordHDR = value
+            if value {
+                $0.withAlpha = false
+                $0.encoder = .hevc
+                if $0.background == .clear { $0.background = .wallpaper }
+            }
+        }
     }
 
     func setHighRes(_ value: Bool) {
@@ -338,6 +441,7 @@ final class ScreenRecordingModel: ObservableObject {
     }
 
     func setBackground(_ background: ScreenRecordingBackground) {
+        if background == .clear { setWithAlpha(true) }
         updateSettings { $0.background = background }
     }
 
@@ -393,6 +497,10 @@ final class ScreenRecordingModel: ObservableObject {
         updateSettings { $0.preventSleep = value }
     }
 
+    func setKeepRecordingHistory(_ value: Bool) {
+        updateSettings { $0.keepRecordingHistory = value }
+    }
+
     func setShowPreviewAfterRecord(_ value: Bool) {
         updateSettings { $0.showPreviewAfterRecord = value }
     }
@@ -421,15 +529,11 @@ final class ScreenRecordingModel: ObservableObject {
         updateSettings { $0.gifMaximumWidth = min(2_000, max(200, value)) }
     }
 
-    func setHotKey(_ purpose: ScreenRecordingHotKeyPurpose, _ binding: SmartCaptureShortcutBinding?) {
-        updateSettings {
-            if let binding, binding.isValid {
-                $0.hotkeys[purpose.rawValue] = binding
-            } else {
-                $0.hotkeys.removeValue(forKey: purpose.rawValue)
-            }
-        }
-        _ = registerAllHotKeys()
+    @discardableResult
+    func setHotKey(_ purpose: ScreenRecordingHotKeyPurpose, _ binding: SmartCaptureShortcutBinding?) -> Bool {
+        var proposed = settings
+        proposed.hotkeys[purpose.rawValue] = binding
+        return commitShortcut(binding, purpose: purpose, proposed: proposed)
     }
 
     func hotKey(for purpose: ScreenRecordingHotKeyPurpose) -> SmartCaptureShortcutBinding? {
@@ -438,28 +542,38 @@ final class ScreenRecordingModel: ObservableObject {
 
     @discardableResult
     func setShortcut(_ binding: SmartCaptureShortcutBinding) -> Bool {
-        guard binding.isValid else {
-            errorMessage = AppText.value(
-                binding.validationError?.messageKey ?? "scShortcutRegistrationFailed",
-                language: language
-            )
-            return false
+        var proposed = settings
+        proposed.shortcut = binding
+        return commitShortcut(binding, purpose: nil, proposed: proposed)
+    }
+
+    private func commitShortcut(_ binding: SmartCaptureShortcutBinding?, purpose: ScreenRecordingHotKeyPurpose?,
+                                proposed: ScreenRecordingSettings) -> Bool {
+        if let binding {
+            if let reason = binding.validationError {
+                errorMessage = text(reason.messageKey)
+                return false
+            }
+            if isShortcutInUse?(binding) == true {
+                errorMessage = text("scShortcutUsedByScreenshot")
+                return false
+            }
+            let other = hotKeyOrder.first { $0 != purpose && hotKey(for: $0) == binding }
+            if other != nil || (purpose != nil && binding == settings.shortcut) {
+                errorMessage = AppText.value("recDuplicateShortcut", language: language,
+                                             text(other?.titleKey ?? "scRecordingStart"))
+                return false
+            }
+            guard SmartCaptureSystemShortcutDetector.conflicts(for: binding).isEmpty,
+                  !isRuntimeActive && registerShortcut == nil || acquireShortcut(binding) else {
+                errorMessage = text("scShortcutRegistrationFailed")
+                return false
+            }
         }
-        guard binding != settings.shortcut else { return true }
-        guard !(isShortcutInUse?(binding) ?? false) else {
-            errorMessage = AppText.value("scShortcutUsedByScreenshot", language: language)
-            return false
-        }
-        let previous = settings.shortcut
-        settings.shortcut = binding
-        guard registerAllHotKeys() else {
-            settings.shortcut = previous
-            _ = registerAllHotKeys()
-            errorMessage = AppText.value("scShortcutRegistrationFailed", language: language)
-            return false
-        }
+        settings = proposed
         persist?()
         errorMessage = nil
+        registerAllHotKeys()
         return true
     }
 
@@ -471,109 +585,208 @@ final class ScreenRecordingModel: ObservableObject {
         availableMicrophones = ScreenRecordingDeviceDiscovery.availableMicrophones()
     }
 
-    /// Toggles the floating camera preview window. The preview window is
-    /// an on-screen window that the recording stream captures, so whatever
-    /// it shows lands in the video.
-    func toggleCameraOverlay(named deviceName: String) {
-        if selectedCameraName == deviceName {
-            selectedCameraName = ""
-            cameraOverlay.close()
-            return
+    private func observeDeviceChanges() {
+        guard deviceObservers.isEmpty else { return }
+        for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
+            deviceObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) {
+                [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.isRuntimeActive else { return }
+                    self.refreshCaptureDeviceLists()
+                    if !self.selectedCameraID.isEmpty,
+                       !self.availableCameras.contains(where: { $0.uniqueID == self.selectedCameraID }) {
+                        self.closeCamera()
+                        self.errorMessage = self.text("scRecordingDeviceNotFound")
+                    }
+                    if !self.selectedDeviceID.isEmpty,
+                       !self.availableCaptureDevices.contains(where: { $0.uniqueID == self.selectedDeviceID }) {
+                        if self.isDeviceRecording {
+                            self.recordingInterrupted(self.text("scRecordingDeviceNotFound"))
+                        } else {
+                            self.closeDevicePreview()
+                        }
+                    }
+                }
+            })
         }
-        guard let device = availableCameras.first(where: { $0.localizedName == deviceName }) else { return }
-        selectedCameraName = deviceName
-        cameraOverlay.show(device: device)
     }
 
-    /// Used by the in-selection recording pill. Selecting the camera button
-    /// uses the first available camera as the compact default; the full
-    /// recording page and floating controller still expose device selection.
-    func toggleCameraOverlayForSelection() {
-        if !selectedCameraName.isEmpty {
-            toggleCameraOverlay(named: selectedCameraName)
+    private func stopObservingDevices() {
+        for observer in deviceObservers { NotificationCenter.default.removeObserver(observer) }
+        deviceObservers.removeAll()
+    }
+
+    private func closeCamera() {
+        cameraGeneration = UUID()
+        selectedCameraName = ""
+        selectedCameraID = ""
+        cameraOpenedForSession = false
+        cameraOverlay.close()
+    }
+
+    private func closeSessionCamera() {
+        if cameraOpenedForSession { closeCamera() }
+        if presenterActive { presenterChanged(false) }
+    }
+
+    func presenterChanged(_ active: Bool) {
+        guard presenterActive != active else { return }
+        presenterActive = active
+        if active {
+            cameraGeneration = UUID()
+            cameraOverlay.close()
+        } else if !selectedCameraID.isEmpty {
+            requestCamera(id: selectedCameraID)
+        }
+    }
+
+    private func requestCamera(id: String) {
+        let token = UUID()
+        cameraGeneration = token
+        Task { [weak self] in
+            let allowed = await Self.requestCameraAccess()
+            guard let self, self.cameraGeneration == token, !self.presenterActive else { return }
+            guard allowed, let device = self.availableCameras.first(where: { $0.uniqueID == id }) else {
+                self.closeCamera()
+                self.errorMessage = self.text(allowed ? "scRecordingDeviceNotFound" : "scRecordingCameraPermissionRequired")
+                return
+            }
+            self.cameraOverlay.show(device: device, language: self.language) { [weak self] in
+                guard let self, self.cameraGeneration == token else { return }
+                self.closeCamera()
+                self.errorMessage = self.text("recCameraFailed")
+            }
+        }
+    }
+
+    func toggleCameraOverlay(named id: String, forSession: Bool = false) {
+        if selectedCameraID == id { closeCamera(); return }
+        guard !presenterActive, let device = availableCameras.first(where: { $0.uniqueID == id }) else {
+            errorMessage = text("scRecordingDeviceNotFound")
             return
         }
+        closeCamera()
+        selectedCameraID = id
+        selectedCameraName = device.localizedName
+        cameraOpenedForSession = forSession
+        requestCamera(id: id)
+    }
+
+    func toggleCameraOverlayForSelection() {
+        guard isSelecting else { return }
+        if !selectedCameraID.isEmpty { closeCamera(); return }
         refreshCaptureDeviceLists()
         guard let device = availableCameras.first else {
-            errorMessage = localized(ScreenRecordingError.cameraPermissionRequired)
+            errorMessage = text("scRecordingNoCameras")
             return
         }
-        let deviceName = device.localizedName
-        let generation = runtimeGeneration
-        Task { [weak self] in
-            guard let self else { return }
-            let authorized = await Self.requestCameraAccess()
-            guard self.runtimeGeneration == generation else { return }
-            guard authorized else {
-                self.errorMessage = self.localized(ScreenRecordingError.cameraPermissionRequired)
-                return
-            }
-            self.refreshCaptureDeviceLists()
-            self.toggleCameraOverlay(named: deviceName)
-        }
+        toggleCameraOverlay(named: device.uniqueID, forSession: true)
     }
 
-    /// Toggles the floating iPhone/iPad preview. Starting an actual device
-    /// recording goes through `startDeviceRecording(named:)`.
-    func toggleDevicePreview(named deviceName: String) {
-        if selectedDeviceName == deviceName {
-            selectedDeviceName = ""
-            mobileRecorder.closePreview()
-            return
-        }
-        selectedDeviceName = deviceName
-        mobileRecorder.showPreview(named: deviceName) { [weak self] in
-            self?.selectedDeviceName = ""
-        }
+    private func closeDevicePreview() {
+        previewGeneration = UUID()
+        selectedDeviceName = ""
+        selectedDeviceID = ""
+        mobileRecorder.closePreview()
     }
 
-    /// Records an iPhone/iPad screen via AVCaptureSession. The macOS
-    /// screen is not captured; the device feed goes straight into a video
-    /// file.
-    func startDeviceRecording(named deviceName: String) {
-        guard state == .idle, !isDeviceRecording else {
-            errorMessage = localized(ScreenRecordingError.alreadyRecording)
+    func toggleDevicePreview(named id: String) {
+        guard !isBusy else { return }
+        if selectedDeviceID == id { closeDevicePreview(); return }
+        guard let device = availableCaptureDevices.first(where: { $0.uniqueID == id }) else {
+            errorMessage = text("scRecordingDeviceNotFound")
             return
         }
-        errorMessage = nil
-        let settings = self.settings
-        let generation = runtimeGeneration
+        closeDevicePreview()
+        let token = previewGeneration
+        let name = device.localizedName
         Task { [weak self] in
-            guard let self, self.runtimeGeneration == generation else { return }
-            var cameraAuthorized = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
-                || AVCaptureDevice.authorizationStatus(for: .muxed) == .authorized
-            if !cameraAuthorized {
-                cameraAuthorized = await Self.requestCameraAccess()
-            }
-            guard self.runtimeGeneration == generation, self.state == .idle,
-                  !self.isDeviceRecording, !self.isCountingDown, !self.isPreparingRecording else { return }
-            guard cameraAuthorized else {
-                self.errorMessage = self.localized(ScreenRecordingError.cameraPermissionRequired)
+            let allowed = await Self.requestCameraAccess()
+            guard let self, self.previewGeneration == token, !self.isBusy else { return }
+            guard allowed else {
+                self.errorMessage = self.text("scRecordingCameraPermissionRequired")
                 return
             }
-            let started = mobileRecorder.startRecording(
-                named: deviceName,
-                settings: settings
-            ) { [weak self] url in
-                guard let self else { return }
-                self.isDeviceRecording = false
+            self.selectedDeviceName = name
+            self.selectedDeviceID = id
+            self.mobileRecorder.language = self.language
+            self.mobileRecorder.showPreview(named: id) { [weak self] in
+                guard let self, self.previewGeneration == token else { return }
                 self.selectedDeviceName = ""
-                guard let url else { return }
-                self.lastRecordingURL = url
-                if self.runtimeGeneration == generation, self.settings.showPreviewAfterRecord { self.onCompleted?(url) }
+                self.selectedDeviceID = ""
+                if let message = self.mobileRecorder.lastError { self.errorMessage = message }
             }
-            if started {
-                self.isDeviceRecording = true
-                self.selectedDeviceName = deviceName
-            } else {
-                self.errorMessage = self.localized(ScreenRecordingError.deviceNotFound)
-            }
+        }
+    }
+
+    func startDeviceRecording(named id: String) {
+        guard !isBusy, !selectedDeviceID.isEmpty, selectedDeviceID == id else { return }
+        let generation = UUID()
+        deviceGeneration = generation
+        activeSettings = settings
+        errorMessage = nil
+        deliveryFailed = false
+        isDeviceRecording = true
+        state = .recording
+        elapsedTime = 0
+        startedAt = now()
+        startTimer()
+        mobileRecorder.language = language
+        let started = mobileRecorder.startRecording(named: id, settings: settings) { [weak self] url in
+            guard let self, self.deviceGeneration == generation else { return }
+            self.deviceFinished(url)
+        }
+        if !started && isDeviceRecording {
+            stopTimer()
+            isDeviceRecording = false
+            resetSession()
+            errorMessage = mobileRecorder.lastError ?? text("scRecordingDeviceNotFound")
+        } else {
+            // Invalidate the preview close callback only after a real start.
+            // A "still connecting" result must leave it usable for retry.
+            previewGeneration = UUID()
+            errorMessage = mobileRecorder.lastError
+        }
+    }
+
+    private func deviceFinished(_ url: URL?) {
+        deviceGeneration = UUID()
+        stopTimer()
+        if state != .stopping { elapsedTime = elapsedDuration(at: now()) }
+        isDeviceRecording = false
+        selectedDeviceName = ""
+        selectedDeviceID = ""
+        defer {
+            deviceCompletion?.resume()
+            deviceCompletion = nil
+        }
+        if let url {
+            finishRecording(url: url, warning: mobileRecorder.lastError)
+        } else {
+            failDelivery(mobileRecorder.lastError ?? text("scRecordingDeviceNotFound"))
         }
     }
 
     func stopDeviceRecording() {
-        guard isDeviceRecording else { return }
+        guard isDeviceRecording, state != .stopping else { return }
+        state = .stopping
+        elapsedTime = elapsedDuration(at: now())
+        startedAt = nil
+        stopTimer()
         mobileRecorder.stopRecording()
+    }
+
+    func toggleMagnifier() {
+        guard state == .recording, canShowOverlays, let activeSettings, let engine = session as? ScreenRecordingEngine else {
+            errorMessage = text("recMagnifierUnavailable")
+            return
+        }
+        let enabled = ScreenRecordingMagnifier.shared.toggle(engine: engine)
+        if enabled {
+            ScreenRecordingMouseHighlighter.shared.startMonitoring(showsCursor: activeSettings.showsCursor, highlight: activeSettings.highlightMouse)
+        } else if !activeSettings.highlightMouse {
+            ScreenRecordingMouseHighlighter.shared.stopMonitoring()
+        }
     }
 
     // MARK: - Start / stop
@@ -586,6 +799,7 @@ final class ScreenRecordingModel: ObservableObject {
     /// submenu). The choice also becomes the remembered default, so the
     /// primary hot key and the settings page follow the last explicit pick.
     func start(captureMode: ScreenRecordingCaptureMode) {
+        guard !isBusy else { return }
         if settings.captureMode != captureMode {
             setCaptureMode(captureMode)
         }
@@ -596,28 +810,30 @@ final class ScreenRecordingModel: ObservableObject {
     /// Passing `nil` from the public `start()` path requests the pre-record
     /// area selector for the configured area/application modes.
     func start(captureRect: CGRect?, captureMode: ScreenRecordingCaptureMode? = nil) {
-        enableForExplicitStart()
-        guard state == .idle, !isDeviceRecording else {
-            errorMessage = localized(ScreenRecordingError.alreadyRecording)
-            return
-        }
-        guard !isCountingDown, !isPreparingRecording else { return }
         let mode = captureMode ?? settings.captureMode
-        if mode == .audio {
-            startAudioRecording()
-            return
-        }
+        if captureRect != nil { isSelecting = false }
+        guard !isBusy else { return }
+        enableForExplicitStart()
+        errorMessage = nil
         if captureRect == nil, mode == .area || mode == .application {
             guard let onRequestSelection else {
                 errorMessage = localized(ScreenRecordingError.noDisplayFound)
                 return
             }
+            selectionGeneration = UUID()
+            selectedTarget = nil
+            isSelecting = true
             onRequestSelection(mode)
             return
         }
-        beginCountdownOr { [weak self] in
-            self?.beginStart(captureRect: captureRect, directWindow: false, overrideCaptureMode: mode)
-        }
+        queueStart(mode: mode, rect: captureRect)
+    }
+
+    func selectionEnded(_ reason: String? = nil) {
+        guard isSelecting else { return }
+        isSelecting = false
+        cancelPendingStart()
+        errorMessage = reason
     }
 
     /// 浮光-style ready-to-record step: after the selection commits, show a
@@ -625,10 +841,12 @@ final class ScreenRecordingModel: ObservableObject {
     /// before actually starting. Confirm hands the (possibly reframed) rect
     /// to `start(captureRect:)`, which still honors the countdown setting.
     func prepareRecording(captureRect: CGRect, captureMode: ScreenRecordingCaptureMode? = nil) {
-        guard state == .idle, !isDeviceRecording else { return }
-        guard !isCountingDown, !isPreparingRecording else { return }
+        isSelecting = false
+        guard !isBusy else { return }
+        let token = UUID()
+        selectionGeneration = token
         let mode = captureMode ?? settings.captureMode
-        guard settings.showsPrepareBar else {
+        guard settings.showsPrepareBar, mode != .application else {
             start(captureRect: captureRect, captureMode: mode)
             return
         }
@@ -637,12 +855,13 @@ final class ScreenRecordingModel: ObservableObject {
             captureRect: captureRect,
             model: self,
             onStart: { [weak self] rect in
-                guard let self, self.isPreparingRecording else { return }
+                guard let self, self.selectionGeneration == token, self.isPreparingRecording else { return }
                 self.isPreparingRecording = false
                 self.start(captureRect: rect, captureMode: mode)
             },
             onCancel: { [weak self] in
-                self?.isPreparingRecording = false
+                guard self?.selectionGeneration == token else { return }
+                self?.cancelPendingStart()
             }
         )
     }
@@ -651,15 +870,7 @@ final class ScreenRecordingModel: ObservableObject {
     /// overlay, regardless of the configured capture mode (the "record
     /// current screen" hotkey path).
     func startScreenRecording() {
-        enableForExplicitStart()
-        guard state == .idle, !isDeviceRecording else {
-            errorMessage = localized(ScreenRecordingError.alreadyRecording)
-            return
-        }
-        guard !isCountingDown, !isPreparingRecording else { return }
-        beginCountdownOr { [weak self] in
-            self?.beginStart(captureRect: nil, directWindow: false, overrideCaptureMode: .fullscreen)
-        }
+        start(captureRect: nil, captureMode: .fullscreen)
     }
 
     private func beginCountdownOr(_ action: @escaping () -> Void) {
@@ -681,54 +892,54 @@ final class ScreenRecordingModel: ObservableObject {
     /// without showing the selection overlay (the "record topmost window"
     /// hotkey path).
     func startFrontmostWindowRecording() {
+        guard !isBusy else { return }
         enableForExplicitStart()
-        guard state == .idle, !isDeviceRecording else {
-            errorMessage = localized(ScreenRecordingError.alreadyRecording)
-            return
-        }
-        guard !isCountingDown, !isPreparingRecording else { return }
-        beginCountdownOr { [weak self] in
-            self?.beginStart(captureRect: nil, directWindow: true, overrideCaptureMode: .application)
-        }
+        queueStart(mode: .application, rect: nil, directWindow: true)
     }
 
-    /// Starts a system-audio (optionally microphone) recording with no video.
     func startAudioRecording() {
-        enableForExplicitStart()
-        guard state == .idle, !isDeviceRecording else {
-            errorMessage = localized(ScreenRecordingError.alreadyRecording)
-            return
-        }
-        guard !isCountingDown, !isPreparingRecording else { return }
-        beginCountdownOr { [weak self] in
-            self?.beginStart(captureRect: nil, directWindow: false, overrideCaptureMode: .audio)
-        }
+        start(captureRect: nil, captureMode: .audio)
     }
 
-    private func beginStart(captureRect: CGRect?, directWindow: Bool, overrideCaptureMode: ScreenRecordingCaptureMode? = nil) {
-        guard state == .idle else {
-            errorMessage = localized(ScreenRecordingError.alreadyRecording)
-            return
-        }
-        guard hasCaptureAccess() else {
-            errorMessage = localized(ScreenRecordingError.permissionRequired)
-            return
-        }
-        state = .preparing
-        errorMessage = nil
+    private func queueStart(mode: ScreenRecordingCaptureMode, rect: CGRect?, directWindow: Bool = false) {
         var snapshot = settings
-        if let overrideCaptureMode {
-            snapshot.captureMode = overrideCaptureMode
+        snapshot.captureMode = mode
+        errorMessage = nil
+        if mode == .audio && !snapshot.capturesMicrophone && !snapshot.capturesSystemAudio {
+            errorMessage = text("recSelectSource")
+            closeSessionCamera()
+            return
         }
-        let generation = UUID()
-        startGeneration = generation
-        startTask = Task { @MainActor [weak self] in
-            await self?.performStart(
-                snapshot: snapshot,
-                captureRect: captureRect,
-                frontmostWindowOnly: directWindow,
-                generation: generation
-            )
+        // Freeze the target while the user still sees the selected window or display.
+        let target: RecordingTarget?
+        let selected = selectedTarget
+        selectedTarget = nil
+        do {
+            target = mode == .audio ? nil : try RecordingTarget.resolve(
+                mode: mode, rect: rect, frontmost: directWindow,
+                selectedWindow: selected?.target.windowTarget, selectedDisplay: selected?.displayID)
+        } catch {
+            errorMessage = localized(error)
+            closeSessionCamera()
+            return
+        }
+        activeSettings = snapshot
+        beginCountdownOr { [weak self] in
+            guard let self, self.state == .idle, !self.isDeviceRecording else { return }
+            if (mode != .audio || snapshot.capturesSystemAudio) && !self.hasCaptureAccess() {
+                self.errorMessage = self.localized(ScreenRecordingError.permissionRequired)
+                self.activeSettings = nil
+                self.closeSessionCamera()
+                return
+            }
+            self.state = .preparing
+            let generation = UUID()
+            self.startGeneration = generation
+            self.interruption = nil
+            self.startTask = Task { @MainActor [weak self] in
+                await self?.performStart(snapshot: snapshot, captureRect: rect, frontmostWindowOnly: directWindow,
+                                         target: target, generation: generation)
+            }
         }
     }
 
@@ -739,11 +950,18 @@ final class ScreenRecordingModel: ObservableObject {
         snapshot: ScreenRecordingSettings,
         captureRect: CGRect?,
         frontmostWindowOnly: Bool,
+        target: RecordingTarget?,
         generation: UUID
     ) async {
         var pendingSession: ScreenRecordingEngine?
         defer {
-            if startGeneration == generation { startTask = nil }
+            if startGeneration == generation {
+                startTask = nil
+                if state == .idle {
+                    activeSettings = nil
+                    closeSessionCamera()
+                }
+            }
         }
         do {
             if snapshot.capturesMicrophone {
@@ -758,7 +976,12 @@ final class ScreenRecordingModel: ObservableObject {
             let session = try await ScreenRecordingEngine.makeSession(
                 settings: snapshot,
                 captureRect: captureRect,
-                frontmostWindowOnly: frontmostWindowOnly
+                frontmostWindowOnly: frontmostWindowOnly,
+                target: target, language: language,
+                onEncoderFallback: { [weak self] encoder in
+                    guard let self, self.startGeneration == generation else { return }
+                    self.activeSettings?.encoder = encoder
+                }
             )
             pendingSession = session
             guard startGeneration == generation, !Task.isCancelled else {
@@ -767,18 +990,38 @@ final class ScreenRecordingModel: ObservableObject {
             }
             session.microphoneLevelHandler = { [weak self] level in
                 Task { @MainActor [weak self] in
-                    self?.microphoneLevel = Double(level)
+                    guard let self, self.startGeneration == generation, self.state == .recording else { return }
+                    self.microphoneLevel = Double(level)
                 }
+            }
+            session.systemAudioLevelHandler = { [weak self] level in
+                Task { @MainActor [weak self] in
+                    guard let self, self.startGeneration == generation, self.state == .recording else { return }
+                    self.systemAudioLevel = Double(level)
+                }
+            }
+            session.interruptionHandler = { [weak self] reason in
+                Task { @MainActor [weak self] in
+                    guard let self, self.startGeneration == generation else { return }
+                    self.recordingInterrupted(reason)
+                }
+            }
+            session.presenterOverlayActivityHandler = { [weak self] active in
+                guard let self, self.startGeneration == generation,
+                      self.state == .preparing || self.state == .recording || self.state == .paused else { return }
+                self.sessionConfigurationHooks?.onPresenterOverlayChanged?(active)
             }
             try await session.start()
             guard startGeneration == generation, !Task.isCancelled else {
                 session.cancelImmediately()
                 return
             }
-            session.encoderFallbackHandler = sessionConfigurationHooks?.onEncoderFallback
-            session.presenterOverlayActivityHandler = sessionConfigurationHooks?.onPresenterOverlayChanged
             pendingSession = nil
+            if let actual = activeSettings?.encoder, actual != snapshot.encoder {
+                sessionConfigurationHooks?.onEncoderFallback?(actual)
+            }
             adoptStartedSession(session)
+            if interruption != nil { stop(); return }
             if let rect = session.capturedScreenRect {
                 ScreenRecordingRangeBorder.shared.show(rect: rect)
             }
@@ -794,7 +1037,9 @@ final class ScreenRecordingModel: ObservableObject {
 
     func adoptStartedSession(_ session: any ScreenRecordingSession) {
         self.session = session
-        startedAt = Date()
+        startedAt = now()
+        deliveryFailed = false
+        if activeSettings == nil { activeSettings = settings }
         pauseStartedAt = nil
         accumulatedPauseDuration = 0
         elapsedTime = 0
@@ -802,17 +1047,30 @@ final class ScreenRecordingModel: ObservableObject {
         startTimer()
     }
 
-    /// Called once the engine is streaming: raises the floating controller,
-    /// enables the mouse highlight and magnifier monitors, and asks for
-    /// notification permission so the completion notice can be delivered.
     private func recordingSessionBegan() {
-        ScreenRecordingNotifications.requestAuthorization()
-        if settings.showRecordingController {
+        guard let plan = activeSettings else { return }
+        if plan.showRecordingController {
             ScreenRecordingFloatingController.shared.show(model: self)
         }
-        if settings.highlightMouse {
-            ScreenRecordingMouseHighlighter.shared.startMonitoring(showsCursor: settings.showsCursor)
+        if canShowOverlays, plan.highlightMouse {
+            ScreenRecordingMouseHighlighter.shared.startMonitoring(showsCursor: plan.showsCursor)
         }
+    }
+
+    func requestNotifications() {
+        guard !isBusy, !notificationRequested else { return }
+        notificationRequested = true
+        ScreenRecordingNotifications.requestAuthorization()
+    }
+
+    func recordingInterrupted(_ reason: String) {
+        guard interruption == nil, state != .idle else { return }
+        interruption = reason
+        if state == .recording || state == .paused { stop() }
+    }
+
+    private func text(_ key: String) -> String {
+        AppText.value(key, language: language)
     }
 
     private static func ensureMicrophonePermission() async -> Bool {
@@ -848,12 +1106,12 @@ final class ScreenRecordingModel: ObservableObject {
             return
         }
         let order = hotKeyOrder
-        guard index - 1 < order.count else { return }
+        guard index > 0, index <= order.count else { return }
         switch order[index - 1] {
         case .stop:
-            if state == .recording || state == .paused { stop() }
+            stop()
         case .pauseResume:
-            if state == .recording || state == .paused { togglePause() }
+            if !isDeviceRecording, state == .recording || state == .paused { togglePause() }
         case .startAudio:
             if state == .idle { startAudioRecording() }
         case .startScreen:
@@ -865,40 +1123,36 @@ final class ScreenRecordingModel: ObservableObject {
         case .saveFrame:
             saveFrame()
         case .toggleMagnifier:
-            ScreenRecordingMagnifier.shared.toggle()
+            toggleMagnifier()
         }
     }
 
     func saveFrame() {
-        guard state == .recording, let session else { return }
-        session.requestFrameSave { url in
-            guard let url else { return }
-            ScreenRecordingNotifications.show(
-                titleKey: "scRecordingFrameSaved",
-                bodyKey: "scRecordingFrameSavedBody",
-                arguments: [url.lastPathComponent]
-            )
+        guard canSaveFrame, let session else { return }
+        let generation = startGeneration
+        session.requestFrameSave { [weak self] url in
+            Task { @MainActor in
+                guard let self, self.startGeneration == generation else { return }
+                if let url {
+                    self.showNotification("scRecordingFrameSaved", "scRecordingFrameSavedBody", [url.lastPathComponent])
+                } else {
+                    self.errorMessage = self.text("recFrameFailed")
+                }
+            }
         }
     }
 
     func toggleFromShortcut() {
-        switch state {
-        case .idle:
-            start()
-        case .recording:
-            stop()
-        case .paused:
-            stop()
-        case .preparing, .stopping:
-            break
-        }
+        if isBusy { stop() } else { start() }
     }
 
     func pause() {
         guard state == .recording, let session else { return }
         session.pause()
-        pauseStartedAt = Date()
-        elapsedTime = elapsedDuration(at: Date())
+        pauseStartedAt = now()
+        microphoneLevel = 0
+        systemAudioLevel = 0
+        elapsedTime = elapsedDuration(at: now())
         state = .paused
         stopTimer()
     }
@@ -907,7 +1161,7 @@ final class ScreenRecordingModel: ObservableObject {
         guard state == .paused, let session else { return }
         session.resume()
         if let pauseStartedAt {
-            accumulatedPauseDuration += max(0, Date().timeIntervalSince(pauseStartedAt))
+            accumulatedPauseDuration += max(0, now() - pauseStartedAt)
         }
         self.pauseStartedAt = nil
         state = .recording
@@ -923,10 +1177,12 @@ final class ScreenRecordingModel: ObservableObject {
     }
 
     func stop() {
-        guard (state == .recording || state == .paused), let session else {
-            if state == .idle { errorMessage = localized(ScreenRecordingError.notRecording) }
-            return
-        }
+        if isDeviceRecording { stopDeviceRecording(); return }
+        if isPending { cancel(); return }
+        guard (state == .recording || state == .paused), let session else { return }
+        elapsedTime = elapsedDuration(at: now())
+        startedAt = nil
+        closeSessionCamera()
         state = .stopping
         ScreenRecordingRangeBorder.shared.close()
         stopTimer()
@@ -943,43 +1199,60 @@ final class ScreenRecordingModel: ObservableObject {
                 guard let self, self.stopGeneration == generation, !Task.isCancelled else { return }
                 self.stoppingSession = nil
                 self.stopTask = nil
-                self.finishRecording(url: url)
+                self.finishRecording(url: url, warning: (session as? ScreenRecordingEngine)?.deliveryWarning)
             } catch {
                 guard let self, self.stopGeneration == generation, !Task.isCancelled else { return }
                 self.stoppingSession = nil
                 self.stopTask = nil
-                self.state = .idle
-                self.startedAt = nil
-                self.errorMessage = self.localized(error)
+                self.failDelivery(self.localized(error))
                 Self.logger.error("Could not finish recording: \(error.localizedDescription, privacy: .public)")
-                self.showNotification("scRecordingSaveFailedTitle", "scRecordingSaveFailedBody", [self.errorMessage ?? ""])
             }
         }
     }
 
-    private func finishRecording(url: URL) {
-        lastRecordingURL = url
-        elapsedTime = elapsedDuration(at: Date())
+    private func resetSession() {
+        startGeneration = UUID()
         startedAt = nil
         pauseStartedAt = nil
         accumulatedPauseDuration = 0
         microphoneLevel = 0
+        systemAudioLevel = 0
+        interruption = nil
+        activeSettings = nil
         state = .idle
-        errorMessage = nil
-        showNotification("scRecordingCompletedTitle", "scRecordingCompletedBody", [url.lastPathComponent])
-        if isRuntimeActive, settings.showPreviewAfterRecord { onCompleted?(url) }
+    }
+
+    private func failDelivery(_ message: String) {
+        deliveryFailed = true
+        resetSession()
+        errorMessage = message
+        showNotification("scRecordingSaveFailedTitle", "scRecordingSaveFailedBody", [message])
+    }
+
+    private func finishRecording(url: URL, warning: String? = nil) {
+        cancelGIF()
+        lastRecordingURL = url
+        lastGIFURL = nil
+        let preview = activeSettings?.showPreviewAfterRecord ?? settings.showPreviewAfterRecord
+        let details = [interruption, warning].compactMap { $0 }.joined(separator: "\n")
+        resetSession()
+        deliveryFailed = false
+        if details.isEmpty {
+            errorMessage = nil
+            showNotification("scRecordingCompletedTitle", "scRecordingCompletedBody", [url.lastPathComponent])
+        } else {
+            errorMessage = AppText.value("recPartialSaved", language: language, url.lastPathComponent, details)
+            showNotification("recWarningTitle", "recPartialSaved", [url.lastPathComponent, details])
+        }
+        onCompleted?(url, preview && isRuntimeActive && !isFinishingForQuit)
     }
 
     func cancel() {
+        guard state != .stopping, !isDeviceRecording else { return }
         cancelPendingStart()
-        startGeneration = UUID()
         startTask?.cancel()
         startTask = nil
-        stopGeneration = UUID()
-        stopTask?.cancel()
-        stopTask = nil
-        stoppingSession?.cancelImmediately()
-        stoppingSession = nil
+        resetSession()
         ScreenRecordingRangeBorder.shared.close()
         guard let session else {
             state = .idle
@@ -987,47 +1260,168 @@ final class ScreenRecordingModel: ObservableObject {
             return
         }
         self.session = nil
-        state = .idle
-        startedAt = nil
-        pauseStartedAt = nil
-        accumulatedPauseDuration = 0
-        microphoneLevel = 0
         stopTimer()
         ScreenRecordingFloatingController.shared.close()
         ScreenRecordingMouseHighlighter.shared.stopMonitoring()
         ScreenRecordingMagnifier.shared.stop()
-        Task { await session.cancel() }
+        let previous = discardTask
+        discardTask = Task { [weak self] in
+            await previous?.value
+            await session.cancel()
+            if self?.state == .idle { self?.discardTask = nil }
+        }
+    }
+
+    func confirmDiscard() {
+        guard (state == .recording || state == .paused), !isDeviceRecording else { return }
+        let token = startGeneration
+        let alert = NSAlert()
+        alert.messageText = text("recDiscardTitle")
+        alert.informativeText = text("recDiscardDetail")
+        alert.addButton(withTitle: text("cancel"))
+        alert.addButton(withTitle: text("recDiscard")).hasDestructiveAction = true
+        guard alert.runModal() == .alertSecondButtonReturn, token == startGeneration else { return }
+        cancel()
+    }
+
+    private func quitChoice() -> QuitChoice {
+        let alert = NSAlert()
+        alert.messageText = text("recQuitTitle")
+        alert.informativeText = text("recQuitDetail")
+        alert.addButton(withTitle: text("recSaveQuit"))
+        alert.addButton(withTitle: text("recKeepRecording")).keyEquivalent = "\u{1b}"
+        if !isDeviceRecording {
+            alert.addButton(withTitle: text("recDiscardQuit")).hasDestructiveAction = true
+        }
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .save
+        case .alertThirdButtonReturn: return .discard
+        default: return .keepRecording
+        }
+    }
+
+    /// Hold the start gate through display recovery or the updater hand-off.
+    /// A stop already in flight owns the only finalization of its writer.
+    func finishForTermination(choice: QuitChoice? = nil) async -> Bool {
+        guard !isFinishingForQuit else { return false }
+        isFinishingForQuit = true
+        quitDrained = false
+        let waitingForDelivery = state == .recording || state == .paused || state == .stopping || isDeviceRecording
+        if (state == .recording || state == .paused || isDeviceRecording) && state != .stopping {
+            switch choice ?? quitChoice() {
+            case .keepRecording:
+                isFinishingForQuit = false
+                return false
+            case .discard where !isDeviceRecording:
+                cancel()
+            default:
+                stop()
+            }
+        } else {
+            stop()
+        }
+        let exporting = gifTask
+        cancelGIF()
+        await stopTask?.value
+        if isDeviceRecording {
+            await withCheckedContinuation { deviceCompletion = $0 }
+        }
+        await discardTask?.value
+        await exporting?.value
+        if waitingForDelivery && deliveryFailed {
+            isFinishingForQuit = false
+            return false
+        }
+        quitDrained = true
+        return true
+    }
+
+    func resumeAfterFailedQuit() {
+        quitDrained = false
+        isFinishingForQuit = false
+    }
+
+    func showDeliveryFailureIfNeeded() {
+        guard deliveryFailed, let errorMessage else { return }
+        let alert = NSAlert()
+        alert.messageText = text("scRecordingSaveFailedTitle")
+        alert.informativeText = errorMessage
+        alert.runModal()
+    }
+
+    func chooseOutputFolder() {
+        guard !isBusy else { return }
+        let chooser = NSOpenPanel()
+        chooser.canChooseDirectories = true
+        chooser.canChooseFiles = false
+        chooser.canCreateDirectories = true
+        chooser.allowsMultipleSelection = false
+        chooser.directoryURL = ScreenRecordingOutput.folder(for: settings)
+        if chooser.runModal() == .OK, !isBusy, let url = chooser.url {
+            guard FileManager.default.isWritableFile(atPath: url.path) else {
+                errorMessage = text("recFolderFailed")
+                return
+            }
+            setOutputFolder(url)
+            errorMessage = nil
+        }
     }
 
     func openOutputFolder() {
-        let folder = ScreenRecordingOutput.folder(for: settings)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(folder)
+        do {
+            let folder = try ScreenRecordingOutput.prepareFolder(for: settings)
+            if NSWorkspace.shared.open(folder) { return }
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
+        errorMessage = text("recFolderFailed")
     }
 
-    func convertLastRecordingToGIF() {
-        guard !isConvertingGIF, state == .idle, let source = lastRecordingURL else { return }
-        guard source.pathExtension.lowercased() != "gif" else { return }
+    var gifSource: URL? {
+        guard let url = lastRecordingURL, ["mov", "mp4", "m4v"].contains(url.pathExtension.lowercased()) else { return nil }
+        return url
+    }
+
+    func cancelGIF() {
+        gifGeneration = UUID()
+        gifTask?.cancel()
+        gifTask = nil
+        isConvertingGIF = false
+        gifProgress = 0
+    }
+
+    func convertLastRecordingToGIF(range: Range<Double>? = nil) {
+        guard !isConvertingGIF, !isBusy, let source = gifSource else { return }
         isConvertingGIF = true
         errorMessage = nil
-        let output = source.deletingPathExtension().appendingPathExtension("gif")
-        let gifFramesPerSecond = settings.gifFramesPerSecond
-        let gifMaximumWidth = settings.gifMaximumWidth
-        Task { [weak self] in
+        gifProgress = 0
+        let id = UUID()
+        gifGeneration = id
+        let output = ScreenRecordingGIFConverter.unusedDestination(for: source)
+        let plan = settings
+        gifTask = Task { [weak self] in
+            defer {
+                if self?.gifGeneration == id {
+                    self?.isConvertingGIF = false
+                    self?.gifTask = nil
+                }
+            }
             do {
                 let gif = try await ScreenRecordingGIFConverter.convert(
-                    videoURL: source,
-                    outputURL: output,
-                    framesPerSecond: gifFramesPerSecond,
-                    maximumWidth: gifMaximumWidth
-                )
-                guard let self else { return }
-                self.lastRecordingURL = gif
-                self.isConvertingGIF = false
-                self.onCompleted?(gif)
+                    videoURL: source, outputURL: output, framesPerSecond: plan.gifFramesPerSecond,
+                    maximumWidth: plan.gifMaximumWidth, range: range
+                ) { [weak self] value in
+                    Task { @MainActor in
+                        guard let self, self.gifGeneration == id, self.isConvertingGIF else { return }
+                        self.gifProgress = value
+                    }
+                }
+                guard let self, self.gifGeneration == id, self.lastRecordingURL == source, !Task.isCancelled else { return }
+                self.lastGIFURL = gif
+                self.onCompleted?(gif, plan.showPreviewAfterRecord && self.isRuntimeActive && !self.isBusy)
             } catch {
-                guard let self else { return }
-                self.isConvertingGIF = false
+                guard let self, self.gifGeneration == id, !Task.isCancelled else { return }
                 self.errorMessage = self.localized(error)
             }
         }
@@ -1035,29 +1429,17 @@ final class ScreenRecordingModel: ObservableObject {
 
     func shutdown() {
         isRuntimeActive = false
-        runtimeGeneration = UUID()
         startGeneration = UUID()
         startTask?.cancel()
         startTask = nil
-        stopGeneration = UUID()
-        stopTask?.cancel()
-        stopTask = nil
-        stoppingSession?.cancelImmediately()
-        stoppingSession = nil
+        // The delegate drains all writers before willTerminate. A second
+        // lifecycle callback must never cancel a file that is being published.
+        cancelGIF()
+        stopObservingDevices()
         ScreenRecordingRangeBorder.shared.close()
-        timerTask?.cancel()
-        timerTask = nil
-        if let session {
-            self.session = nil
-            // Must be synchronous: `shutdown()` runs inside `willTerminate`, so a
-            // `Task { await session.cancel() }` would be dropped at `exit()` and
-            // leave the writer unfinalized with its `.recpart` file behind.
-            session.cancelImmediately()
-        }
-        if isDeviceRecording {
-            mobileRecorder.stopRecording()
-            isDeviceRecording = false
-        }
+        stopTimer()
+        if isDeviceRecording { stopDeviceRecording() }
+        if session != nil || stoppingSession != nil { return }
         state = .idle
         pauseStartedAt = nil
         accumulatedPauseDuration = 0
@@ -1073,11 +1455,11 @@ final class ScreenRecordingModel: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, let self, self.state == .recording else { return }
-                let elapsed = self.elapsedDuration(at: Date())
+                let elapsed = self.elapsedDuration(at: now())
                 self.elapsedTime = elapsed
                 // Timed auto stop: the configured minute value ends the
                 // recording when the elapsed time passes it.
-                let limit = self.settings.autoStopMinutes
+                let limit = self.activeSettings?.autoStopMinutes ?? 0
                 if limit > 0, elapsed / 60 >= Double(limit) {
                     self.stop()
                     return
@@ -1086,10 +1468,10 @@ final class ScreenRecordingModel: ObservableObject {
         }
     }
 
-    private func elapsedDuration(at date: Date) -> TimeInterval {
+    private func elapsedDuration(at date: TimeInterval) -> TimeInterval {
         guard let startedAt else { return elapsedTime }
-        let activePause = pauseStartedAt.map { max(0, date.timeIntervalSince($0)) } ?? 0
-        return max(0, date.timeIntervalSince(startedAt) - accumulatedPauseDuration - activePause)
+        let activePause = pauseStartedAt.map { max(0, date - $0) } ?? 0
+        return max(0, date - startedAt - accumulatedPauseDuration - activePause)
     }
 
     private func stopTimer() {
@@ -1111,67 +1493,69 @@ final class ScreenRecordingModel: ObservableObject {
         ScreenRecordingHotKeyPurpose.allCases.filter { settings.hotkeys[$0.rawValue] != nil }
     }
 
-    @discardableResult
-    private func registerAllHotKeys() -> Bool {
-        unregisterAllHotKeys()
-        guard settings.shortcut.validationError == nil,
-              SmartCaptureSystemShortcutDetector.conflicts(for: settings.shortcut).isEmpty else {
-            return false
-        }
-        var bindings: [SmartCaptureShortcutBinding] = [settings.shortcut]
-        for purpose in hotKeyOrder {
-            if let binding = settings.hotkeys[purpose.rawValue] {
-                bindings.append(binding)
+    private func acquireShortcut(_ binding: SmartCaptureShortcutBinding) -> Bool {
+        if bindingsByID.values.contains(binding) { return true }
+        nextShortcutID &+= 1
+        let id = nextShortcutID
+        let release: () -> Void
+        if let registerShortcut {
+            guard let acquired = registerShortcut(binding, id) else { return false }
+            release = acquired
+        } else {
+            if hotKeyEventHandler == nil {
+                var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+                let context = ScreenRecordingShortcutContext(model: self)
+                var handler: EventHandlerRef?
+                guard InstallEventHandler(GetApplicationEventTarget(), screenRecordingCarbonEventHandler, 1, &eventType,
+                                          Unmanaged.passUnretained(context).toOpaque(), &handler) == noErr,
+                      let handler else { return false }
+                shortcutContext = context
+                hotKeyEventHandler = handler
             }
+            var ref: EventHotKeyRef?
+            guard RegisterEventHotKey(UInt32(binding.keyCode), ScreenRecordingCarbonHotKey.modifiers(for: binding),
+                                      ScreenRecordingCarbonHotKey.id(for: id), GetApplicationEventTarget(),
+                                      OptionBits(kEventHotKeyNoOptions), &ref) == noErr, let ref else { return false }
+            release = { UnregisterEventHotKey(ref) }
         }
-        var eventType = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
-        let context = ScreenRecordingShortcutContext(model: self)
-        var handler: EventHandlerRef?
-        let handlerStatus = InstallEventHandler(
-            GetApplicationEventTarget(),
-            screenRecordingCarbonEventHandler,
-            1,
-            &eventType,
-            Unmanaged.passUnretained(context).toOpaque(),
-            &handler
-        )
-        guard handlerStatus == noErr, let handler else { return false }
-
-        var registered: [EventHotKeyRef?] = []
-        for (index, binding) in bindings.enumerated() {
-            var hotKey: EventHotKeyRef?
-            let status = RegisterEventHotKey(
-                UInt32(binding.keyCode),
-                ScreenRecordingCarbonHotKey.modifiers(for: binding),
-                ScreenRecordingCarbonHotKey.id(for: UInt32(index)),
-                GetApplicationEventTarget(),
-                OptionBits(kEventHotKeyNoOptions),
-                &hotKey
-            )
-            if status == noErr, let hotKey {
-                registered.append(hotKey)
-            } else if index == 0 {
-                // The primary shortcut must register or nothing works.
-                RemoveEventHandler(handler)
-                self.hotKeyEventHandler = nil
-                return false
-            }
-        }
-        shortcutContext = context
-        hotKeyEventHandler = handler
-        hotKeyRefs = registered
-        errorMessage = nil
+        bindingsByID[id] = binding
+        unregisterByID[id] = release
         return true
     }
 
-    private func unregisterAllHotKeys() {
-        for hotKey in hotKeyRefs {
-            if let hotKey { UnregisterEventHotKey(hotKey) }
+    func performRegisteredHotKey(id: UInt32) {
+        guard let binding = bindingsByID[id] else { return }
+        if settings.shortcut == binding { handleHotKey(index: 0) }
+        else if let position = hotKeyOrder.firstIndex(where: { hotKey(for: $0) == binding }) {
+            handleHotKey(index: position + 1)
         }
-        hotKeyRefs = []
+    }
+
+    @discardableResult
+    private func registerAllHotKeys() -> Bool {
+        guard isRuntimeActive || registerShortcut != nil else { return true }
+        let requested = [settings.shortcut] + hotKeyOrder.compactMap { hotKey(for: $0) }
+        for (id, binding) in bindingsByID where !requested.contains(binding) {
+            unregisterByID.removeValue(forKey: id)?()
+            bindingsByID[id] = nil
+        }
+        var seen = Set<SmartCaptureShortcutBinding>()
+        unavailableShortcuts = Set(requested.filter { binding in
+            !seen.insert(binding).inserted || !binding.isValid || isShortcutInUse?(binding) == true
+                || !SmartCaptureSystemShortcutDetector.conflicts(for: binding).isEmpty || !acquireShortcut(binding)
+        })
+        if !unavailableShortcuts.isEmpty {
+            errorMessage = text("scShortcutRegistrationFailed")
+        } else if errorMessage == text("scShortcutRegistrationFailed") {
+            errorMessage = nil
+        }
+        return unavailableShortcuts.isEmpty
+    }
+
+    private func unregisterAllHotKeys() {
+        for release in unregisterByID.values { release() }
+        unregisterByID.removeAll()
+        bindingsByID.removeAll()
         if let hotKeyEventHandler { RemoveEventHandler(hotKeyEventHandler) }
         hotKeyEventHandler = nil
         shortcutContext = nil

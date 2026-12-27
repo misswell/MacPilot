@@ -29,8 +29,7 @@ enum ScreenRecordingWindowPicker {
     /// from ScreenCaptureKit, which never lists the recorder's non-shareable
     /// capture chrome, so MacPilot's own windows are recordable targets too.
     /// Windows covering less than half of the selection are ignored so a
-    /// sloppy drag falls back to a crop of the display instead of an accidental
-    /// window recording.
+    /// sloppy drag cannot select an unrelated window.
     static func largestOverlap(
         in probes: [ScreenRecordingWindowProbe],
         selection: CGRect
@@ -53,22 +52,82 @@ enum ScreenRecordingWindowPicker {
         return winner
     }
 
-    /// Picks the largest on-screen window of the frontmost application —
-    /// the target of the "record topmost window" hot-key path.
-    static func frontmost(in content: SCShareableContent) -> SCWindow? {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
-        let candidates = content.windows.filter { window in
-            guard let owning = window.owningApplication else { return false }
-            return owning.processID == app.processIdentifier
-                && window.isOnScreen
-                && window.windowLayer == 0
-                && !(window.title ?? "").isEmpty
-                && window.frame.width > 40
-                && window.frame.height > 40
+}
+
+/// Frozen before the countdown. IDs are authoritative, never a fallback
+/// from a missing window to screen pixels at the same coordinates.
+struct RecordingTarget: Sendable {
+    let displayID: CGDirectDisplayID
+    let displayBounds: CGRect
+    let scale: Double
+    let region: CGRect?
+    let windowID: CGWindowID?
+    let processID: pid_t?
+
+    static func localCrop(_ rect: CGRect, in display: CGRect) throws -> CGRect {
+        guard !rect.isNull, !rect.isInfinite, rect.width >= 2, rect.height >= 2,
+              display.contains(rect) else { throw ScreenRecordingError.invalidRegion }
+        return rect.offsetBy(dx: -display.minX, dy: -display.minY)
+    }
+
+    @MainActor
+    static func resolve(mode: ScreenRecordingCaptureMode, rect: CGRect?, frontmost: Bool,
+                        selectedWindow: WindowCaptureTarget? = nil, selectedDisplay: CGDirectDisplayID? = nil) throws -> Self {
+        var windowID: CGWindowID?
+        var processID: pid_t?
+        var region: CGRect?
+        var displayID = selectedDisplay
+        if mode == .application {
+            if frontmost {
+                guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                      let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                        as? [[String: Any]] else { throw ScreenRecordingError.targetUnavailable }
+                let candidates = entries.enumerated().compactMap { index, info -> CaptureWindowCandidate? in
+                    guard info[kCGWindowOwnerPID as String] as? pid_t == pid,
+                          let number = info[kCGWindowNumber as String] as? NSNumber,
+                          let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                          let frame = CGRect(dictionaryRepresentation: bounds), frame.width > 1, frame.height > 1,
+                          let layer = info[kCGWindowLayer as String] as? Int else { return nil }
+                    return CaptureWindowCandidate(windowID: number.uint32Value, processID: pid,
+                        title: info[kCGWindowName as String] as? String, frame: frame, layer: layer, isOnScreen: true, zIndex: index)
+                }
+                let probe = CaptureWindowFocusResolver.probe(processID: pid, mainScreenHeight: NSScreen.screens.first?.frame.height ?? 0)
+                windowID = CaptureWindowFocusResolver.select(probe: probe, candidates: candidates, allowLargestFallback: false).windowID
+                processID = pid
+            } else {
+                guard let selectedWindow, selectedWindow.kind == .normal else { throw ScreenRecordingError.targetUnavailable }
+                windowID = selectedWindow.windowID
+                processID = selectedWindow.ownerPID
+                displayID = selectedWindow.displayID
+            }
+            guard let windowID, windowID != 0, processID != nil else { throw ScreenRecordingError.targetUnavailable }
+        } else if mode == .area {
+            guard let rect, let quartz = SmartCaptureCoordinateConversion.quartzRect(fromAppKitRect: rect) else {
+                throw ScreenRecordingError.invalidRegion
+            }
+            region = quartz
+            if displayID == nil {
+                displayID = NSScreen.screens.first(where: { $0.frame.contains(rect) })?.displayID
+            }
+            guard displayID != nil else { throw ScreenRecordingError.invalidRegion }
         }
-        return candidates.max {
-            $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height
+        if displayID == nil {
+            displayID = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })?.displayID
         }
+        guard let id = displayID, let screen = NSScreen.screens.first(where: { $0.displayID == id }) else {
+            throw ScreenRecordingError.noDisplayFound
+        }
+        let bounds = CGDisplayBounds(id)
+        if let region { _ = try localCrop(region, in: bounds) }
+        return Self(displayID: id, displayBounds: bounds, scale: screen.backingScaleFactor,
+                    region: region, windowID: windowID, processID: processID)
+    }
+
+    static func allowsWindow(bundle: String?, pid: pid_t, settings: ScreenRecordingSettings) -> Bool {
+        if settings.excludeSelf && pid == ProcessInfo.processInfo.processIdentifier { return false }
+        if settings.hideControlCenter && bundle == "com.apple.controlcenter" { return false }
+        guard let bundle else { return settings.blocklist.isEmpty }
+        return !settings.blocklist.contains(bundle)
     }
 }
 
@@ -86,81 +145,36 @@ enum ScreenRecordingCapturePlanner {
         let renderSize: CGSize
     }
 
-    /// Builds the blueprint for the requested mode: a display crop, the
-    /// full display, or a desktop-independent window that follows its
-    /// window if the user moves it mid-recording. The recorder's own
-    /// windows are hidden in every display-wide mode except the capture
-    /// overlays (camera, mouse ring, magnifier, device preview).
-    static func blueprint(
-        content: SCShareableContent,
-        display: SCDisplay,
-        mode: ScreenRecordingCaptureMode,
-        selection: CGRect?,
-        frontmostOnly: Bool,
-        settings: ScreenRecordingSettings
-    ) -> Blueprint {
-        let excludableOwnWindows = content.windows.filter { window in
-            guard window.owningApplication?.bundleIdentifier == Bundle.main.bundleIdentifier else { return false }
-            return !ScreenRecordingModel.capturableOverlayWindowTitles.contains(window.title ?? "")
-        }
-
-        func croppedDisplay(_ quartzRect: CGRect?) -> Blueprint {
-            let localRect = quartzRect
-                .map { $0.intersection(display.frame) }
-                .flatMap { $0.isNull || $0.isEmpty ? nil : $0.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY) }
-            return Blueprint(
-                filter: displayFilter(
-                    content: content,
-                    display: display,
-                    excludableOwnWindows: excludableOwnWindows,
-                    settings: settings
-                ),
-                cropRect: localRect,
-                renderSize: localRect?.size ?? display.frame.size
-            )
-        }
-
-        switch mode {
-        case .fullscreen:
-            return Blueprint(
-                filter: displayFilter(
-                    content: content,
-                    display: display,
-                    excludableOwnWindows: excludableOwnWindows,
-                    settings: settings
-                ),
-                cropRect: nil,
-                renderSize: display.frame.size
-            )
-        case .application:
-            if frontmostOnly, let window = ScreenRecordingWindowPicker.frontmost(in: content) {
-                return Blueprint(
-                    filter: SCContentFilter(desktopIndependentWindow: window),
-                    cropRect: nil,
-                    renderSize: window.frame.size
-                )
+    static func blueprint(content: SCShareableContent, target: RecordingTarget,
+                          settings: ScreenRecordingSettings) throws -> Blueprint {
+        if settings.captureMode == .application {
+            guard let id = target.windowID, let pid = target.processID,
+                  let window = content.windows.first(where: { $0.windowID == id }),
+                  let owner = window.owningApplication, owner.processID == pid,
+                  window.windowLayer == 0, window.isOnScreen, !window.frame.isEmpty else {
+                throw ScreenRecordingError.targetUnavailable
             }
-            guard let selection else { return croppedDisplay(nil) }
-            let probes = content.windows.map { window in
-                ScreenRecordingWindowProbe(
-                    frame: window.frame,
-                    windowLayer: window.windowLayer,
-                    isOnScreen: window.isOnScreen,
-                    bundleID: window.owningApplication?.bundleIdentifier
-                )
+            guard RecordingTarget.allowsWindow(bundle: owner.bundleIdentifier, pid: pid, settings: settings) else {
+                throw ScreenRecordingError.targetExcluded
             }
-            guard let probe = ScreenRecordingWindowPicker.largestOverlap(in: probes, selection: selection),
-                  let window = matchingWindow(in: content, probe: probe) else {
-                return croppedDisplay(selection)
-            }
-            return Blueprint(
-                filter: SCContentFilter(desktopIndependentWindow: window),
-                cropRect: nil,
-                renderSize: window.frame.size
-            )
-        case .area, .audio:
-            return croppedDisplay(selection)
+            return Blueprint(filter: SCContentFilter(desktopIndependentWindow: window), cropRect: nil, renderSize: window.frame.size)
         }
+        guard let display = content.displays.first(where: { $0.displayID == target.displayID }),
+              display.frame == target.displayBounds else { throw ScreenRecordingError.noDisplayFound }
+        let crop: CGRect?
+        if settings.captureMode == .area {
+            guard let selected = target.region else { throw ScreenRecordingError.invalidRegion }
+            crop = try RecordingTarget.localCrop(selected, in: display.frame)
+        } else {
+            crop = nil
+        }
+        let hidden = content.windows.filter { window in
+            guard window.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier else { return false }
+            if ScreenRecordingModel.capturableOverlayWindowTitles.contains(window.title ?? "") { return false }
+            return settings.excludeSelf || window.windowLayer != 0
+        }
+        let filter = displayFilter(content: content, display: display, excludableOwnWindows: hidden, settings: settings)
+        return Blueprint(filter: filter, cropRect: crop, renderSize: crop?.size ?? display.frame.size)
     }
 
     /// Fill color for transparent captured content. `wallpaper` returns nil
@@ -229,29 +243,21 @@ enum ScreenRecordingCapturePlanner {
             }
         }
 
+        // "excepting" reverses the application rule. Never include a
+        // desktop or recorder window from an explicitly excluded application.
+        let excludedPIDs = Set(excludedApplications.map(\.processID))
+        exceptingWindows.removeAll { window in
+            guard let pid = window.owningApplication?.processID else { return false }
+            return excludedPIDs.contains(pid)
+        }
         let filter = SCContentFilter(
             display: display,
             excludingApplications: excludedApplications,
             exceptingWindows: exceptingWindows
         )
-        if #available(macOS 14.2, *), settings.includeMenuBar {
-            filter.includeMenuBar = true
+        if #available(macOS 14.2, *) {
+            filter.includeMenuBar = settings.includeMenuBar
         }
         return filter
-    }
-
-    /// Finds the capture window whose identity matches the selected probe
-    /// (same owning application and the same frame within a point).
-    private static func matchingWindow(in content: SCShareableContent, probe: ScreenRecordingWindowProbe) -> SCWindow? {
-        let probeFrame = probe.frame
-        let probeBundleID = probe.bundleID
-        return content.windows.first { window in
-            guard window.owningApplication?.bundleIdentifier == probeBundleID else { return false }
-            let frame = window.frame
-            return abs(frame.minX - probeFrame.minX) < 1
-                && abs(frame.minY - probeFrame.minY) < 1
-                && abs(frame.width - probeFrame.width) < 1
-                && abs(frame.height - probeFrame.height) < 1
-        }
     }
 }

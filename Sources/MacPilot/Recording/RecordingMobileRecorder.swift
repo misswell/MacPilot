@@ -18,37 +18,45 @@ final class ScreenRecordingMobileRecorder: NSObject {
 
     static let previewWindowTitle = "iDevice Overlayer"
 
-    private var captureSession: AVCaptureSession?
-    private var previewSession: AVCaptureSession?
+    private var runner: RecordingDeviceSessionRunner?
     private var movieOutput: AVCaptureMovieFileOutput?
     private var previewWindow: NSPanel?
-    private var recording = MobileRecordingLifecycle()
+    private var previewID: String?
     private var previewClosedHandler: (() -> Void)?
+    private var recording = MobileRecordingLifecycle()
     private var recordingDelegate: MobileRecordingDelegate?
+    private var destination: URL?
+    private var stopDeadline: Task<Void, Never>?
+    private var recordingID: UUID?
+    var language: AppLanguage = .system
+    private(set) var lastError: String?
+    private(set) var previewReady = false
 
-    // MARK: - Floating preview
-
-    /// Shows a floating preview of the attached device. `onClosed` fires
-    /// when the preview is dismissed so the model can clear its selection.
-    func showPreview(named deviceName: String, onClosed: @escaping () -> Void) {
+    func showPreview(named id: String, onClosed: @escaping () -> Void) {
+        guard !recording.isActive else { return }
         closePreview()
-        // The flag must be on before the device exposes its screen for capture.
+        lastError = nil
         ScreenRecordingDeviceDiscovery.enableMobileDeviceScreenCapture()
-        guard let device = ScreenRecordingDeviceDiscovery.availableMobileDevices().first(where: { $0.localizedName == deviceName }) else {
-            Self.logger.error("Device preview failed: \(deviceName, privacy: .public) not found")
-            onClosed()
-            return
-        }
         let session = AVCaptureSession()
-        session.sessionPreset = .high
-        guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
-            Self.logger.error("Failed to set up device preview")
+        if session.canSetSessionPreset(.high) { session.sessionPreset = .high }
+        guard let device = ScreenRecordingDeviceDiscovery.availableMobileDevices().first(where: { $0.uniqueID == id }),
+              let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
+            lastError = AppText.value("recCameraFailed", language: language)
             onClosed()
             return
         }
         session.addInput(input)
-        session.startRunning()
-        previewSession = session
+        let output = AVCaptureMovieFileOutput()
+        guard session.canAddOutput(output) else {
+            lastError = AppText.value("scRecordingWriterFailed", language: language)
+            onClosed()
+            return
+        }
+        session.addOutput(output)
+        movieOutput = output
+        previewID = id
+        let runner = RecordingDeviceSessionRunner(session)
+        self.runner = runner
 
         let panel = NSPanel(
             contentRect: NSRect(x: 200, y: 200, width: 300, height: 500),
@@ -65,13 +73,13 @@ final class ScreenRecordingMobileRecorder: NSObject {
         panel.titlebarAppearsTransparent = true
 
         let container = CameraPreviewContainerView(frame: NSRect(x: 0, y: 0, width: 300, height: 500))
-        container.configure(session: session, mirrored: false, showPlaceholder: true)
+        container.configure(session: session, mirrored: false, showPlaceholder: true, language: language)
         container.wantsLayer = true
         container.layer?.cornerRadius = 5
         container.layer?.masksToBounds = true
         let closeButton = NSButton(title: "", target: self, action: #selector(closePreviewWindow))
         closeButton.bezelStyle = .circular
-        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close")
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: AppText.value("cancel", language: language))
         closeButton.isBordered = false
         closeButton.frame = NSRect(x: 264, y: 8, width: 24, height: 24)
         container.addSubview(closeButton)
@@ -80,130 +88,104 @@ final class ScreenRecordingMobileRecorder: NSObject {
         panel.orderFront(nil)
         previewWindow = panel
         previewClosedHandler = onClosed
+        runner.start { [weak self] started in
+            guard let self, self.runner === runner else { return }
+            guard started else {
+                self.lastError = AppText.value("recCameraFailed", language: self.language)
+                self.closePreview()
+                return
+            }
+            self.previewReady = true
+            (self.previewWindow?.contentView as? CameraPreviewContainerView)?.hidePlaceholder()
+        }
     }
 
-    @objc private func closePreviewWindow() {
-        closePreview()
-    }
+    @objc private func closePreviewWindow() { closePreview() }
 
     func closePreview() {
-        let hadWindow = previewWindow != nil
-        if let panel = previewWindow { panel.close() }
+        previewWindow?.close()
         previewWindow = nil
-        if let session = previewSession {
-            if session.isRunning { session.stopRunning() }
-            previewSession = nil
+        if !recording.isActive {
+            runner?.stop()
+            runner = nil
+            movieOutput = nil
+            previewReady = false
+            previewID = nil
         }
-        if hadWindow {
-            let handler = previewClosedHandler
-            previewClosedHandler = nil
-            handler?()
-        } else {
-            previewClosedHandler = nil
-        }
+        let handler = previewClosedHandler
+        previewClosedHandler = nil
+        handler?()
     }
 
-    // MARK: - Recording
-
-    /// Records the device screen into a video file. Returns false when the
-    /// device cannot be opened; the completion receives the finished file.
-    func startRecording(
-        named deviceName: String,
-        settings: ScreenRecordingSettings,
-        onCompleted: @escaping (URL?) -> Void
-    ) -> Bool {
+    func startRecording(named id: String, settings: ScreenRecordingSettings,
+                        onCompleted: @escaping (URL?) -> Void) -> Bool {
         guard !recording.isActive else { return false }
-        // The flag must be on before the device exposes its screen for capture.
-        ScreenRecordingDeviceDiscovery.enableMobileDeviceScreenCapture()
-        guard let device = ScreenRecordingDeviceDiscovery.availableMobileDevices().first(where: { $0.localizedName == deviceName }) else {
+        lastError = nil
+        guard previewID == id, previewReady, let output = movieOutput,
+              let video = output.connection(with: .video), video.isEnabled else {
+            lastError = AppText.value("recDeviceStarting", language: language)
             return false
         }
-        let session = AVCaptureSession()
-        session.sessionPreset = .high
-        let preview = AVCaptureSession()
-        preview.sessionPreset = .high
-
-        guard let input = try? AVCaptureDeviceInput(device: device),
-              let previewInput = try? AVCaptureDeviceInput(device: device),
-              session.canAddInput(input),
-              preview.canAddInput(previewInput) else {
-            Self.logger.error("Failed to set up device recording")
-            return false
+        // Keep the device's own muxed audio. Never substitute a Mac microphone.
+        if output.connection(with: .audio)?.isEnabled != true {
+            lastError = AppText.value("recDeviceSilent", language: language)
         }
-
-        let output = AVCaptureMovieFileOutput()
-        guard session.canAddOutput(output) else { return false }
-        session.addInput(input)
-        session.addOutput(output)
-        preview.addInput(previewInput)
-
-        // Mobile devices expose a muxed track; drop the audio connection so
-        // only the screen content is written.
-        if let audioConnection = output.connection(with: .audio) {
-            session.removeConnection(audioConnection)
-        }
-        if let videoConnection = output.connection(with: .video) {
-            output.setOutputSettings(
-                [AVVideoCodecKey: settings.effectiveEncoder == .hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264],
-                for: videoConnection
-            )
-        }
-
-        let folder = ScreenRecordingOutput.folder(for: settings)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withDashSeparatorInDate, .withColonSeparatorInTime]
-        let timestamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        let url = folder.appendingPathComponent("MacPilot-\(timestamp).\(settings.effectiveFormat.fileExtension)")
-
-        guard let id = recording.begin(onCompleted) else { return false }
+        let codec: AVVideoCodecType = settings.effectiveEncoder == .hevc ? .hevc : .h264
+        output.setOutputSettings([AVVideoCodecKey: codec], for: video)
+        let folder: URL
+        do { folder = try ScreenRecordingOutput.prepareFolder(for: settings) }
+        catch { lastError = error.localizedDescription; return false }
+        // AVCaptureMovieFileOutput always writes a QuickTime movie.
+        let url = folder.appendingPathComponent("MacPilot-\(UUID().uuidString).mov")
+        guard let token = recording.begin(onCompleted) else { return false }
         let delegate = MobileRecordingDelegate { [weak self] url, error in
-            Task { @MainActor in
-                self?.handleRecordingFinished(id: id, url: url, error: error)
-            }
+            Task { @MainActor in self?.handleRecordingFinished(id: token, url: url, error: error) }
         }
         recordingDelegate = delegate
-        captureSession = session
-        movieOutput = output
-        session.startRunning()
+        recordingID = token
+        destination = url
         output.startRecording(to: url, recordingDelegate: delegate)
-
-        // Keep the floating preview available while recording.
-        showPreview(named: deviceName) {}
         return true
     }
 
     func stopRecording() {
-        guard let output = movieOutput, recording.requestStop() else { return }
-        // Always ask the output to stop. Gating on `isRunning` skipped the stop
-        // when the session had already been interrupted, which left the movie
-        // output, the session and its open file retained with no completion.
+        guard let output = movieOutput, recording.requestStop(), let id = recordingID, let destination else { return }
         output.stopRecording()
+        stopDeadline = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            self?.handleRecordingFinished(id: id, url: destination, error: ScreenRecordingError.writerCreationFailed)
+        }
     }
 
     private func handleRecordingFinished(id: UUID, url: URL, error: Error?) {
         guard let complete = recording.finish(id) else { return }
+        stopDeadline?.cancel()
+        stopDeadline = nil
         recordingDelegate = nil
-        if captureSession?.isRunning == true { captureSession?.stopRunning() }
-        if previewSession?.isRunning == true { previewSession?.stopRunning() }
-        captureSession = nil
-        movieOutput = nil
+        recordingID = nil
+        destination = nil
         closePreview()
-        if let error, (error as NSError).userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool != true {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            lastError = error?.localizedDescription ?? AppText.value("scRecordingWriterFailed", language: language)
             complete(nil)
-            Self.logger.error("Device recording failed: \(error.localizedDescription, privacy: .public)")
-            ScreenRecordingNotifications.show(
-                titleKey: "scRecordingSaveFailedTitle",
-                bodyKey: "scRecordingSaveFailedBody",
-                arguments: [error.localizedDescription]
-            )
-        } else {
-            ScreenRecordingNotifications.show(
-                titleKey: "scRecordingCompletedTitle",
-                bodyKey: "scRecordingCompletedBody",
-                arguments: [url.lastPathComponent]
-            )
-            complete(url)
+            return
+        }
+        Task { @MainActor [weak self] in
+            let asset = AVURLAsset(url: url)
+            let duration = try? await asset.load(.duration)
+            let tracks = try? await asset.loadTracks(withMediaType: .video)
+            guard let self else { complete(nil); return }
+            if let duration, duration.isNumeric, duration > .zero, tracks?.isEmpty == false {
+                if let error {
+                    self.lastError = error.localizedDescription
+                } else if (try? await asset.loadTracks(withMediaType: .audio).isEmpty) != false {
+                    self.lastError = AppText.value("recDeviceSilent", language: self.language)
+                }
+                complete(url)
+            } else {
+                self.lastError = AppText.value("recDeviceFailed", language: self.language, url.path)
+                complete(nil)
+            }
         }
     }
 }

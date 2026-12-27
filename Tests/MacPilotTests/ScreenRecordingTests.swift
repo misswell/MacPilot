@@ -90,7 +90,7 @@ struct ScreenRecordingTests {
 
     @Test @MainActor func audioSkipsSelectionAndDisabledCountdownCannotStartANewSession() throws {
         let model = ScreenRecordingModel()
-        model.applyLoadedSettings(.init(captureMode: .audio, countdownSeconds: 3), activate: false)
+        model.applyLoadedSettings(.init(captureMode: .audio, capturesSystemAudio: true, countdownSeconds: 3), activate: false)
         var completions: [() -> Void] = []
         var checks = 0
         model.onRequestSelection = { _ in Issue.record("Audio must not request an area") }

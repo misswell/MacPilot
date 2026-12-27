@@ -21,11 +21,19 @@ enum ScreenRecordingNotifications {
         }
     }
 
-    static func show(titleKey: String, bodyKey: String, arguments: [CVarArg] = []) {
+    static func show(titleKey: String, bodyKey: String, arguments: [CVarArg] = [], language: AppLanguage = .system) {
+        let title = AppText.value(titleKey, language: language)
+        let body = AppText.value(bodyKey, language: language, arguments: arguments)
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+            deliver(title: title, body: body)
+        }
+    }
+
+    private static func deliver(title: String, body: String) {
         let content = UNMutableNotificationContent()
-        content.title = AppText.value(titleKey, language: .english)
-        let bodyTemplate = AppText.value(bodyKey, language: .english)
-        content.body = arguments.isEmpty ? bodyTemplate : String(format: bodyTemplate, arguments: arguments)
+        content.title = title
+        content.body = body
         content.sound = UNNotificationSound.default
         let request = UNNotificationRequest(
             identifier: "com.misswell.macpilot.recording.\(UUID().uuidString)",

@@ -1,6 +1,6 @@
 # 截图状态、文件生命周期与捕获可靠性（不变量）
 
-历史事故与任务书：`SCREENSHOT_RELIABILITY_TASK.md`。本文件只记录必须一直成立的规则；索引规则 id 为 `shot-001`…`shot-005`。
+历史事故与任务书：`SCREENSHOT_RELIABILITY_TASK.md`。本文件只记录必须一直成立的规则；索引规则 id 为 `shot-001`…`shot-006`。
 
 ## 单一产物与一次编码
 
@@ -110,3 +110,10 @@
 ## 回归入口
 
 `ScreenshotReliabilityTests`（含 `RefreshHideLedgerTests`、`WindowSelectionLoadingStateTests`、`CapturePixelSizeTests`、`CaptureHistoryServiceTests`、`PostCaptureRoutingTests`、`CaptureArtifactStoreTests`、`RapidCaptureSequenceTests`、`QuickAccessOperationCoordinatorTests`、`ClipboardArtifactLeaseTests`、`CaptureChromeWindowRegistryTests`）、`ScreenCaptureTests`、`ScreenCaptureClipboardRegressionTests`、`SnapzyCaptureTests`、`AnnotationInteractionParityTests`、`SnapzySingleFrameCaptureTests`、`QuickAccessTests`、`ScreenshotPopupCaptureOrderingTests`、`ScreenshotPopupWindowProbeTests`、`ConfigurationSchemaContractTests`、`ConfigStoreTests`。实机验收见 `docs/engineering/acceptance/`（混合 DPI、跨屏、AX 无权限）。
+
+## 录制与媒体交付
+
+- `shot-006` 要求取消后旧倒计时、设备与捕获回调失效。保存结束前退出、更新和关闭模块共用一次收尾。
+- 保持用户选定的显示器、区域、窗口身份和声源。找不到目标必须失败。放大镜只能从已过滤的画面取样。
+- 区分录制、混音、裁剪和 GIF 的文件身份。保留原片，独占交付，失败不移除已有文件。历史与预览互不依赖。
+- 合成素材回归与人工验收见[录屏三阶段清单](../acceptance/recording-workflow-2026-12-27.md)。

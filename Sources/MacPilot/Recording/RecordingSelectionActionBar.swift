@@ -17,6 +17,7 @@ struct RecordingSelectionBarConfiguration {
     let capturesSystemAudio: Bool
     let videoQuality: ScreenRecordingVideoQuality
     let cameraEnabled: Bool
+    var windowOnly = false
 }
 
 struct RecordingSelectionActionBarView: View {
@@ -95,31 +96,33 @@ struct RecordingSelectionActionBarView: View {
                 onAction(.recordingToggleQuality)
             }
 
-            glyphButton(
-                systemImage: cameraEnabled ? "video.fill" : "video.slash.fill",
-                emphasis: cameraEnabled ? .tinted : .dimmed,
-                helpKey: "scRecordingCameraToggle"
-            ) {
-                cameraEnabled.toggle()
-                onAction(.recordingToggleCamera)
-            }
+            if !configuration.windowOnly {
+                glyphButton(
+                    systemImage: cameraEnabled ? "video.fill" : "video.slash.fill",
+                    emphasis: cameraEnabled ? .tinted : .dimmed,
+                    helpKey: "scRecordingCameraToggle"
+                ) {
+                    cameraEnabled.toggle()
+                    onAction(.recordingToggleCamera)
+                }
 
-            pillButton(
-                label: "16:9",
-                isSelected: activeAspect == 16.0 / 9.0,
-                helpKey: "scRecordingAspectHorizontal"
-            ) {
-                activeAspect = 16.0 / 9.0
-                onAction(.recordingAspectLandscape)
-            }
+                pillButton(
+                    label: "16:9",
+                    isSelected: activeAspect == 16.0 / 9.0,
+                    helpKey: "scRecordingAspectHorizontal"
+                ) {
+                    activeAspect = 16.0 / 9.0
+                    onAction(.recordingAspectLandscape)
+                }
 
-            pillButton(
-                label: "9:16",
-                isSelected: activeAspect == 9.0 / 16.0,
-                helpKey: "scRecordingAspectVertical"
-            ) {
-                activeAspect = 9.0 / 16.0
-                onAction(.recordingAspectPortrait)
+                pillButton(
+                    label: "9:16",
+                    isSelected: activeAspect == 9.0 / 16.0,
+                    helpKey: "scRecordingAspectVertical"
+                ) {
+                    activeAspect = 9.0 / 16.0
+                    onAction(.recordingAspectPortrait)
+                }
             }
 
             Spacer(minLength: 0)

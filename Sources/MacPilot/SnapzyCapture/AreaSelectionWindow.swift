@@ -970,6 +970,7 @@ final class AreaSelectionOverlayView: NSView {
 
     removeSelectionActionBars()
     installRecordingSelectionBar(configuration: configuration, actionHandler: actionHandler)
+    if configuration.windowOnly { selectionHandleLayers.forEach { $0.isHidden = true } }
     refreshActiveCursor()
   }
 
@@ -1328,7 +1329,7 @@ final class AreaSelectionOverlayView: NSView {
         ),
         transform: nil
       )
-      handleLayer.isHidden = false
+      handleLayer.isHidden = recordingSelectionConfiguration?.windowOnly == true
     }
 
     let originX = Int(localRect.minX)
@@ -2550,7 +2551,8 @@ final class AreaSelectionOverlayView: NSView {
           capturesMicrophone: config.capturesMicrophone,
           capturesSystemAudio: config.capturesSystemAudio,
           videoQuality: config.videoQuality,
-          cameraEnabled: config.cameraEnabled
+          cameraEnabled: config.cameraEnabled,
+          windowOnly: config.windowOnly
         )
         recordingSelectionActionBar?.removeFromSuperview()
         recordingSelectionActionBar = nil
@@ -3165,7 +3167,11 @@ final class AreaSelectionOverlayView: NSView {
     if isShowingSelectionActions {
       delegate?.overlayViewDidRequestDisplayActivation(self)
       if clickCount >= 2 {
-        delegate?.overlayView(self, didRequestAction: .copy)
+        delegate?.overlayView(self, didRequestAction: recordingSelectionActionBar == nil ? .copy : .recordingStart)
+        return
+      }
+      if recordingSelectionConfiguration?.windowOnly == true, let finalizedSelectionRect,
+         finalizedSelectionRect.contains(point) || hitTestSelectionHandle(at: point) != nil {
         return
       }
       if let handle = hitTestSelectionHandle(at: point), let finalizedSelectionRect {

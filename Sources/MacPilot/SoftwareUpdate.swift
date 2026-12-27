@@ -337,9 +337,19 @@ final class SoftwareUpdater: ObservableObject {
             // 配置恢复不安装任何版本，不会走到这里；按手动安装的规则兜底。
             guard release.version != SoftwareVersion(currentVersion) else { return }
         }
+        var preparedRecorder: ScreenRecordingModel?
         do {
             let manualTransaction = try transaction(for: intent)
             let package = try await downloadAndValidate(release)
+            // The helper has a finite wait for this process. Resolve the
+            // recording before launching it or freezing the configuration.
+            if let recorder = ScreenRecordingModel.terminationOwner,
+               !(await recorder.finishForTermination()) {
+                recorder.showDeliveryFailureIfNeeded()
+                state = intent == .automatic ? .available(release) : .idle
+                return
+            }
+            preparedRecorder = ScreenRecordingModel.terminationOwner
             guard let manualTransaction else {
                 try launchInstaller(for: package)
                 requestTerminateAfterInstall()
@@ -349,6 +359,7 @@ final class SoftwareUpdater: ObservableObject {
             // coordinator terminates the app after the updater takes over.
             try await manualTransaction(release, intent, package)
         } catch {
+            preparedRecorder?.resumeAfterFailedQuit()
             finishFailedInstall(error)
         }
     }
@@ -483,6 +494,8 @@ final class SoftwareUpdater: ObservableObject {
             // A display recovery transaction owns its virtual output. Forced
             // exit must not bypass the asynchronous restoration barrier.
             guard DisplayControlTermination.mayForceExit else { return }
+            if let recorder = ScreenRecordingModel.terminationOwner,
+               recorder.hasPendingWork && !recorder.quitDrained { return }
             exit(0)
         }
     }

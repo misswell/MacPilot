@@ -12,28 +12,52 @@ import AVFoundation
 import AppKit
 import OSLog
 
+/// startRunning and stopRunning are blocking calls. All sessions share a
+/// serial queue so a retired preview stops before a replacement starts.
+final class RecordingDeviceSessionRunner: @unchecked Sendable {
+    private static let queue = DispatchQueue(label: "com.misswell.macpilot.capture.devices", qos: .userInitiated)
+    private let session: AVCaptureSession
+
+    init(_ session: AVCaptureSession) { self.session = session }
+
+    func start(_ completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+        Self.queue.async {
+            self.session.startRunning()
+            let started = self.session.isRunning
+            Task { @MainActor in completion(started) }
+        }
+    }
+
+    func stop() {
+        Self.queue.async {
+            if self.session.isRunning { self.session.stopRunning() }
+        }
+    }
+}
+
 @MainActor
 final class ScreenRecordingCameraOverlay: NSObject {
     private static let logger = Logger(subsystem: "com.misswell.macpilot", category: "ScreenRecordingCameraOverlay")
 
     static let windowTitle = "Camera Overlayer"
 
-    private var session: AVCaptureSession?
+    private var runner: RecordingDeviceSessionRunner?
     private var window: NSPanel?
     private var mirrored = false
 
     /// Shows the floating preview for the given camera, replacing any
     /// existing preview.
-    func show(device: AVCaptureDevice) {
+    func show(device: AVCaptureDevice, language: AppLanguage = .system, onFailure: @escaping () -> Void) {
         close()
         let session = AVCaptureSession()
         guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
-            Self.logger.error("Failed to set up camera preview")
+            onFailure()
             return
         }
         session.addInput(input)
-        session.startRunning()
-        self.session = session
+        let runner = RecordingDeviceSessionRunner(session)
+        self.runner = runner
+        mirrored = true
 
         let panel = NSPanel(
             contentRect: NSRect(x: 200, y: 200, width: 200, height: 200),
@@ -54,36 +78,36 @@ final class ScreenRecordingCameraOverlay: NSObject {
         panel.titlebarAppearsTransparent = true
 
         let container = CameraPreviewContainerView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
-        container.configure(session: session, mirrored: true, showPlaceholder: false)
+        container.configure(session: session, mirrored: mirrored, showPlaceholder: false)
         container.wantsLayer = true
         container.layer?.cornerRadius = 5
         container.layer?.masksToBounds = true
         let flipButton = NSButton(title: "", target: self, action: #selector(flipPreview))
         flipButton.bezelStyle = .circular
-        flipButton.image = NSImage(systemSymbolName: "arrow.left.and.right.righttriangle.left.righttriangle.right.fill", accessibilityDescription: "Flip")
+        flipButton.image = NSImage(systemSymbolName: "arrow.left.and.right.righttriangle.left.righttriangle.right.fill", accessibilityDescription: AppText.value("recFlip", language: language))
         flipButton.frame = NSRect(x: 168, y: 8, width: 24, height: 24)
         flipButton.isBordered = false
         container.addSubview(flipButton)
         panel.contentView = container
         panel.center()
-        panel.orderFront(nil)
         window = panel
+        runner.start { [weak self] started in
+            guard let self, self.runner === runner else { return }
+            if started { self.window?.orderFront(nil) }
+            else { self.close(); onFailure() }
+        }
     }
 
     @objc private func flipPreview() {
         mirrored.toggle()
-        window?.contentView?.subviews
-            .compactMap { $0 as? CameraPreviewContainerView }
-            .first?.setMirrored(mirrored)
+        (window?.contentView as? CameraPreviewContainerView)?.setMirrored(mirrored)
     }
 
     func close() {
         if let panel = window { panel.close() }
         window = nil
-        if let session {
-            if session.isRunning { session.stopRunning() }
-            self.session = nil
-        }
+        runner?.stop()
+        runner = nil
         mirrored = false
     }
 }
@@ -94,7 +118,7 @@ final class CameraPreviewContainerView: NSView {
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var placeholderLabel: NSTextView?
 
-    func configure(session: AVCaptureSession, mirrored: Bool, showPlaceholder: Bool) {
+    func configure(session: AVCaptureSession, mirrored: Bool, showPlaceholder: Bool, language: AppLanguage = .system) {
         wantsLayer = true
         let layer = AVCaptureVideoPreviewLayer(session: session)
         layer.frame = bounds
@@ -111,11 +135,16 @@ final class CameraPreviewContainerView: NSView {
             label.isEditable = false
             label.drawsBackground = false
             label.alignment = .center
-            label.string = AppText.value("scRecordingDeviceLocked", language: .english)
+            label.string = AppText.value("scRecordingDeviceLocked", language: language)
             label.textColor = .white
             addSubview(label)
             placeholderLabel = label
         }
+    }
+
+    func hidePlaceholder() {
+        placeholderLabel?.removeFromSuperview()
+        placeholderLabel = nil
     }
 
     func setMirrored(_ mirrored: Bool) {

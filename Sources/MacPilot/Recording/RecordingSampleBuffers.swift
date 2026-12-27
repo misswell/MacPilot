@@ -72,7 +72,7 @@ func sampleBufferRetimed(_ sampleBuffer: CMSampleBuffer, shiftingBy offset: CMTi
 extension AVAudioPCMBuffer {
     /// Wraps the buffer's PCM payload in a CMSampleBuffer stamped with the
     /// host-time clock, so microphone samples can feed a writer audio input.
-    var hostClockSampleBuffer: CMSampleBuffer? {
+    func hostClockSampleBuffer(at time: AVAudioTime? = nil) -> CMSampleBuffer? {
         var formatDescription: CMFormatDescription?
         guard CMAudioFormatDescriptionCreate(
             allocator: kCFAllocatorDefault,
@@ -87,7 +87,8 @@ extension AVAudioPCMBuffer {
 
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: Int32(format.sampleRate)),
-            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            presentationTimeStamp: time.flatMap { $0.isHostTimeValid ? CMClockMakeHostTimeFromSystemUnits($0.hostTime) : nil }
+                ?? CMClockGetTime(CMClockGetHostTimeClock()),
             decodeTimeStamp: .invalid
         )
         var sampleBuffer: CMSampleBuffer?
@@ -114,6 +115,39 @@ extension AVAudioPCMBuffer {
             bufferList: mutableAudioBufferList
         ) == noErr else { return nil }
 
+        guard CMSampleBufferSetDataReady(sampleBuffer) == noErr else { return nil }
         return sampleBuffer
+    }
+}
+
+enum RecordingAudioSample {
+    /// Sample the first PCM channel for the UI. Never interpret compressed
+    /// packet data as PCM or assume the block buffer is contiguous.
+    static func level(_ sample: CMSampleBuffer) -> Float {
+        guard let format = sample.formatDescription,
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+              asbd.mFormatID == kAudioFormatLinearPCM,
+              let block = sample.dataBuffer else { return 0 }
+        var data: UnsafeMutablePointer<Int8>?
+        var size = 0
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &size,
+                                          totalLengthOut: nil, dataPointerOut: &data) == noErr, let data else { return 0 }
+        let bytes = UnsafeRawPointer(data)
+        let stride = max(1, Int(asbd.mBytesPerFrame))
+        let samples = min(2048, min(sample.numSamples, size / stride))
+        guard samples > 0 else { return 0 }
+        var sum: Float = 0
+        for i in 0..<samples {
+            let value: Float
+            if asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0, asbd.mBitsPerChannel == 32, stride >= 4 {
+                value = bytes.loadUnaligned(fromByteOffset: i * stride, as: Float.self)
+            } else if asbd.mBitsPerChannel == 16, stride >= 2 {
+                value = Float(bytes.loadUnaligned(fromByteOffset: i * stride, as: Int16.self)) / 32768
+            } else if asbd.mBitsPerChannel == 32, stride >= 4 {
+                value = Float(bytes.loadUnaligned(fromByteOffset: i * stride, as: Int32.self)) / 2147483648
+            } else { return 0 }
+            sum += value * value
+        }
+        return min(1, sqrt(sum / Float(samples)))
     }
 }

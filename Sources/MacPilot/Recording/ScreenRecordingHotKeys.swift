@@ -58,7 +58,7 @@ func screenRecordingCarbonEventHandler(
           hotKeyID.signature == ScreenRecordingCarbonHotKey.signature else {
         return status == noErr ? OSStatus(eventNotHandledErr) : status
     }
-    Task { @MainActor in context.model?.handleHotKey(index: Int(hotKeyID.id)) }
+    Task { @MainActor in context.model?.performRegisteredHotKey(id: hotKeyID.id) }
     return noErr
 }
 

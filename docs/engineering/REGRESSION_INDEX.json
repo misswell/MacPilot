@@ -327,6 +327,47 @@
             "（2026-11 侧栏/文字复查）框选后 OCR/贴图/上传/保存/复制/更多/关闭在截图右侧竖向排列且不折叠，工具栏与动作栏不重叠；完整编辑器输入文字并提交后只有字形，没有白色背景板或胶囊。"
           ],
           "evidence_commits": []
+        },
+        {
+          "id": "shot-006-recording-workflow",
+          "module": "screenshot-reliability",
+          "title": "录制退出、捕获范围、声源与媒体交付",
+          "status": "confirmed-potential",
+          "risk_level": "high",
+          "affected_paths": [
+            "Sources/MacPilot/Recording/**",
+            "Sources/MacPilot/ScreenRecording*.swift",
+            "Sources/MacPilot/ScreenCapture.swift",
+            "Sources/MacPilot/SmartScreenshot.swift",
+            "Sources/MacPilot/SnapzyCapture/AreaSelectionWindow.swift",
+            "Sources/MacPilot/SnapzyCapture/SnapzyAreaSelectionController.swift",
+            "Sources/MacPilot/MacPilotApp.swift",
+            "Sources/MacPilot/SoftwareUpdate.swift",
+            "Tests/MacPilotTests/Recording*Tests.swift",
+            "Tests/MacPilotTests/ScreenRecording*Tests.swift"
+          ],
+          "invariants": [
+            "停止必须使未开录请求失效。保存和退出共享一个完成结果，失败保留可恢复文件。",
+            "目标与声源不可用时不得擅自扩大录制范围或替换设备。",
+            "媒体必须保留所选声源。临时文件验证后独占交付，不得覆盖原件、目录或链接。"
+          ],
+          "test_filters": [
+            "ScreenRecordingTests",
+            "RecordingEngineTests",
+            "RecordingWorkflowTests",
+            "RecordingDeliveryTests",
+            "RecordingMediaRegressionTests",
+            "ScreenRecordingPermissionWatcherTests",
+            "CaptureEnhancementsTests",
+            "ScreenCaptureTests",
+            "SnapzyCaptureTests",
+            "ConfigurationSchemaContractTests"
+          ],
+          "extra_test_commands": [],
+          "manual_checks": [
+            "按 docs/engineering/acceptance/recording-workflow-2026-12-27.md 核对异倍率多屏、授权、声源断开、相机、HDR、长录和更新退出。"
+          ],
+          "evidence_commits": []
         }
       ]
     },

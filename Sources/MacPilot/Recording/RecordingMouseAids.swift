@@ -91,10 +91,12 @@ final class ScreenRecordingMouseHighlighter {
     private var ringWindow: NSWindow?
     private var monitor: Any?
     private var showsCursor = true
+    private var highlight = true
 
     /// Registers the global mouse monitor that moves the highlight (and
     /// the magnifier, when enabled) during a recording.
-    func startMonitoring(showsCursor: Bool = true) {
+    func startMonitoring(showsCursor: Bool = true, highlight: Bool = true) {
+        self.highlight = highlight
         self.showsCursor = showsCursor
         guard monitor == nil else { return }
         monitor = NSEvent.addGlobalMonitorForEvents(
@@ -117,7 +119,8 @@ final class ScreenRecordingMouseHighlighter {
     }
 
     private func route(event: NSEvent) {
-        moveRing(for: event)
+        guard monitor != nil else { return }
+        if highlight { moveRing(for: event) }
         ScreenRecordingMagnifier.shared.follow(event: event)
     }
 
@@ -130,7 +133,7 @@ final class ScreenRecordingMouseHighlighter {
             ringWindow.orderOut(nil)
             return
         }
-        let location = event.locationInWindow
+        let location = NSEvent.mouseLocation
         var frame = ringWindow.frame
         frame.origin = NSPoint(x: location.x - frame.width / 2, y: location.y - frame.height / 2)
         ringWindow.contentView = NSHostingView(
@@ -188,99 +191,69 @@ final class ScreenRecordingMagnifier {
     static let shared = ScreenRecordingMagnifier()
 
     private var magnifierWindow: NSWindow?
-    private var isEnabled = false
-    private var isCapturing = false
-    /// ScreenCaptureKit content cached per display; re-queried only when
-    /// the cursor moves to another display. The magnifier refreshes many
-    /// times per second, and a full content query per refresh is the
-    /// expensive part.
-    private var cachedContent: SCShareableContent?
-    private var cachedDisplayID: CGDirectDisplayID?
+    private weak var engine: ScreenRecordingEngine?
+    private var task: Task<Void, Never>?
+    private var generation = UUID()
+    private var pending: CGPoint?
 
-    func toggle() {
-        isEnabled.toggle()
-        if !isEnabled {
-            magnifierWindow?.orderOut(nil)
-        }
+    func toggle(engine: ScreenRecordingEngine) -> Bool {
+        if self.engine != nil { stop(); return false }
+        self.engine = engine
+        refresh()
+        return true
     }
 
     func stop() {
-        isEnabled = false
+        generation = UUID()
+        task?.cancel()
+        task = nil
+        pending = nil
+        engine = nil
         magnifierWindow?.orderOut(nil)
+        magnifierWindow = nil
     }
 
-    /// Moves the magnifier to the event location and refreshes its zoomed
-    /// snapshot. Only the 134×116 pt region around the cursor is captured
-    /// (rendered at 3× into a 402×348 image), and snapshot refreshes are
-    /// throttled: while one capture is in flight the window just follows
-    /// the cursor.
     func follow(event: NSEvent) {
-        guard isEnabled, event.type != .scrollWheel else { return }
-        if magnifierWindow == nil {
-            magnifierWindow = makeWindow()
-        }
-        guard !isCapturing else { return }
-        isCapturing = true
-        Task { @MainActor [weak self] in
-            defer { self?.isCapturing = false }
-            guard let self, self.isEnabled, let window = self.magnifierWindow else { return }
-            let location = NSEvent.mouseLocation
-            guard let image = await self.zoomedSnapshot(around: location) else { return }
-            var frame = window.frame
-            frame.origin = NSPoint(x: location.x - frame.width / 2, y: location.y - frame.height / 2)
-            window.contentView = NSHostingView(
-                rootView: MagnifierContentView(snapshot: image)
-            )
-            window.setFrameOrigin(frame.origin)
-            window.orderFront(nil)
+        guard engine != nil, event.type != .scrollWheel else { return }
+        refresh()
+    }
+
+    private func refresh() {
+        guard let engine else { return }
+        pending = NSEvent.mouseLocation
+        guard task == nil else { return }
+        let token = generation
+        task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if self.generation == token { self.task = nil } }
+            while let point = self.pending, !Task.isCancelled {
+                self.pending = nil
+                let image = await engine.magnifiedImage(at: point)
+                guard self.generation == token, self.engine === engine, !Task.isCancelled else { return }
+                guard let image else { self.magnifierWindow?.orderOut(nil); continue }
+                let window = self.magnifierWindow ?? self.makeWindow()
+                self.magnifierWindow = window
+                window.contentView = NSHostingView(rootView: MagnifierContentView(snapshot: NSImage(cgImage: image, size: .zero)))
+                guard let bounds = engine.magnifierBounds,
+                      let origin = Self.placement(at: point, size: window.frame.size, in: bounds) else {
+                    window.orderOut(nil)
+                    continue
+                }
+                window.setFrameOrigin(origin)
+                window.orderFront(nil)
+            }
         }
     }
 
-    /// Captures the region around `location` at 3× magnification, using the
-    /// cached ScreenCaptureKit content when the cursor stays on the same
-    /// display.
-    private func zoomedSnapshot(around location: NSPoint) async -> NSImage? {
-        guard let display = await displayUnderCursor(at: location) else { return nil }
-        let localOrigin = CGPoint(
-            x: location.x - display.frame.minX,
-            y: location.y - display.frame.minY
-        )
-        let cropRect = CGRect(origin: localOrigin, size: .zero)
-            .insetBy(dx: -67, dy: -58)
-            .intersection(CGRect(origin: .zero, size: display.frame.size))
-        guard !cropRect.isNull, !cropRect.isEmpty else { return nil }
-
-        let ownApplications = cachedContent?.applications.filter {
-            $0.bundleIdentifier == Bundle.main.bundleIdentifier
-        } ?? []
-        let filter = SCContentFilter(display: display, excludingApplications: ownApplications, exceptingWindows: [])
-        let configuration = SCStreamConfiguration()
-        configuration.sourceRect = cropRect
-        configuration.width = max(2, Int(cropRect.width) * 3)
-        configuration.height = max(2, Int(cropRect.height) * 3)
-        configuration.showsCursor = false
-        configuration.captureResolution = .best
-        guard let cgImage = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) else {
-            return nil
-        }
-        return NSImage(cgImage: cgImage, size: cropRect.size)
-    }
-
-    /// The SCDisplay under `location`, refreshing the cached shareable
-    /// content only when the cursor switches displays.
-    private func displayUnderCursor(at location: NSPoint) async -> SCDisplay? {
-        if let content = cachedContent,
-           let display = content.displays.first(where: { $0.frame.contains(location) }),
-           let id = NSScreen.screenWithMouse?.displayID,
-           id == cachedDisplayID {
-            return display
-        }
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else {
-            return nil
-        }
-        cachedContent = content
-        cachedDisplayID = NSScreen.screenWithMouse?.displayID
-        return content.displays.first(where: { $0.frame.contains(location) }) ?? content.displays.first
+    /// Keep the magnifier out of its own 134 × 116 source. On a tiny
+    /// selection it is safer to hide it than magnify the previous overlay.
+    static func placement(at point: CGPoint, size: CGSize, in bounds: CGRect) -> CGPoint? {
+        guard bounds.contains(point), bounds.width >= size.width, bounds.height >= size.height else { return nil }
+        let x = min(max(point.x - size.width / 2, bounds.minX), bounds.maxX - size.width)
+        let y = min(max(point.y - size.height / 2, bounds.minY), bounds.maxY - size.height)
+        return [CGPoint(x: point.x + 76, y: y), CGPoint(x: point.x - size.width - 76, y: y),
+                CGPoint(x: x, y: point.y + 68), CGPoint(x: x, y: point.y - size.height - 68)]
+            .first { bounds.contains(CGRect(origin: $0, size: size)) }
     }
 
     private func makeWindow() -> NSWindow {

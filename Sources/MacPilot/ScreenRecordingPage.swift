@@ -8,10 +8,12 @@
 //
 
 import SwiftUI
+import AVFoundation
 
 struct ScreenRecordingPageView: View {
     @EnvironmentObject private var model: MacPilotModel
     @ObservedObject var recording: ScreenRecordingModel
+    @State private var freeSpace: Int64?
     @State private var editingShortcut = false
     @State private var editingHotKey: ScreenRecordingHotKeyPurpose?
     @State private var blocklistApps: [ScreenBlocklistApp] = []
@@ -28,12 +30,15 @@ struct ScreenRecordingPageView: View {
 
                 statusCard
                 devicesCard
-                videoCard
-                audioCard
-                behaviorCard
+                Group {
+                    videoCard
+                    audioCard
+                    behaviorCard
+                }
+                .disabled(recording.isBusy)
                 outputCard
-                hotKeysCard
-                blocklistCard
+                hotKeysCard.disabled(recording.isBusy)
+                blocklistCard.disabled(recording.isBusy)
             }
             .padding(.horizontal, 36).padding(.top, 34).padding(.bottom, 30)
         }
@@ -99,13 +104,19 @@ struct ScreenRecordingPageView: View {
                     .padding(.vertical, 5)
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
                 Button(t("scChangeShortcut")) { editingShortcut = true }
+                    .disabled(recording.isBusy)
                     .buttonStyle(.bordered)
             }
 
             Divider()
 
             HStack(spacing: 14) {
-                if recording.state == .recording || recording.state == .paused || recording.state == .stopping {
+                if recording.isDeviceRecording {
+                    Button(t("scRecordingStopDeviceRecording")) { recording.stop() }
+                        .macPilotProminentButtonStyle()
+                        .disabled(recording.state == .stopping)
+                    Text(formattedDuration).monospacedDigit()
+                } else if recording.state == .recording || recording.state == .paused || recording.state == .stopping {
                     if recording.state == .recording {
                         Button(t("scRecordingPause")) { recording.pause() }
                             .buttonStyle(.bordered)
@@ -117,27 +128,44 @@ struct ScreenRecordingPageView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(.red)
                         .disabled(recording.state == .stopping)
+                    if recording.state != .stopping {
+                        if recording.canSaveFrame {
+                            Button { recording.saveFrame() } label: {
+                                Image(systemName: "camera")
+                            }
+                            .help(t("scRecordingHotKeySaveFrame"))
+                        }
+                        Button(t("recDiscard"), role: .destructive) { recording.confirmDiscard() }
+                    }
                     Text(formattedDuration)
                         .font(.system(.title3, design: .monospaced).weight(.semibold))
                         .foregroundStyle(recording.state == .paused ? .orange : .red)
-                } else if recording.state == .preparing {
-                    Button(t("scRecordingCancel")) { recording.cancel() }
-                        .buttonStyle(.bordered)
-                    Text(t("scRecordingPreparing"))
-                        .foregroundStyle(.secondary)
+                } else if recording.isPending {
+                    Button(t("recCancelStart")) { recording.stop() }
+                    Text(statusText).foregroundStyle(.secondary)
                 } else {
                     Button(t("scRecordingStart")) { recording.start() }
-                        .buttonStyle(.borderedProminent)
+                        .macPilotProminentButtonStyle()
                         .controlSize(.large)
-                    if recording.isDeviceRecording {
-                        Button(t("scRecordingStopDeviceRecording")) { recording.stopDeviceRecording() }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.red)
+                        .disabled(!recording.hasValidSources || recording.isBusy)
+                    if !recording.hasValidSources {
+                        Text(t("recSelectSource")).foregroundStyle(.orange)
                     }
                 }
                 Spacer()
             }
 
+            if recording.state == .recording, let plan = recording.activeSettings, !recording.isDeviceRecording {
+                if plan.captureMode != .audio {
+                    Text(t("scRecordingEncoder") + " · " + t(plan.effectiveEncoder.titleKey)).font(.caption)
+                }
+                if plan.capturesMicrophone { ProgressView(t("scRecordingMicrophone"), value: recording.microphoneLevel) }
+                if plan.capturesSystemAudio { ProgressView(t("scRecordingSystemAudio"), value: recording.systemAudioLevel) }
+            }
+            if !recording.unavailableShortcuts.isEmpty {
+                Text(t("recKeysFailed", recording.unavailableShortcuts.map(\.displayName).sorted().joined(separator: ", ")))
+                    .font(.caption).foregroundStyle(.orange)
+            }
             if let error = recording.errorMessage {
                 Label(error, systemImage: "xmark.octagon.fill")
                     .font(.caption)
@@ -154,6 +182,8 @@ struct ScreenRecordingPageView: View {
     }
 
     private var statusText: String {
+        if recording.isCountingDown { return t("recCountdown") }
+        if recording.isSelecting || recording.isPreparingRecording { return t("scRecordingPreparing") }
         switch recording.state {
         case .idle: return t("scRecordingIdle")
         case .preparing: return t("scRecordingPreparing")
@@ -180,7 +210,7 @@ struct ScreenRecordingPageView: View {
                     }
                     ForEach(recording.availableCameras, id: \.uniqueID) { camera in
                         Button(camera.localizedName) {
-                            recording.toggleCameraOverlay(named: camera.localizedName)
+                            recording.toggleCameraOverlay(named: camera.uniqueID, forSession: recording.isBusy)
                         }
                     }
                 } label: {
@@ -191,6 +221,10 @@ struct ScreenRecordingPageView: View {
                 }
                 .frame(width: 240)
             }
+            .disabled(recording.presenterActive || (!recording.canShowOverlays && recording.selectedCameraName.isEmpty))
+            if recording.settings.captureMode == .application || recording.activeSettings?.captureMode == .application {
+                Text(t("recWindowOverlay")).font(.caption).foregroundStyle(.secondary)
+            }
             row(t("scRecordingDeviceRow")) {
                 Menu {
                     if recording.availableCaptureDevices.isEmpty {
@@ -198,7 +232,7 @@ struct ScreenRecordingPageView: View {
                     }
                     ForEach(recording.availableCaptureDevices, id: \.uniqueID) { device in
                         Button(device.localizedName) {
-                            recording.toggleDevicePreview(named: device.localizedName)
+                            recording.toggleDevicePreview(named: device.uniqueID)
                         }
                     }
                 } label: {
@@ -209,18 +243,15 @@ struct ScreenRecordingPageView: View {
                 }
                 .frame(width: 240)
             }
-            HStack(spacing: 12) {
-                if recording.isDeviceRecording {
-                    Button(t("scRecordingStopDeviceRecording")) { recording.stopDeviceRecording() }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                } else if !recording.selectedDeviceName.isEmpty {
-                    Button(t("scRecordingStartDeviceRecording")) {
-                        recording.startDeviceRecording(named: recording.selectedDeviceName)
-                    }
-                    .buttonStyle(.borderedProminent)
+            .disabled(recording.isBusy)
+            if !recording.selectedDeviceID.isEmpty && !recording.isBusy {
+                Button(t("scRecordingStartDeviceRecording")) {
+                    recording.startDeviceRecording(named: recording.selectedDeviceID)
                 }
-                Spacer()
+                .macPilotProminentButtonStyle()
+            }
+            if !recording.availableCaptureDevices.isEmpty {
+                Text(t("recMobileAudio")).font(.caption).foregroundStyle(.secondary)
             }
             Text(t("scRecordingCameraHint"))
                 .font(.caption)
@@ -277,7 +308,7 @@ struct ScreenRecordingPageView: View {
             }
             row(t("scRecordingEncoder")) {
                 Picker("", selection: Binding(
-                    get: { recording.settings.encoder },
+                    get: { recording.settings.effectiveEncoder },
                     set: { recording.setEncoder($0) }
                 )) {
                     ForEach(ScreenRecordingVideoEncoder.allCases) { encoder in
@@ -286,7 +317,7 @@ struct ScreenRecordingPageView: View {
                 }
                 .labelsHidden()
                 .frame(width: 240)
-                .disabled(recording.settings.withAlpha)
+                .disabled(recording.settings.withAlpha || recording.settings.recordHDR)
             }
             row(t("scRecordingVideoQuality")) {
                 Picker("", selection: Binding(
@@ -342,7 +373,7 @@ struct ScreenRecordingPageView: View {
             flag(t("scRecordingHDR"), isOn: Binding(get: { recording.settings.recordHDR }, set: { recording.setRecordHDR($0) }))
             flag(t("scRecordingHighRes"), isOn: Binding(get: { recording.settings.highRes }, set: { recording.setHighRes($0) }))
             flag(t("scRecordingCursor"), isOn: Binding(get: { recording.settings.showsCursor }, set: { recording.setShowsCursor($0) }))
-            Text(t("scRecordingAlphaHint"))
+            Text(t("recHDRAlpha"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -358,35 +389,45 @@ struct ScreenRecordingPageView: View {
             if recording.settings.capturesMicrophone {
                 row(t("scRecordingMicDevice")) {
                     Picker("", selection: Binding(
-                        get: { recording.settings.microphoneDeviceName },
+                        get: { recording.microphoneChoice },
                         set: { recording.setMicrophoneDeviceName($0) }
                     )) {
-                        Text("default").tag("default")
+                        Text(t("recDefaultMic")).tag("default")
+                        if !recording.hasSelectedMicrophone {
+                            Text(t("recMissingMic")).tag(recording.microphoneChoice)
+                        }
                         ForEach(recording.availableMicrophones, id: \.uniqueID) { device in
-                            Text(device.localizedName).tag(device.localizedName)
+                            Text(device.localizedName).tag(device.uniqueID)
                         }
                     }
                     .labelsHidden()
                     .frame(width: 240)
                 }
-                flag(t("scRecordingEchoCancellation"), isOn: Binding(get: { recording.settings.microphoneEchoCancellation }, set: { recording.setMicrophoneEchoCancellation($0) }))
-                row(t("scRecordingDucking")) {
-                    Picker("", selection: Binding(
-                        get: { recording.settings.audioDuckingLevel },
-                        set: { recording.setAudioDuckingLevel($0) }
-                    )) {
-                        ForEach(ScreenRecordingAudioDuckingLevel.allCases) { level in
-                            Text(t(level.titleKey)).tag(level)
+                if recording.microphoneChoice == "default" {
+                    flag(t("scRecordingEchoCancellation"), isOn: Binding(get: { recording.settings.microphoneEchoCancellation }, set: { recording.setMicrophoneEchoCancellation($0) }))
+                    row(t("scRecordingDucking")) {
+                        Picker("", selection: Binding(
+                            get: { recording.settings.audioDuckingLevel },
+                            set: { recording.setAudioDuckingLevel($0) }
+                        )) {
+                            ForEach(ScreenRecordingAudioDuckingLevel.allCases) { level in
+                                Text(t(level.titleKey)).tag(level)
+                            }
                         }
+                        .labelsHidden()
+                        .frame(width: 200)
+                        .disabled(!recording.settings.microphoneEchoCancellation)
                     }
-                    .labelsHidden()
-                    .frame(width: 200)
-                    .disabled(!recording.settings.microphoneEchoCancellation)
+                } else {
+                    Text(t("recExternalMic")).font(.caption).foregroundStyle(.secondary)
                 }
-                flag(t("scRecordingRemuxAudio"), isOn: Binding(get: { recording.settings.remuxAudio }, set: { recording.setRemuxAudio($0) }))
-                Text(recording.settings.remuxAudio ? t("scRecordingMicTrackHint") : t("scRecordingRemuxHint"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if recording.settings.capturesSystemAudio {
+                    let forced = recording.settings.needsLosslessMix
+                    flag(t("scRecordingRemuxAudio"), isOn: Binding(get: { forced || recording.settings.remuxAudio }, set: { recording.setRemuxAudio($0) }))
+                        .disabled(forced)
+                    Text(t(forced ? "recFlacMix" : recording.settings.remuxAudio ? "recMixed" : "recSeparate"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Divider()
             row(t("scRecordingAudioFormat")) {
@@ -421,6 +462,7 @@ struct ScreenRecordingPageView: View {
     private var behaviorCard: some View {
         SettingsCard {
             Text(t("scRecordingBehaviorGroup")).font(.headline)
+            Button(t("recAllowNotifications")) { recording.requestNotifications() }
             row(t("scRecordingCountdown")) {
                 Stepper(value: Binding(
                     get: { recording.settings.countdownSeconds },
@@ -461,6 +503,7 @@ struct ScreenRecordingPageView: View {
                 flag(t("scRecordingPreventSleep"), isOn: Binding(get: { recording.settings.preventSleep }, set: { recording.setPreventSleep($0) }))
                 flag(t("scRecordingShowController"), isOn: Binding(get: { recording.settings.showRecordingController }, set: { recording.setShowRecordingController($0) }))
                 flag(t("scRecordingShowPrepareBar"), isOn: Binding(get: { recording.settings.showsPrepareBar }, set: { recording.setShowsPrepareBar($0) }))
+                flag(t("recKeepHistory"), isOn: Binding(get: { recording.settings.keepRecordingHistory }, set: { recording.setKeepRecordingHistory($0) }))
                 flag(t("scRecordingShowPreview"), isOn: Binding(get: { recording.settings.showPreviewAfterRecord }, set: { recording.setShowPreviewAfterRecord($0) }))
             }
         }
@@ -471,6 +514,26 @@ struct ScreenRecordingPageView: View {
     private var outputCard: some View {
         SettingsCard {
             Text(t("scRecordingOutputGroup")).font(.headline)
+            let directory = ScreenRecordingOutput.folder(for: recording.settings)
+            Text(directory.path).textSelection(.enabled).font(.caption).foregroundStyle(.secondary)
+                .task(id: directory) {
+                    freeSpace = nil
+                    let available = await Task.detached(priority: .utility) {
+                        ScreenRecordingOutput.availableSpace(in: directory)
+                    }.value
+                    if !Task.isCancelled { freeSpace = available }
+                }
+            if let freeSpace {
+                Text(t("recFreeSpace", ByteCountFormatter.string(fromByteCount: freeSpace, countStyle: .file)))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button(t("recChooseFolder")) { recording.chooseOutputFolder() }.disabled(recording.isBusy)
+                Button(t("recResetFolder")) { recording.setOutputFolder(nil) }
+                    .disabled(recording.settings.outputFolder.isEmpty || recording.isBusy)
+                Button(t("scRecordingOpenFolder")) { recording.openOutputFolder() }
+            }
+            Divider()
             row(t("scRecordingGIFFPS")) {
                 Picker("", selection: Binding(
                     get: { recording.settings.gifFramesPerSecond },
@@ -495,22 +558,17 @@ struct ScreenRecordingPageView: View {
                 .labelsHidden()
                 .frame(width: 200)
             }
-            HStack {
-                Button(t("scRecordingOpenFolder")) { recording.openOutputFolder() }
-                    .buttonStyle(.bordered)
-                if let url = recording.lastRecordingURL {
-                    Text(t("scRecordingLastFile", url.lastPathComponent))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Button(recording.isConvertingGIF ? t("scRecordingConvertingGIF") : t("scRecordingExportGIF")) {
-                        recording.convertLastRecordingToGIF()
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(recording.isConvertingGIF || recording.state != .idle)
+            if let url = recording.lastRecordingURL {
+                Text(t("scRecordingLastFile", url.lastPathComponent))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                if let source = recording.gifSource {
+                    RecordingGIFClipView(recording: recording, url: source)
+                        .id(source)
                 }
-                Spacer()
+                if let gif = recording.lastGIFURL {
+                    Button(gif.lastPathComponent) { NSWorkspace.shared.activateFileViewerSelecting([gif]) }
+                }
             }
         }
     }
@@ -546,17 +604,22 @@ struct ScreenRecordingPageView: View {
 
     private var blocklistCard: some View {
         SettingsCard {
-            Text(t("scRecordingBlocklist")).font(.headline)
+            HStack {
+                Text(t("scRecordingBlocklist")).font(.headline)
+                Spacer()
+                Button(t("recRefresh")) { blocklistApps = ScreenBlocklistApp.runningApps() }
+            }
             Text(t("scRecordingBlocklistHint"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if blocklistApps.isEmpty {
+            let apps = ScreenBlocklistApp.includingSaved(blocklistApps, saved: recording.settings.blocklist)
+            if apps.isEmpty {
                 Text(t("scRecordingBlocklistEmpty"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 10) {
-                ForEach(blocklistApps) { app in
+                ForEach(apps) { app in
                     Toggle(app.name, isOn: Binding(
                         get: { recording.settings.blocklist.contains(app.bundleID) },
                         set: { included in
@@ -576,12 +639,87 @@ struct ScreenRecordingPageView: View {
     }
 }
 
+private struct RecordingGIFClipView: View {
+    @ObservedObject var recording: ScreenRecordingModel
+    let url: URL
+    @State private var duration: Double?
+    @State private var start: Double = 0
+    @State private var end: Double = 0
+    @State private var thumbnail: NSImage?
+    @State private var failed = false
+
+    private func t(_ key: String, _ args: CVarArg...) -> String {
+        AppText.value(key, language: recording.language, arguments: args)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if failed {
+                Text(t("scRecordingGIFSourceUnavailable")).foregroundStyle(.orange)
+            } else if recording.isConvertingGIF {
+                ProgressView(t("scRecordingConvertingGIF"), value: recording.gifProgress)
+                Button(t("cancel")) { recording.cancelGIF() }
+            } else if let duration {
+                HStack {
+                    if let thumbnail {
+                        Image(nsImage: thumbnail).resizable().scaledToFit().frame(width: 100, height: 70)
+                    }
+                    VStack {
+                        SettingsSlider(value: $start, in: 0...duration, step: 0.1, label: t("recClipStart"),
+                                       format: { String(format: "%.1f s", $0) })
+                        SettingsSlider(value: $end, in: 0...duration, step: 0.1, label: t("recClipEnd"),
+                                       format: { String(format: "%.1f s", $0) })
+                    }
+                }
+                let count = Int(ceil(max(0, end - start) * Double(recording.settings.gifFramesPerSecond)))
+                HStack {
+                    Button(t("scRecordingExportGIF")) {
+                        guard start < end else { return }
+                        recording.convertLastRecordingToGIF(range: start..<end)
+                    }
+                    .disabled(recording.isBusy || count == 0 || count > ScreenRecordingGIFConverter.maxFrames)
+                    Text(t(count > ScreenRecordingGIFConverter.maxFrames ? "recClipTooLong" : "recClipFrames", count))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .task {
+            let asset = AVURLAsset(url: url)
+            guard let seconds = try? await asset.load(.duration).seconds,
+                  seconds.isFinite, seconds > 0, seconds < Double(Int.max / 60),
+                  let tracks = try? await asset.loadTracks(withMediaType: .video), !tracks.isEmpty else {
+                failed = true
+                return
+            }
+            duration = seconds
+            end = min(seconds, 10)
+        }
+        .task(id: start) {
+            do {
+                try await Task.sleep(for: .milliseconds(140))
+                let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+                generator.appliesPreferredTrackTransform = true
+                generator.maximumSize = CGSize(width: 240, height: 140)
+                let result = try await generator.image(at: CMTime(seconds: start, preferredTimescale: 600))
+                try Task.checkCancellation()
+                thumbnail = NSImage(cgImage: result.image, size: .zero)
+            } catch { if !Task.isCancelled { thumbnail = nil } }
+        }
+    }
+}
+
 /// A regular GUI application offered in the recording blocklist editor.
 struct ScreenBlocklistApp: Identifiable, Equatable {
     let bundleID: String
     let name: String
 
     var id: String { bundleID }
+
+    static func includingSaved(_ running: [Self], saved: [String]) -> [Self] {
+        var seen = Set<String>()
+        let active = running.filter { seen.insert($0.bundleID).inserted }
+        return active + saved.filter { seen.insert($0).inserted }.map { Self(bundleID: $0, name: $0) }
+    }
 
     static func runningApps() -> [ScreenBlocklistApp] {
         NSWorkspace.shared.runningApplications
@@ -763,7 +901,10 @@ struct ScreenRecordingHotKeyEditorSheet: View {
 
     private func save() {
         guard let binding = candidateBinding else { return }
-        recording.setHotKey(purpose, binding)
-        dismiss()
+        if recording.setHotKey(purpose, binding) {
+            dismiss()
+        } else {
+            validationMessage = recording.errorMessage
+        }
     }
 }

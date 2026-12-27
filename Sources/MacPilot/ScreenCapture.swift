@@ -674,6 +674,8 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     /// when a recording starts in area/application mode.
     /// The engine converts to Quartz once, at the ScreenCaptureKit boundary.
     var onRecordingSelection: ((CGRect, ScreenRecordingCaptureMode) -> Void)?
+    var onRecordingTarget: ((AreaSelectionResult) -> Void)?
+    var onRecordingSelectionEnded: ((String?) -> Void)?
     /// Receives non-terminal recording-bar changes and the final start/settings
     /// action with the same global AppKit rectangle.
     var onRecordingSelectionAction: ((CGRect, ScreenRecordingCaptureMode, AreaSelectionAction) -> Void)?
@@ -694,8 +696,12 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     private var didPerformStartupTempCleanup = false
     private var annotationControllers: [UUID: SmartAnnotationWindowController] = [:]
 
+    var shouldShowRecordingPreview: () -> Bool = { true }
+    var shouldKeepRecordingHistory: () -> Bool = { true }
+    var mediaHistoryDefaults: UserDefaults = .standard
+
     private func makeSmartCaptureController() -> SmartScreenshotController {
-        SmartScreenshotController(
+        let controller = SmartScreenshotController(
         language: { [weak self] in self?.language ?? .system },
         onCapture: { [weak self] image, intent, mode in
             self?.handleSmartCapture(image, intent: intent, mode: mode)
@@ -769,6 +775,11 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         onDelayedAreaCapture: { [weak self] in self?.startDelayedAreaCapture() },
         onQuickCopySave: { [weak self] image in self?.saveSmartCaptureQuickCopy(image) }
         )
+        controller.onMediaExport = { [weak self] url in
+            guard let self else { return }
+            self.showRecordingQuickAccess(url: url, showPreview: self.shouldShowRecordingPreview())
+        }
+        return controller
     }
 
     private func configureQuickAccessBridge() {
@@ -1314,9 +1325,22 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     }
 
     func startRecordingSelection(mode: ScreenRecordingCaptureMode) {
-        guard mode != .fullscreen else { return }
-        startSelection(mode: mode == .application ? .recordingApplication : .recordingArea)
+        guard mode == .area || mode == .application else { return }
+        guard ensureCapturePermissions() else {
+            onRecordingSelectionEnded?(AppText.value("scRecordingPermissionRequired", language: language))
+            return
+        }
+        let controller = ensureSmartCapture()
+        controller.recordingTargetSelected = { [weak self] in self?.onRecordingTarget?($0) }
+        controller.recordingSelectionAborted = { [weak self] in self?.onRecordingSelectionEnded?($0) }
+        var bar = recordingSelectionConfiguration?()
+        bar?.windowOnly = mode == .application
+        let session = controller.startSnapzySelection(mode: mode == .application ? .recordingApplication : .recordingArea,
+                                                     recordingConfiguration: bar)
+        if session == nil { onRecordingSelectionEnded?(AppText.value("recSelectionBusy", language: language)) }
     }
+
+    func cancelRecordingSelection() { smartCapture?.cancelRecordingSelection() }
 
     func startApplicationWindowCapture() {
         startSelection(mode: .applicationWindow)
@@ -1536,45 +1560,52 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         )
     }
 
-    func showRecordingQuickAccess(url: URL) {
-        recordMediaHistory(url)
+    func showRecordingQuickAccess(url: URL, showPreview: Bool = true) {
+        let persist = shouldKeepRecordingHistory()
+        guard let item = recordMediaHistory(url, persist: persist), showPreview else { return }
         ensureSmartCapture().showQuickAccess(mediaURL: url) { [weak self] in
-            self?.deleteRecordedMedia(url)
+            guard let self else { return false }
+            return await self.deleteRecordedMedia(item, persisted: persist)
         }
     }
 
-    /// The recording card and history use the same file identity checks.
-    func deleteRecordedMedia(_ url: URL) {
-        guard let item = captureHistory.first(where: { $0.url == url && $0.kind.isMedia }) else {
+    func deleteRecordedMedia(_ original: SmartCaptureHistoryItem, persisted: Bool) async -> Bool {
+        let current = persisted ? captureHistory.first { $0.id == original.id } : original
+        guard let item = current, item.kind.isMedia, item.fileIdentity == original.fileIdentity,
+              CaptureHistoryFileStatus.check(item) == .available else {
             historyFileError = AppText.value("scHistoryFileChanged", language: language)
-            return
+            return false
         }
-        trashHistoryItem(item)
+        return await withCheckedContinuation { completion in
+            trashHistoryItem(item, persisted: persisted) { completion.resume(returning: $0) }
+        }
     }
 
-    /// Adds a finished video or GIF to the same persistent history used by
-    /// screenshots. Metadata work runs off-main so recording completion never
-    /// waits on AVFoundation's track inspection.
-    func recordMediaHistory(_ url: URL) {
-        let sourceURL = url
+    /// Register identity before showing actions or quitting. Only enrich that
+    /// same entry later. A late metadata callback must never resurrect a deletion.
+    @discardableResult
+    func recordMediaHistory(_ url: URL, persist: Bool = true) -> SmartCaptureHistoryItem? {
+        guard let identity = CaptureHistoryFileIdentity(url) else { return nil }
+        let item = SmartCaptureHistoryItem(url: url, width: 0, height: 0, byteCount: identity.size,
+                                           kind: url.pathExtension.lowercased() == "gif" ? .gif : .video,
+                                           fileIdentity: identity)
+        guard persist else { return item }
+        captureHistory = SmartCaptureHistoryStore.entries(defaults: mediaHistoryDefaults)
+        captureHistory.removeAll { $0.url == url }
+        captureHistory.insert(item, at: 0)
+        captureHistory = Array(captureHistory.prefix(60))
+        SmartCaptureHistoryStore.save(captureHistory, defaults: mediaHistoryDefaults)
         Task { [weak self] in
-            let metadata = await Task.detached(priority: .utility) {
-                await Self.mediaMetadata(for: sourceURL)
-            }.value
-            guard let self else { return }
-            let item = SmartCaptureHistoryItem(
-                url: sourceURL,
-                width: metadata.width,
-                height: metadata.height,
-                byteCount: metadata.byteCount,
-                kind: metadata.kind,
-                duration: metadata.duration
+            let metadata = await Task.detached(priority: .utility) { await Self.mediaMetadata(for: url) }.value
+            guard let self, let index = self.captureHistory.firstIndex(of: item),
+                  !self.historyFileOperations.contains(item.id), CaptureHistoryFileIdentity(url) == identity else { return }
+            self.captureHistory[index] = SmartCaptureHistoryItem(
+                id: item.id, url: url, date: item.date, width: metadata.width, height: metadata.height,
+                byteCount: metadata.byteCount, kind: metadata.kind, duration: metadata.duration, fileIdentity: identity
             )
-            self.captureHistory.removeAll { $0.url == sourceURL }
-            self.captureHistory.insert(item, at: 0)
-            self.captureHistory = Array(self.captureHistory.prefix(60))
-            SmartCaptureHistoryStore.save(self.captureHistory)
+            SmartCaptureHistoryStore.save(self.captureHistory, defaults: self.mediaHistoryDefaults)
         }
+        return item
     }
 
     func editHistoryItem(_ item: SmartCaptureHistoryItem) {
@@ -1588,6 +1619,11 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             return
         }
         #endif
+        guard item.kind != .gif, CaptureHistoryFileStatus.check(item) == .available else {
+            if item.kind == .gif { revealHistoryItem(item) }
+            else { historyFileError = AppText.value("scHistoryFileChanged", language: language) }
+            return
+        }
         ensureSmartCapture().openMediaEditor(url: item.url)
     }
 
@@ -2363,7 +2399,14 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     }
 
     func trashHistoryItem(_ item: SmartCaptureHistoryItem) {
-        guard captureHistory.contains(item), !historyFileOperations.contains(item.id) else { return }
+        trashHistoryItem(item, persisted: true, completion: nil)
+    }
+
+    private func trashHistoryItem(_ item: SmartCaptureHistoryItem, persisted: Bool, completion: ((Bool) -> Void)?) {
+        guard (!persisted || captureHistory.contains(item)), !historyFileOperations.contains(item.id) else {
+            completion?(false)
+            return
+        }
         let leaseManager = ClipboardArtifactLeaseManager.shared
         leaseManager.synchronizeWithGeneralPasteboard()
         guard !leaseManager.isReferencedByPasteboard(url: item.url),
@@ -2373,6 +2416,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
                   ($0.fileOperationsAllowed && !$0.processingState.isProcessing && !$0.isWindowOpen)
               }) else {
             historyFileError = AppText.value("scHistoryFileBusy", language: language)
+            completion?(false)
             return
         }
         historyFileOperations.insert(item.id)
@@ -2380,12 +2424,12 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             let result = await Task.detached(priority: .userInitiated) {
                 Result { try CaptureHistoryFile.trash(item) }
             }.value
-            guard let self else { return }
+            guard let self else { completion?(false); return }
             self.historyFileOperations.remove(item.id)
             switch result {
             case .success:
-                guard self.captureHistory.contains(item) else { return }
-                self.deleteHistoryItem(item)
+                if self.captureHistory.contains(item) { self.deleteHistoryItem(item) }
+                completion?(true)
                 let cards = QuickAccessManager.shared
                 for card in cards.items where card.url.standardizedFileURL == item.url.standardizedFileURL {
                     cards.dismissCard(id: card.id)
@@ -2395,6 +2439,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
                 self.historyFileError = error is CaptureHistoryFile.Failure
                     ? AppText.value("scHistoryFileChanged", language: self.language)
                     : AppText.value("scHistoryTrashFailed", language: self.language, error.localizedDescription)
+                completion?(false)
             }
         }
     }
@@ -3832,7 +3877,8 @@ private struct ScreenCaptureHistoryRow: View {
                     if let duration = item.duration, duration > 0 {
                         Text("· \(formatMediaDuration(duration))")
                     }
-                    Text("· \(item.width) × \(item.height) · \(ByteCountFormatter.string(fromByteCount: item.byteCount, countStyle: .file))")
+                    if item.width > 0 && item.height > 0 { Text("· \(item.width) × \(item.height)") }
+                    Text("· \(ByteCountFormatter.string(fromByteCount: item.byteCount, countStyle: .file))")
                 }
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -3846,7 +3892,7 @@ private struct ScreenCaptureHistoryRow: View {
             }
             Spacer()
             if canRead {
-                if item.kind.isMedia {
+                if item.kind == .video {
                     Button(t("scEditMedia")) { capture.editHistoryItem(item) }
                 } else {
                     Button(t("scReveal")) { capture.revealHistoryItem(item) }
@@ -3882,7 +3928,7 @@ private struct ScreenCaptureHistoryRow: View {
         } message: {
             Text(item.url.path)
         }
-        .fileImporter(isPresented: $locating, allowedContentTypes: [item.kind == .video ? .movie : .image]) { result in
+        .fileImporter(isPresented: $locating, allowedContentTypes: [item.isRecordingAudio ? .audio : (item.kind == .video ? .movie : .image)]) { result in
             if case .success(let url) = result { capture.locateHistoryItem(item, at: url) }
         }
         .onChange(of: item) { _, _ in refreshID = UUID() }
@@ -3903,7 +3949,7 @@ private struct ScreenCaptureHistoryRow: View {
     private func historyKindLabel(_ kind: SmartCaptureHistoryKind) -> String {
         switch kind {
         case .screenshot: return t("scHistoryScreenshot")
-        case .video: return t("scHistoryVideo")
+        case .video: return t(item.isRecordingAudio ? "recAudio" : "scHistoryVideo")
         case .gif: return t("scHistoryGIF")
         }
     }
@@ -3928,7 +3974,7 @@ private struct SmartCaptureHistoryThumbnail: View {
             } else {
                 ZStack {
                     Color.secondary.opacity(0.12)
-                    Image(systemName: kind == .screenshot ? "photo" : "play.rectangle")
+                    Image(systemName: kind == .screenshot ? "photo" : (RecordingFile.isAudio(url) ? "waveform" : "play.rectangle"))
                         .foregroundStyle(.secondary)
                 }
             }

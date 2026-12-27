@@ -66,6 +66,8 @@ private final class ScreenRecordingRangeBorderView: NSView {
 /// on a white page — the digits would disappear exactly when they matter.
 struct CountdownPanelView: View {
     @State var remainingSeconds: Int
+    var language: AppLanguage
+    var onCancel: () -> Void
     var atEnd: () -> Void
 
     private static let cornerRadius: CGFloat = 22
@@ -84,6 +86,13 @@ struct CountdownPanelView: View {
                 .foregroundStyle(RecordingChromeStyle.glyph)
                 .contentTransition(.numericText(countsDown: true))
                 .animation(.snappy(duration: 0.25), value: remainingSeconds)
+        }
+        .overlay(alignment: .bottom) {
+            Button(AppText.value("recEsc", language: language), action: onCancel)
+                .keyboardShortcut(.cancelAction)
+                .buttonStyle(.plain)
+                .foregroundStyle(RecordingChromeStyle.glyph)
+                .padding(.bottom, 9)
         }
         .task {
             do {
@@ -104,15 +113,20 @@ struct CountdownPanelView: View {
 
 @MainActor
 final class ScreenRecordingCountdownPanel {
+    private final class CountdownWindow: NSPanel {
+        override var canBecomeKey: Bool { true }
+    }
     static let shared = ScreenRecordingCountdownPanel()
 
     private var panel: NSWindow?
 
-    func show(seconds: Int, atEnd: @escaping () -> Void) {
+    private var keyMonitor: Any?
+
+    func show(seconds: Int, language: AppLanguage, onCancel: @escaping () -> Void, atEnd: @escaping () -> Void) {
         close()
-        let panel = NSWindow(
+        let panel = CountdownWindow(
             contentRect: NSRect(x: 0, y: 0, width: 120, height: 120),
-            styleMask: [.fullSizeContentView],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -122,7 +136,7 @@ final class ScreenRecordingCountdownPanel {
         panel.isMovableByWindowBackground = false
         panel.backgroundColor = .clear
         panel.contentView = NSHostingView(
-            rootView: CountdownPanelView(remainingSeconds: max(1, seconds)) { [weak self, weak panel] in
+            rootView: CountdownPanelView(remainingSeconds: max(1, seconds), language: language, onCancel: onCancel) { [weak self, weak panel] in
                 guard let self, let panel, self.panel === panel else { return }
                 self.close()
                 atEnd()
@@ -137,9 +151,16 @@ final class ScreenRecordingCountdownPanel {
         }
         panel.makeKeyAndOrderFront(nil)
         self.panel = panel
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak panel] event in
+            guard let self, let panel, self.panel === panel, event.keyCode == 53 else { return event }
+            onCancel()
+            return nil
+        }
     }
 
     func close() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
         let dismissed = panel
         panel = nil
         dismissed?.close()
@@ -198,15 +219,14 @@ struct FloatingControllerBarView: View {
                     .help(AppText.value("scRecordingMicLevel", language: model.language))
             }
 
-            Button(action: { showsDevicePicker = true }, label: {
-                Image(systemName: model.selectedCameraName.isEmpty ? "video.slash.fill" : "video.fill")
-            })
-            .buttonStyle(Chrome.ControlButtonStyle(
-                emphasis: model.selectedCameraName.isEmpty ? .dimmed : .tinted
-            ))
-            .help(AppText.value("scRecordingCamera", language: model.language))
-            .popover(isPresented: $showsDevicePicker, arrowEdge: .bottom) {
-                CaptureDeviceMenuView(model: model)
+            if model.activeSettings?.capturesSystemAudio == true {
+                MicrophoneLevelMeter(level: model.systemAudioLevel)
+                    .frame(width: 22, height: 16)
+                    .accessibilityLabel(Text(AppText.value("scRecordingSystemAudio", language: model.language)))
+                    .help(AppText.value("scRecordingSystemAudio", language: model.language))
+            }
+            if model.canShowOverlays {
+                cameraPicker
             }
 
             Button(action: { handleCancelPressed() }, label: {
@@ -227,6 +247,20 @@ struct FloatingControllerBarView: View {
         // the one compressible item.
         .fixedSize(horizontal: true, vertical: false)
         .recordingHUDCapsule(height: Chrome.stripHeight)
+    }
+
+    private var cameraPicker: some View {
+        Button(action: { showsDevicePicker = true }, label: {
+            Image(systemName: model.selectedCameraName.isEmpty ? "video.slash.fill" : "video.fill")
+        })
+        .buttonStyle(Chrome.ControlButtonStyle(
+            emphasis: model.selectedCameraName.isEmpty ? .dimmed : .tinted
+        ))
+        .help(AppText.value("scRecordingCamera", language: model.language))
+        .popover(isPresented: $showsDevicePicker, arrowEdge: .bottom) {
+            CaptureDeviceMenuView(model: model)
+        }
+        .disabled(model.presenterActive)
     }
 
     /// First press arms the cancel button, a second press within three
@@ -281,16 +315,16 @@ struct CaptureDeviceMenuView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if model.availableCameras.isEmpty {
-                Label(AppText.value("scRecordingNoCameras", language: .english), systemImage: "video.slash.fill")
+                Label(AppText.value("scRecordingNoCameras", language: model.language), systemImage: "video.slash.fill")
                     .padding(10)
             }
             ForEach(model.availableCameras, id: \.uniqueID) { camera in
                 menuRow(
                     title: camera.localizedName,
                     systemImage: "video.fill",
-                    isSelected: model.selectedCameraName == camera.localizedName
+                    isSelected: model.selectedCameraID == camera.uniqueID
                 ) {
-                    model.toggleCameraOverlay(named: camera.localizedName)
+                    model.toggleCameraOverlay(named: camera.uniqueID, forSession: true)
                 }
             }
             if !model.availableCaptureDevices.isEmpty {
@@ -300,9 +334,9 @@ struct CaptureDeviceMenuView: View {
                 menuRow(
                     title: device.localizedName,
                     systemImage: "apple.logo",
-                    isSelected: model.selectedDeviceName == device.localizedName
+                    isSelected: model.selectedDeviceID == device.uniqueID
                 ) {
-                    model.toggleDevicePreview(named: device.localizedName)
+                    model.toggleDevicePreview(named: device.uniqueID)
                 }
             }
         }

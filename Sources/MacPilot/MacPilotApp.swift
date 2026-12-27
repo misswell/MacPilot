@@ -277,16 +277,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let control = DisplayControlTermination.owner, control.hasControl || control.isBusy else {
-            return .terminateNow
-        }
         guard !DisplayControlTermination.isWaiting else { return .terminateLater }
+        let control = DisplayControlTermination.owner
+        let recorder = ScreenRecordingModel.terminationOwner
+        if let recorder, recorder.isFinishingForQuit && !recorder.quitDrained { return .terminateCancel }
+        let needsSave = recorder?.hasPendingWork == true && recorder?.quitDrained != true
+        guard needsSave || control?.hasControl == true || control?.isBusy == true else { return .terminateNow }
         DisplayControlTermination.isWaiting = true
         Task { @MainActor in
-            let restored = await control.restoreBeforeTermination()
+            if let recorder, !recorder.isFinishingForQuit, !(await recorder.finishForTermination()) {
+                DisplayControlTermination.isWaiting = false
+                sender.reply(toApplicationShouldTerminate: false)
+                recorder.showDeliveryFailureIfNeeded()
+                return
+            }
+            let restored = await control?.restoreBeforeTermination() ?? true
+            if !restored { recorder?.resumeAfterFailedQuit() }
             DisplayControlTermination.isWaiting = false
             sender.reply(toApplicationShouldTerminate: restored)
-            if !restored {
+            if !restored, let control {
                 let alert = NSAlert()
                 alert.messageText = control.t("displayQuitRecoveryFailed")
                 alert.informativeText = control.t("displayError_recoveryIncomplete")
@@ -1108,7 +1117,7 @@ enum AppText {
         ,
         "screenCapture": "截屏与贴图", "screenCaptureSubtitle": "使用可自定义快捷键智能识别窗口和界面元素边界，支持贴图、OCR、标注与低资源定时截屏。",
         "scScreenshotDisabled": "截图功能已停用，请在首页重新启用。",
-        "scRecording": "屏幕录制", "scRecordingStart": "开始录制", "scRecordingStop": "停止录制", "scRecordingPause": "暂停录制", "scRecordingResume": "继续录制", "scRecordingCancel": "取消录制", "scRecordingOpenFolder": "打开录制文件夹", "scRecordingFormat": "格式", "scRecordingCaptureMode": "录制范围", "scRecordingArea": "框选区域", "scRecordingFullscreen": "全屏", "scRecordingApplication": "应用窗口", "scRecordingFPS": "帧率", "scRecordingFPSValue": "%d 帧/秒", "scRecordingCursor": "包含鼠标光标", "scRecordingSystemAudio": "录制系统声音", "scRecordingEncoder": "编码器", "scRecordingEncoderH264": "H.264（兼容性更好）", "scRecordingEncoderHEVC": "HEVC（文件更小）", "scRecordingMicrophone": "录制麦克风", "scRecordingEchoCancellation": "回声消除", "scRecordingMicTrackHint": "麦克风将保存为独立音轨，方便后期剪辑时单独调整音量。", "scRecordingMicPermissionRequired": "需要麦克风权限才能录制麦克风。", "scRecordingAudioMode": "纯音频", "scRecordingAudioFormat": "音频格式", "scRecordingAudioFormatAAC": "AAC", "scRecordingAudioFormatALAC": "ALAC（无损）", "scRecordingAudioFormatFLAC": "FLAC（无损）", "scRecordingAudioQuality": "音质", "scRecordingAudioQualityNormal": "标准 - 128Kbps", "scRecordingAudioQualityGood": "良好 - 192Kbps", "scRecordingAudioQualityHigh": "高 - 256Kbps", "scRecordingAudioQualityExtreme": "极高 - 320Kbps", "scRecordingWithAlpha": "录制透明通道（HEVC With Alpha）", "scRecordingHDR": "录制 HDR（macOS 15+）", "scRecordingHighRes": "Retina 原生分辨率", "scRecordingPixelFormat": "像素格式", "scRecordingPixelAuto": "默认", "scRecordingPixelYUV420p8v": "YUV 4:2:0 8-bit（视频）", "scRecordingPixelYUV420p8f": "YUV 4:2:0 8-bit（全幅）", "scRecordingPixelYUV420p10v": "YUV 4:2:0 10-bit（视频）", "scRecordingPixelYUV420p10f": "YUV 4:2:0 10-bit（全幅）", "scRecordingPixelBGRA": "BGRA 32-bit", "scRecordingBackground": "窗口背景", "scRecordingBackgroundWallpaper": "保留桌面壁纸", "scRecordingBackgroundClear": "透明", "scRecordingBackgroundBlack": "黑色", "scRecordingBackgroundWhite": "白色", "scRecordingBackgroundRed": "红色", "scRecordingBackgroundGreen": "绿色", "scRecordingBackgroundYellow": "黄色", "scRecordingBackgroundOrange": "橙色", "scRecordingBackgroundGray": "灰色", "scRecordingBackgroundBlue": "蓝色", "scRecordingBackgroundCustom": "自定义", "scRecordingCustomBackground": "自定义颜色（#RRGGBB）", "scRecordingVideoQuality": "画质", "scRecordingQualityLow": "低", "scRecordingQualityMedium": "中", "scRecordingQualityHigh": "高", "scRecordingCountdown": "录制前倒计时（秒）", "scRecordingAutoStopMinutes": "定时停止（分钟，0 为关闭）", "scRecordingRemuxAudio": "将麦克风混入主音轨", "scRecordingRemuxHint": "关闭后系统声音与麦克风将保存为两条独立音轨，方便后期分别调整。", "scRecordingMicDevice": "麦克风设备", "scRecordingDucking": "录制时压低系统音量", "scRecordingDuckingMin": "弱", "scRecordingDuckingMid": "中", "scRecordingDuckingMax": "强", "scRecordingHighlightMouse": "鼠标点击高亮", "scRecordingHideDesktopFiles": "隐藏桌面文件", "scRecordingHideControlCenter": "隐藏控制中心图标", "scRecordingIncludeMenuBar": "录制包含菜单栏", "scRecordingExcludeSelf": "录制时排除本应用窗口", "scRecordingPreventSleep": "录制期间防止休眠", "scRecordingShowPreview": "录制完成后显示快捷操作卡片", "scRecordingShowController": "录制时显示悬浮控制条", "scRecordingPresenterOverlayDelay": "演示者叠加保护延迟（秒）", "scRecordingBlocklist": "应用黑名单", "scRecordingBlocklistHint": "全屏/区域录制时将排除所选应用；录制开始后才启动的应用无法排除。", "scRecordingHotKeys": "录制快捷键", "scRecordingHotKeyStop": "停止录制", "scRecordingHotKeyPauseResume": "暂停/继续", "scRecordingHotKeyStartAudio": "录制系统声音", "scRecordingHotKeyStartScreen": "录制当前屏幕", "scRecordingHotKeyStartWindow": "录制最前窗口", "scRecordingHotKeyStartArea": "框选区域录制", "scRecordingHotKeySaveFrame": "保存当前帧", "scRecordingHotKeyMagnifier": "屏幕放大镜开关", "scRecordingHotKeyOff": "未设置", "scRecordingCameraPermissionRequired": "需要摄像头权限才能使用摄像头或移动设备。", "scRecordingDeviceNotFound": "未找到所选设备。", "scRecordingNoAudio": "没有录到任何音频。", "scRecordingCompletedTitle": "录制完成", "scRecordingCompletedBody": "文件已保存：%@", "scRecordingSaveFailedTitle": "保存失败", "scRecordingSaveFailedBody": "%@", "scRecordingMixingTitle": "正在处理", "scRecordingMixingBody": "正在混音音轨…", "scRecordingFrameSaved": "已保存当前帧", "scRecordingFrameSavedBody": "截图已保存：%@", "scRecordingNoCameras": "未找到摄像头", "scRecordingDeviceLocked": "请解锁设备", "scRecordingEncoderWarningTitle": "编码器警告", "scRecordingEncoderWarningBody": "VideoToolbox 硬件 H.264 编码器不支持当前分辨率。继续使用软件编码会显著增加 CPU 占用。\n\n是否改用 H.265？", "scRecordingEncoderWarningSwitch": "改用 H.265", "scRecordingEncoderWarningContinue": "继续使用 H.264", "scRecordingAudioOnlyHint": "纯音频模式将系统声音（和可选的麦克风）录成音频文件，不录制画面。", "scRecordingSubtitle": "屏幕、窗口与区域录制，支持系统声音与麦克风、摄像头叠加和 iPhone/iPad 录制。", "scRecordingVideoGroup": "画面", "scRecordingAudioGroup": "声音", "scRecordingBehaviorGroup": "录制行为", "scRecordingOutputGroup": "输出", "scRecordingCameraRow": "摄像头", "scRecordingDeviceRow": "iPhone / iPad", "scRecordingCameraHint": "摄像头与设备窗口会作为画面被录进视频；录制中也可通过悬浮控制条随时开关。", "scRecordingStartDeviceRecording": "录制设备画面", "scRecordingToggleShortcut": "主快捷键", "scRecordingAlphaHint": "开启透明通道后将强制使用 HEVC 编码与 MOV 容器。", "scSecondsValue": "%d 秒", "scRecordingCountdownValue": "录制前倒计时：%d 秒", "scRecordingAutoStopValue": "定时停止：%d 分钟（0 为关闭）", "scRecordingPresenterOverlayDelayValue": "演示者叠加保护延迟：%d 秒", "scRecordingCamera": "摄像头与设备", "scRecordingStopDeviceRecording": "停止设备录制", "scRecordingEditHotKey": "设置", "scRecordingClearHotKey": "清除快捷键", "scRecordingBlocklistEmpty": "当前没有可排除的应用。", "scDelayedCaptureShortcut": "延迟截图快捷键", "scDelayedCapture": "延迟截图", "scDelayedCaptureHint": "倒计时结束后自动打开截图选区。", "scDelayedCaptureSeconds": "延迟秒数", "scDelayedCaptureSecondsHint": "倒计时结束后立即框选", "scDelayedCaptureCancel": "取消", "scRecordingMicLevel": "麦克风电平", "scRecordingCancelArmed": "再次点击确认取消录制", "scRecordingGIFFPS": "GIF 帧率", "scRecordingGIFWidth": "GIF 最大宽度", "scRecordingGIFWidthValue": "%d px", "scRecordingPrepare": "准备录制", "scRecordingAspectHorizontal": "16:9 横屏", "scRecordingAspectVertical": "9:16 竖屏", "scRecordingShowPrepareBar": "录制前显示准备工具条", "updateTranslocationTitle": "请将 MacPilot 移到「应用程序」文件夹", "updateTranslocationBody": "MacPilot 正在从临时的隔离位置运行，辅助功能、屏幕录制和自动化等授权会因此反复失效。请退出应用，将它拖入「应用程序」文件夹后重新打开。", "scRecordingIdle": "未录制", "scRecordingPreparing": "准备中…", "scRecordingActive": "录制中 %@", "scRecordingPaused": "已暂停 %@", "scRecordingStopping": "正在保存…", "scRecordingLastFile": "最近录制：%@", "scRecordingExportGIF": "导出 GIF", "scRecordingConvertingGIF": "正在生成 GIF…", "scRecordingActions": "录制快捷操作", "scOpen": "打开",
+        "scRecording": "屏幕录制", "scRecordingStart": "开始录制", "scRecordingStop": "停止录制", "scRecordingPause": "暂停录制", "scRecordingResume": "继续录制", "scRecordingCancel": "取消录制", "scRecordingOpenFolder": "打开录制文件夹", "scRecordingFormat": "格式", "scRecordingCaptureMode": "录制范围", "scRecordingArea": "框选区域", "scRecordingFullscreen": "全屏", "scRecordingApplication": "应用窗口", "scRecordingFPS": "帧率", "scRecordingFPSValue": "%d 帧/秒", "scRecordingCursor": "包含鼠标光标", "scRecordingSystemAudio": "录制系统声音", "scRecordingEncoder": "编码器", "scRecordingEncoderH264": "H.264（兼容性更好）", "scRecordingEncoderHEVC": "HEVC（文件更小）", "scRecordingMicrophone": "录制麦克风", "scRecordingEchoCancellation": "回声消除", "scRecordingMicTrackHint": "麦克风将保存为独立音轨，方便后期剪辑时单独调整音量。", "scRecordingMicPermissionRequired": "需要麦克风权限才能录制麦克风。", "scRecordingAudioMode": "纯音频", "scRecordingAudioFormat": "音频格式", "scRecordingAudioFormatAAC": "AAC", "scRecordingAudioFormatALAC": "ALAC（无损）", "scRecordingAudioFormatFLAC": "FLAC（无损）", "scRecordingAudioQuality": "音质", "scRecordingAudioQualityNormal": "标准 - 128Kbps", "scRecordingAudioQualityGood": "良好 - 192Kbps", "scRecordingAudioQualityHigh": "高 - 256Kbps", "scRecordingAudioQualityExtreme": "极高 - 320Kbps", "scRecordingWithAlpha": "录制透明通道（HEVC With Alpha）", "scRecordingHDR": "录制 HDR（macOS 15+）", "scRecordingHighRes": "Retina 原生分辨率", "scRecordingPixelFormat": "像素格式", "scRecordingPixelAuto": "默认", "scRecordingPixelYUV420p8v": "YUV 4:2:0 8-bit（视频）", "scRecordingPixelYUV420p8f": "YUV 4:2:0 8-bit（全幅）", "scRecordingPixelYUV420p10v": "YUV 4:2:0 10-bit（视频）", "scRecordingPixelYUV420p10f": "YUV 4:2:0 10-bit（全幅）", "scRecordingPixelBGRA": "BGRA 32-bit", "scRecordingBackground": "窗口背景", "scRecordingBackgroundWallpaper": "保留桌面壁纸", "scRecordingBackgroundClear": "透明", "scRecordingBackgroundBlack": "黑色", "scRecordingBackgroundWhite": "白色", "scRecordingBackgroundRed": "红色", "scRecordingBackgroundGreen": "绿色", "scRecordingBackgroundYellow": "黄色", "scRecordingBackgroundOrange": "橙色", "scRecordingBackgroundGray": "灰色", "scRecordingBackgroundBlue": "蓝色", "scRecordingBackgroundCustom": "自定义", "scRecordingCustomBackground": "自定义颜色（#RRGGBB）", "scRecordingVideoQuality": "画质", "scRecordingQualityLow": "低", "scRecordingQualityMedium": "中", "scRecordingQualityHigh": "高", "scRecordingCountdown": "录制前倒计时（秒）", "scRecordingAutoStopMinutes": "定时停止（分钟，0 为关闭）", "scRecordingRemuxAudio": "将麦克风混入主音轨", "scRecordingRemuxHint": "关闭后系统声音与麦克风将保存为两条独立音轨，方便后期分别调整。", "scRecordingMicDevice": "麦克风设备", "scRecordingDucking": "录制时压低系统音量", "scRecordingDuckingMin": "弱", "scRecordingDuckingMid": "中", "scRecordingDuckingMax": "强", "scRecordingHighlightMouse": "鼠标点击高亮", "scRecordingHideDesktopFiles": "隐藏桌面文件", "scRecordingHideControlCenter": "隐藏控制中心图标", "scRecordingIncludeMenuBar": "录制包含菜单栏", "scRecordingExcludeSelf": "录制时排除本应用窗口", "scRecordingPreventSleep": "录制期间防止休眠", "scRecordingShowPreview": "录制完成后显示快捷操作卡片", "scRecordingShowController": "录制时显示悬浮控制条", "scRecordingPresenterOverlayDelay": "演示者叠加保护延迟（秒）", "scRecordingBlocklist": "应用黑名单", "scRecordingBlocklistHint": "全屏/区域录制时将排除所选应用；录制开始后才启动的应用无法排除。", "scRecordingHotKeys": "录制快捷键", "scRecordingHotKeyStop": "停止录制", "scRecordingHotKeyPauseResume": "暂停/继续", "scRecordingHotKeyStartAudio": "按所选声源录音", "scRecordingHotKeyStartScreen": "录制当前屏幕", "scRecordingHotKeyStartWindow": "录制最前窗口", "scRecordingHotKeyStartArea": "框选区域录制", "scRecordingHotKeySaveFrame": "保存当前帧", "scRecordingHotKeyMagnifier": "屏幕放大镜开关", "scRecordingHotKeyOff": "未设置", "scRecordingCameraPermissionRequired": "需要摄像头权限才能使用摄像头或移动设备。", "scRecordingDeviceNotFound": "未找到所选设备。", "scRecordingNoAudio": "没有录到任何音频。", "scRecordingCompletedTitle": "录制完成", "scRecordingCompletedBody": "文件已保存：%@", "scRecordingSaveFailedTitle": "保存失败", "scRecordingSaveFailedBody": "%@", "scRecordingMixingTitle": "正在处理", "scRecordingMixingBody": "正在混音音轨…", "scRecordingFrameSaved": "已保存当前帧", "scRecordingFrameSavedBody": "截图已保存：%@", "scRecordingNoCameras": "未找到摄像头", "scRecordingDeviceLocked": "请解锁设备", "scRecordingEncoderWarningTitle": "编码器警告", "scRecordingEncoderWarningBody": "VideoToolbox 硬件 H.264 编码器不支持当前分辨率。继续使用软件编码会显著增加 CPU 占用。\n\n是否改用 H.265？", "scRecordingEncoderWarningSwitch": "改用 H.265", "scRecordingEncoderWarningContinue": "继续使用 H.264", "scRecordingAudioOnlyHint": "纯音频模式将系统声音（和可选的麦克风）录成音频文件，不录制画面。", "scRecordingSubtitle": "屏幕、窗口与区域录制，支持系统声音与麦克风、摄像头叠加和 iPhone/iPad 录制。", "scRecordingVideoGroup": "画面", "scRecordingAudioGroup": "声音", "scRecordingBehaviorGroup": "录制行为", "scRecordingOutputGroup": "输出", "scRecordingCameraRow": "摄像头", "scRecordingDeviceRow": "iPhone / iPad", "scRecordingCameraHint": "全屏或区域录制时，放在录制范围内的摄像头和设备预览可以一起录入。", "scRecordingStartDeviceRecording": "录制设备画面", "scRecordingToggleShortcut": "主快捷键", "scRecordingAlphaHint": "开启透明通道后将强制使用 HEVC 编码与 MOV 容器。", "scSecondsValue": "%d 秒", "scRecordingCountdownValue": "录制前倒计时：%d 秒", "scRecordingAutoStopValue": "定时停止：%d 分钟（0 为关闭）", "scRecordingPresenterOverlayDelayValue": "演示者叠加保护延迟：%d 秒", "scRecordingCamera": "摄像头与设备", "scRecordingStopDeviceRecording": "停止设备录制", "scRecordingEditHotKey": "设置", "scRecordingClearHotKey": "清除快捷键", "scRecordingBlocklistEmpty": "当前没有可排除的应用。", "scDelayedCaptureShortcut": "延迟截图快捷键", "scDelayedCapture": "延迟截图", "scDelayedCaptureHint": "倒计时结束后自动打开截图选区。", "scDelayedCaptureSeconds": "延迟秒数", "scDelayedCaptureSecondsHint": "倒计时结束后立即框选", "scDelayedCaptureCancel": "取消", "scRecordingMicLevel": "麦克风电平", "scRecordingCancelArmed": "再次点击确认取消录制", "scRecordingGIFFPS": "GIF 帧率", "scRecordingGIFWidth": "GIF 最大宽度", "scRecordingGIFWidthValue": "%d px", "scRecordingPrepare": "准备录制", "scRecordingAspectHorizontal": "16:9 横屏", "scRecordingAspectVertical": "9:16 竖屏", "scRecordingShowPrepareBar": "录制前显示准备工具条", "updateTranslocationTitle": "请将 MacPilot 移到「应用程序」文件夹", "updateTranslocationBody": "MacPilot 正在从临时的隔离位置运行，辅助功能、屏幕录制和自动化等授权会因此反复失效。请退出应用，将它拖入「应用程序」文件夹后重新打开。", "scRecordingIdle": "未录制", "scRecordingPreparing": "准备中…", "scRecordingActive": "录制中 %@", "scRecordingPaused": "已暂停 %@", "scRecordingStopping": "正在保存…", "scRecordingLastFile": "最近录制：%@", "scRecordingExportGIF": "导出 GIF", "scRecordingConvertingGIF": "正在生成 GIF…", "scRecordingActions": "录制快捷操作", "scOpen": "打开",
         "scRecordingPermissionRequired": "需要屏幕录制权限才能录制屏幕。", "scRecordingNoDisplay": "没有可录制的显示器。", "scRecordingAlreadyRunning": "屏幕录制已经在进行中。", "scRecordingNotRunning": "当前没有进行中的屏幕录制。", "scRecordingWriterFailed": "无法创建录制文件。", "scRecordingNoVideoFrames": "没有收到可用的视频帧。", "scRecordingStreamFailed": "屏幕录制失败：%@", "scRecordingUnknownError": "屏幕录制失败，请重试。", "scRecordingGIFSourceUnavailable": "无法读取要转换的录制文件。", "scRecordingGIFNoFrames": "录制文件没有可用于 GIF 的画面。", "scRecordingGIFDestinationUnavailable": "无法创建 GIF 输出文件。", "scRecordingGIFFailed": "无法生成 GIF 文件。",
         "scSmartCapture": "智能截图", "scSmartCaptureHint": "移动鼠标自动识别窗口或界面元素，单击截图，Esc 或右键取消。",
         "scSmartCaptureNow": "开始截图", "scAreaCaptureNow": "区域框选截图", "scApplicationWindowCaptureNow": "应用窗口框选截图", "scFullscreenCaptureNow": "全屏截图", "scActiveWindowCaptureNow": "当前窗口截图", "scAreaAnnotateNow": "区域截图并标注", "scOCRCaptureNow": "区域截图并 OCR", "scScrollingCaptureNow": "滚动长截图", "scObjectCutoutNow": "抠图截图", "scEditShortcuts": "修改截图快捷键", "scEnableSmartCapture": "启用全局快捷键", "scChangeShortcut": "修改快捷键",
@@ -1433,11 +1442,135 @@ enum AppText {
     // Kept beside the lookup rather than appended to the intentionally dense
     // legacy dictionaries above. These labels belong to the recording-ready
     // pill and stay localized through the same AppText API.
+    private static let recordingWorkflowChinese: [String: String] = [
+        "recSelectSource": "请至少选择系统声音或麦克风。",
+        "recFrameFailed": "无法保存当前画面，请检查存储空间并重试。",
+        "recPartialSaved": "已保存 %@，请检查录制内容。%@",
+        "recWarningTitle": "录制需要检查",
+        "recDiscardTitle": "放弃这次录制？",
+        "recDiscardDetail": "放弃后无法找回本次录制。",
+        "recDiscard": "放弃录制",
+        "recQuitTitle": "录制还在进行中",
+        "recQuitDetail": "保存后退出会等待文件写完。",
+        "recSaveQuit": "保存并退出",
+        "recKeepRecording": "继续录制",
+        "recDiscardQuit": "放弃并退出",
+        "recCancelStart": "取消启动录制",
+        "recDuplicateShortcut": "此快捷键已用于“%@”。",
+        "recKeysFailed": "这些快捷键未注册成功，请更换组合。%@",
+        "recClipTooLong": "最多可导出 900 帧，请缩短片段或降低帧率。",
+        "recClipFrames": "预计 %d 帧",
+        "recClipStart": "开始",
+        "recClipEnd": "结束",
+        "recFolderFailed": "无法打开或写入此文件夹，请另选位置。",
+        "recChooseFolder": "选择文件夹…",
+        "recResetFolder": "恢复默认位置",
+        "recRefresh": "刷新",
+        "recEsc": "Esc 取消",
+        "recCountdown": "倒计时中",
+        "recWindowOverlay": "单窗口录制只包含选定窗口。摄像头、设备预览和鼠标浮层不会录入。",
+        "recMobileAudio": "设备能提供声音时会录入设备声音。无可用音轨时会提示。",
+        "recHDRAlpha": "HDR 和透明通道只能选一个。两者均使用 HEVC，透明通道使用 MOV。",
+        "recDefaultMic": "系统默认麦克风",
+        "recMissingMic": "原麦克风不可用，请重新选择",
+        "recExternalMic": "指定麦克风时无法使用回声消除和自动降低系统音量。",
+        "recMixed": "系统声音和麦克风将合并到同一条音轨。",
+        "recSeparate": "系统声音和麦克风将分轨保存，便于分别调整音量。",
+        "recAllowNotifications": "允许录制完成和失败通知…",
+        "recCameraFailed": "无法打开摄像头，请检查设备和权限。",
+        "recMagnifierUnavailable": "当前录制范围或排除规则不支持放大镜。",
+        "recDeviceSilent": "设备没有提供声音，本次将仅录制画面。",
+        "recNoStorage": "剩余空间不足，无法继续录制。",
+        "recDeviceFailed": "录制设备已断开或写入失败。请检查文件 %@",
+        "recDeviceStarting": "正在连接设备…",
+        "recDropped": "写入跟不上，已跳过 %d 个视频帧和 %d 个音频块。",
+        "recFlacMix": "双声源 FLAC 将合并为一条音轨。",
+        "recFlip": "水平翻转",
+        "recInvalidRegion": "请在同一台显示器内选择有效区域。",
+        "recMissingTrack": "有声源没有录到，请检查权限和输入设备。",
+        "recMixFailed": "混音失败，已保留原始分轨文件。",
+        "recTailFailed": "最后一帧未能补齐，请检查视频结尾。",
+        "recTargetExcluded": "所选窗口在排除范围内，请调整排除设置。",
+        "recTargetUnavailable": "录制目标不可用，请重新选择。",
+        "recSelectionBusy": "已有选区任务，请先完成或取消。",
+        "recCopyFile": "复制文件",
+        "recFileFailed": "文件可能已移动或被替换，操作失败。可从历史记录重新定位原文件。",
+        "recClipMinimum": "请选择至少 0.25 秒的片段。",
+        "recPlayRange": "播放选段",
+        "recAudio": "录音",
+        "recTrimTracks": "保留选段内所有音轨，另存新文件",
+        "recDeleteFailed": "未能移入废纸篓。请检查文件是否正在使用、已被替换或缺少权限。",
+        "recKeepHistory": "将新录制和导出加入历史记录",
+        "recFreeSpace": "可用空间 %@",
+    ]
+
     private static let recordingSelectionChinese: [String: String] = [
         "scRecordingQualityHighHint": "高质量，保留细节",
         "scRecordingQualityLowHint": "小体积，更省空间",
         "scRecordingCameraToggle": "摄像头叠加",
         "scRecordingPrepareSettings": "录屏设置",
+    ]
+
+    private static let recordingWorkflowEnglish: [String: String] = [
+        "recSelectSource": "Select system audio, the microphone, or both.",
+        "recFrameFailed": "Couldn’t save this frame. Check available space and try again.",
+        "recPartialSaved": "Saved %@. Please check the recording. %@",
+        "recWarningTitle": "Check the saved recording",
+        "recDiscardTitle": "Discard this recording?",
+        "recDiscardDetail": "The current recording will be lost.",
+        "recDiscard": "Discard",
+        "recQuitTitle": "Recording in progress",
+        "recQuitDetail": "Save and Quit waits for the recording to finish writing.",
+        "recSaveQuit": "Save and Quit",
+        "recKeepRecording": "Keep Recording",
+        "recDiscardQuit": "Discard and Quit",
+        "recCancelStart": "Cancel Start",
+        "recDuplicateShortcut": "This shortcut is assigned to “%@”.",
+        "recKeysFailed": "These shortcuts are unavailable. Choose different keys. %@",
+        "recClipTooLong": "Choose a shorter clip or lower the frame rate to stay within 900 frames.",
+        "recClipFrames": "About %d frames",
+        "recClipStart": "Start",
+        "recClipEnd": "End",
+        "recFolderFailed": "Can’t open or write to this folder. Choose a different location.",
+        "recChooseFolder": "Choose Folder…",
+        "recResetFolder": "Use Default Folder",
+        "recRefresh": "Refresh",
+        "recEsc": "Esc to cancel",
+        "recCountdown": "Counting down",
+        "recWindowOverlay": "Window recording includes only the selected window. Camera, device and pointer overlays are excluded.",
+        "recMobileAudio": "Device audio is included when available. You’ll be warned if the recording is silent.",
+        "recHDRAlpha": "Choose HDR or transparency. Both use HEVC. Transparency requires MOV.",
+        "recDefaultMic": "System Default Microphone",
+        "recMissingMic": "Microphone unavailable. Choose another.",
+        "recExternalMic": "Echo cancellation and ducking are available with the default microphone.",
+        "recMixed": "System audio and microphone audio will be mixed into one track.",
+        "recSeparate": "System audio and microphone audio will be saved as separate tracks.",
+        "recAllowNotifications": "Allow Recording Notifications…",
+        "recCameraFailed": "Couldn’t start the camera. Check the device and permissions.",
+        "recMagnifierUnavailable": "The magnifier is unavailable for this capture area or exclusion policy.",
+        "recDeviceSilent": "No audio is available from this device. Video only.",
+        "recNoStorage": "There isn’t enough free space to continue recording.",
+        "recDeviceFailed": "Device disconnected or write failed. Check the file at %@",
+        "recDeviceStarting": "Connecting to device…",
+        "recDropped": "The writer skipped %d video frames and %d audio buffers.",
+        "recFlacMix": "Both sources will be mixed into a single FLAC track.",
+        "recFlip": "Mirror horizontally",
+        "recInvalidRegion": "Select a valid region within a single display.",
+        "recMissingTrack": "An audio source is missing. Check permissions and input devices.",
+        "recMixFailed": "Mixing failed. The original multitrack file was kept.",
+        "recTailFailed": "The last frame could not be extended. Check the end of the recording.",
+        "recTargetExcluded": "This window is excluded. Check your exclusion settings.",
+        "recTargetUnavailable": "Recording target unavailable. Select it again.",
+        "recSelectionBusy": "Complete or cancel the current selection first.",
+        "recCopyFile": "Copy File",
+        "recFileFailed": "File unavailable or replaced. Locate the original in History.",
+        "recClipMinimum": "Select at least 0.25 seconds.",
+        "recPlayRange": "Play Selection",
+        "recAudio": "Audio",
+        "recTrimTracks": "Keep every audio track in the selection and save a new file",
+        "recDeleteFailed": "Could not move to Trash. Check if the file is in use, has changed, or is read-only.",
+        "recKeepHistory": "Add new recordings and exports to History",
+        "recFreeSpace": "%@ available",
     ]
 
     private static let recordingSelectionEnglish: [String: String] = [
@@ -2351,6 +2484,7 @@ enum AppText {
         [
             chinese,
             recordingSelectionChinese,
+            recordingWorkflowChinese,
             memoryMonitorChinese,
             cpuMonitorChinese,
             screenCaptureFeedbackChinese,
@@ -2367,6 +2501,7 @@ enum AppText {
         [
             english,
             recordingSelectionEnglish,
+            recordingWorkflowEnglish,
             memoryMonitorEnglish,
             cpuMonitorEnglish,
             screenCaptureFeedbackEnglish,
@@ -2749,7 +2884,7 @@ enum AppText {
             ,
             "screenCapture": "Capture & Pin", "screenCaptureSubtitle": "Use a customizable shortcut to detect window and UI element bounds, then pin, OCR, annotate, or run low-resource scheduled captures.",
             "scScreenshotDisabled": "Screenshot capture is disabled. Enable it on the Home page first.",
-            "scRecording": "Screen Recording", "scRecordingStart": "Start Recording", "scRecordingStop": "Stop Recording", "scRecordingPause": "Pause Recording", "scRecordingResume": "Resume Recording", "scRecordingCancel": "Cancel Recording", "scRecordingOpenFolder": "Open Recording Folder", "scRecordingFormat": "Format", "scRecordingCaptureMode": "Capture area", "scRecordingArea": "Selected area", "scRecordingFullscreen": "Full screen", "scRecordingApplication": "Application window", "scRecordingFPS": "Frame rate", "scRecordingFPSValue": "%d fps", "scRecordingCursor": "Show cursor", "scRecordingSystemAudio": "Record system audio", "scRecordingEncoder": "Encoder", "scRecordingEncoderH264": "H.264 (Best compatibility)", "scRecordingEncoderHEVC": "HEVC (Smaller files)", "scRecordingMicrophone": "Record microphone", "scRecordingEchoCancellation": "Echo cancellation", "scRecordingMicTrackHint": "The microphone is saved as a separate audio track so it can be adjusted independently while editing.", "scRecordingMicPermissionRequired": "Microphone permission is required to record the microphone.", "scRecordingAudioMode": "Audio only", "scRecordingAudioFormat": "Audio format", "scRecordingAudioFormatAAC": "AAC", "scRecordingAudioFormatALAC": "ALAC (Lossless)", "scRecordingAudioFormatFLAC": "FLAC (Lossless)", "scRecordingAudioQuality": "Audio quality", "scRecordingAudioQualityNormal": "Normal - 128Kbps", "scRecordingAudioQualityGood": "Good - 192Kbps", "scRecordingAudioQualityHigh": "High - 256Kbps", "scRecordingAudioQualityExtreme": "Extreme - 320Kbps", "scRecordingWithAlpha": "Record with alpha channel (HEVC With Alpha)", "scRecordingHDR": "Record HDR (macOS 15+)", "scRecordingHighRes": "Retina native resolution", "scRecordingPixelFormat": "Pixel format", "scRecordingPixelAuto": "Automatic", "scRecordingPixelYUV420p8v": "YUV 4:2:0 8-bit (Video)", "scRecordingPixelYUV420p8f": "YUV 4:2:0 8-bit (Full)", "scRecordingPixelYUV420p10v": "YUV 4:2:0 10-bit (Video)", "scRecordingPixelYUV420p10f": "YUV 4:2:0 10-bit (Full)", "scRecordingPixelBGRA": "BGRA 32-bit", "scRecordingBackground": "Window background", "scRecordingBackgroundWallpaper": "Keep wallpaper", "scRecordingBackgroundClear": "Transparent", "scRecordingBackgroundBlack": "Black", "scRecordingBackgroundWhite": "White", "scRecordingBackgroundRed": "Red", "scRecordingBackgroundGreen": "Green", "scRecordingBackgroundYellow": "Yellow", "scRecordingBackgroundOrange": "Orange", "scRecordingBackgroundGray": "Gray", "scRecordingBackgroundBlue": "Blue", "scRecordingBackgroundCustom": "Custom", "scRecordingCustomBackground": "Custom color (#RRGGBB)", "scRecordingVideoQuality": "Quality", "scRecordingQualityLow": "Low", "scRecordingQualityMedium": "Medium", "scRecordingQualityHigh": "High", "scRecordingCountdown": "Delay before recording (seconds)", "scRecordingAutoStopMinutes": "Auto stop after (minutes, 0 = off)", "scRecordingRemuxAudio": "Record microphone to main track", "scRecordingRemuxHint": "When off, system audio and the microphone are saved as two separate tracks.", "scRecordingMicDevice": "Microphone", "scRecordingDucking": "Duck other audio while recording", "scRecordingDuckingMin": "Min", "scRecordingDuckingMid": "Mid", "scRecordingDuckingMax": "Max", "scRecordingHighlightMouse": "Highlight the mouse cursor", "scRecordingHideDesktopFiles": "Exclude files on desktop", "scRecordingHideControlCenter": "Hide Control Center icons", "scRecordingIncludeMenuBar": "Include menu bar in recording", "scRecordingExcludeSelf": "Exclude this app's windows while recording", "scRecordingPreventSleep": "Prevent Mac from sleeping while recording", "scRecordingShowPreview": "Show the actions card after recording", "scRecordingShowController": "Show floating controller while recording", "scRecordingPresenterOverlayDelay": "Presenter Overlay safe delay (seconds)", "scRecordingBlocklist": "App blocklist", "scRecordingBlocklistHint": "Fullscreen and area recordings exclude the selected apps; apps launched after recording starts cannot be excluded.", "scRecordingHotKeys": "Recording hot keys", "scRecordingHotKeyStop": "Stop recording", "scRecordingHotKeyPauseResume": "Pause / Resume", "scRecordingHotKeyStartAudio": "Record system audio", "scRecordingHotKeyStartScreen": "Record current screen", "scRecordingHotKeyStartWindow": "Record topmost window", "scRecordingHotKeyStartArea": "Select area to record", "scRecordingHotKeySaveFrame": "Save current frame", "scRecordingHotKeyMagnifier": "Toggle screen magnifier", "scRecordingHotKeyOff": "Not set", "scRecordingCameraPermissionRequired": "Camera permission is required to use the camera or a mobile device.", "scRecordingDeviceNotFound": "The selected device could not be found.", "scRecordingNoAudio": "No audio was captured.", "scRecordingCompletedTitle": "Recording Completed", "scRecordingCompletedBody": "File saved to: %@", "scRecordingSaveFailedTitle": "Failed to save file", "scRecordingSaveFailedBody": "%@", "scRecordingMixingTitle": "Still Processing", "scRecordingMixingBody": "Mixing audio track…", "scRecordingFrameSaved": "Frame Saved", "scRecordingFrameSavedBody": "Screenshot saved to: %@", "scRecordingNoCameras": "No Cameras Found", "scRecordingDeviceLocked": "Please unlock!", "scRecordingEncoderWarningTitle": "Encoder Warning", "scRecordingEncoderWarningBody": "The VideoToolbox H.264 hardware encoder doesn't support the current resolution. Continuing with a software encoder will significantly increase CPU usage.\n\nWould you like to use H.265 instead?", "scRecordingEncoderWarningSwitch": "Use H.265", "scRecordingEncoderWarningContinue": "Continue with H.264", "scRecordingAudioOnlyHint": "Audio-only mode records system audio (and optionally the microphone) into an audio file without video.", "scRecordingSubtitle": "Record the screen, a window, or an area with system audio, microphone, camera overlay, and iPhone/iPad capture.", "scRecordingVideoGroup": "Video", "scRecordingAudioGroup": "Audio", "scRecordingBehaviorGroup": "Recording Behavior", "scRecordingOutputGroup": "Output", "scRecordingCameraRow": "Camera", "scRecordingDeviceRow": "iPhone / iPad", "scRecordingCameraHint": "The camera and device windows are captured into the recording; toggle them any time from the floating controller.", "scRecordingStartDeviceRecording": "Record Device Screen", "scRecordingToggleShortcut": "Primary Shortcut", "scRecordingAlphaHint": "Alpha recording always uses the HEVC codec and the MOV container.", "scSecondsValue": "%d s", "scRecordingCountdownValue": "Delay before recording: %d s", "scRecordingAutoStopValue": "Auto stop after: %d min (0 = off)", "scRecordingPresenterOverlayDelayValue": "Presenter Overlay safe delay: %d s", "scRecordingCamera": "Camera & Devices", "scRecordingStopDeviceRecording": "Stop Device Recording", "scRecordingEditHotKey": "Set", "scRecordingClearHotKey": "Clear Hot Key", "scRecordingBlocklistEmpty": "No excludable apps are running.", "scDelayedCaptureShortcut": "Delayed Capture Shortcut", "scDelayedCapture": "Delayed Capture", "scDelayedCaptureHint": "Opens the capture selector after a countdown.", "scDelayedCaptureSeconds": "Delay (seconds)", "scDelayedCaptureSecondsHint": "draws the selection when it ends", "scDelayedCaptureCancel": "Cancel", "scRecordingMicLevel": "Microphone level", "scRecordingCancelArmed": "Click again to cancel the recording", "scRecordingGIFFPS": "GIF frame rate", "scRecordingGIFWidth": "GIF maximum width", "scRecordingGIFWidthValue": "%d px", "scRecordingPrepare": "Ready to Record", "scRecordingAspectHorizontal": "16:9 landscape", "scRecordingAspectVertical": "9:16 portrait", "scRecordingShowPrepareBar": "Show the ready-to-record bar before recording", "updateTranslocationTitle": "Move MacPilot to the Applications folder", "updateTranslocationBody": "MacPilot is running from a temporary translocated location, which makes Accessibility, Screen Recording, and Automation grants fail repeatedly. Quit the app, drag it into the Applications folder, and reopen it.", "scRecordingIdle": "Idle", "scRecordingPreparing": "Preparing…", "scRecordingActive": "Recording %@", "scRecordingPaused": "Paused %@", "scRecordingStopping": "Saving…", "scRecordingLastFile": "Last recording: %@", "scRecordingExportGIF": "Export GIF", "scRecordingConvertingGIF": "Converting to GIF…", "scRecordingActions": "Recording Actions", "scOpen": "Open",
+            "scRecording": "Screen Recording", "scRecordingStart": "Start Recording", "scRecordingStop": "Stop Recording", "scRecordingPause": "Pause Recording", "scRecordingResume": "Resume Recording", "scRecordingCancel": "Cancel Recording", "scRecordingOpenFolder": "Open Recording Folder", "scRecordingFormat": "Format", "scRecordingCaptureMode": "Capture area", "scRecordingArea": "Selected area", "scRecordingFullscreen": "Full screen", "scRecordingApplication": "Application window", "scRecordingFPS": "Frame rate", "scRecordingFPSValue": "%d fps", "scRecordingCursor": "Show cursor", "scRecordingSystemAudio": "Record system audio", "scRecordingEncoder": "Encoder", "scRecordingEncoderH264": "H.264 (Best compatibility)", "scRecordingEncoderHEVC": "HEVC (Smaller files)", "scRecordingMicrophone": "Record microphone", "scRecordingEchoCancellation": "Echo cancellation", "scRecordingMicTrackHint": "The microphone is saved as a separate audio track so it can be adjusted independently while editing.", "scRecordingMicPermissionRequired": "Microphone permission is required to record the microphone.", "scRecordingAudioMode": "Audio only", "scRecordingAudioFormat": "Audio format", "scRecordingAudioFormatAAC": "AAC", "scRecordingAudioFormatALAC": "ALAC (Lossless)", "scRecordingAudioFormatFLAC": "FLAC (Lossless)", "scRecordingAudioQuality": "Audio quality", "scRecordingAudioQualityNormal": "Normal - 128Kbps", "scRecordingAudioQualityGood": "Good - 192Kbps", "scRecordingAudioQualityHigh": "High - 256Kbps", "scRecordingAudioQualityExtreme": "Extreme - 320Kbps", "scRecordingWithAlpha": "Record with alpha channel (HEVC With Alpha)", "scRecordingHDR": "Record HDR (macOS 15+)", "scRecordingHighRes": "Retina native resolution", "scRecordingPixelFormat": "Pixel format", "scRecordingPixelAuto": "Automatic", "scRecordingPixelYUV420p8v": "YUV 4:2:0 8-bit (Video)", "scRecordingPixelYUV420p8f": "YUV 4:2:0 8-bit (Full)", "scRecordingPixelYUV420p10v": "YUV 4:2:0 10-bit (Video)", "scRecordingPixelYUV420p10f": "YUV 4:2:0 10-bit (Full)", "scRecordingPixelBGRA": "BGRA 32-bit", "scRecordingBackground": "Window background", "scRecordingBackgroundWallpaper": "Keep wallpaper", "scRecordingBackgroundClear": "Transparent", "scRecordingBackgroundBlack": "Black", "scRecordingBackgroundWhite": "White", "scRecordingBackgroundRed": "Red", "scRecordingBackgroundGreen": "Green", "scRecordingBackgroundYellow": "Yellow", "scRecordingBackgroundOrange": "Orange", "scRecordingBackgroundGray": "Gray", "scRecordingBackgroundBlue": "Blue", "scRecordingBackgroundCustom": "Custom", "scRecordingCustomBackground": "Custom color (#RRGGBB)", "scRecordingVideoQuality": "Quality", "scRecordingQualityLow": "Low", "scRecordingQualityMedium": "Medium", "scRecordingQualityHigh": "High", "scRecordingCountdown": "Delay before recording (seconds)", "scRecordingAutoStopMinutes": "Auto stop after (minutes, 0 = off)", "scRecordingRemuxAudio": "Record microphone to main track", "scRecordingRemuxHint": "When off, system audio and the microphone are saved as two separate tracks.", "scRecordingMicDevice": "Microphone", "scRecordingDucking": "Duck other audio while recording", "scRecordingDuckingMin": "Min", "scRecordingDuckingMid": "Mid", "scRecordingDuckingMax": "Max", "scRecordingHighlightMouse": "Highlight the mouse cursor", "scRecordingHideDesktopFiles": "Exclude files on desktop", "scRecordingHideControlCenter": "Hide Control Center icons", "scRecordingIncludeMenuBar": "Include menu bar in recording", "scRecordingExcludeSelf": "Exclude this app's windows while recording", "scRecordingPreventSleep": "Prevent Mac from sleeping while recording", "scRecordingShowPreview": "Show the actions card after recording", "scRecordingShowController": "Show floating controller while recording", "scRecordingPresenterOverlayDelay": "Presenter Overlay safe delay (seconds)", "scRecordingBlocklist": "App blocklist", "scRecordingBlocklistHint": "Fullscreen and area recordings exclude the selected apps; apps launched after recording starts cannot be excluded.", "scRecordingHotKeys": "Recording hot keys", "scRecordingHotKeyStop": "Stop recording", "scRecordingHotKeyPauseResume": "Pause / Resume", "scRecordingHotKeyStartAudio": "Record Selected Audio Sources", "scRecordingHotKeyStartScreen": "Record current screen", "scRecordingHotKeyStartWindow": "Record topmost window", "scRecordingHotKeyStartArea": "Select area to record", "scRecordingHotKeySaveFrame": "Save current frame", "scRecordingHotKeyMagnifier": "Toggle screen magnifier", "scRecordingHotKeyOff": "Not set", "scRecordingCameraPermissionRequired": "Camera permission is required to use the camera or a mobile device.", "scRecordingDeviceNotFound": "The selected device could not be found.", "scRecordingNoAudio": "No audio was captured.", "scRecordingCompletedTitle": "Recording Completed", "scRecordingCompletedBody": "File saved to: %@", "scRecordingSaveFailedTitle": "Failed to save file", "scRecordingSaveFailedBody": "%@", "scRecordingMixingTitle": "Still Processing", "scRecordingMixingBody": "Mixing audio track…", "scRecordingFrameSaved": "Frame Saved", "scRecordingFrameSavedBody": "Screenshot saved to: %@", "scRecordingNoCameras": "No Cameras Found", "scRecordingDeviceLocked": "Please unlock!", "scRecordingEncoderWarningTitle": "Encoder Warning", "scRecordingEncoderWarningBody": "The VideoToolbox H.264 hardware encoder doesn't support the current resolution. Continuing with a software encoder will significantly increase CPU usage.\n\nWould you like to use H.265 instead?", "scRecordingEncoderWarningSwitch": "Use H.265", "scRecordingEncoderWarningContinue": "Continue with H.264", "scRecordingAudioOnlyHint": "Audio-only mode records system audio (and optionally the microphone) into an audio file without video.", "scRecordingSubtitle": "Record the screen, a window, or an area with system audio, microphone, camera overlay, and iPhone/iPad capture.", "scRecordingVideoGroup": "Video", "scRecordingAudioGroup": "Audio", "scRecordingBehaviorGroup": "Recording Behavior", "scRecordingOutputGroup": "Output", "scRecordingCameraRow": "Camera", "scRecordingDeviceRow": "iPhone / iPad", "scRecordingCameraHint": "In screen or area mode, place camera and device previews inside the recording area to include them.", "scRecordingStartDeviceRecording": "Record Device Screen", "scRecordingToggleShortcut": "Primary Shortcut", "scRecordingAlphaHint": "Alpha recording always uses the HEVC codec and the MOV container.", "scSecondsValue": "%d s", "scRecordingCountdownValue": "Delay before recording: %d s", "scRecordingAutoStopValue": "Auto stop after: %d min (0 = off)", "scRecordingPresenterOverlayDelayValue": "Presenter Overlay safe delay: %d s", "scRecordingCamera": "Camera & Devices", "scRecordingStopDeviceRecording": "Stop Device Recording", "scRecordingEditHotKey": "Set", "scRecordingClearHotKey": "Clear Hot Key", "scRecordingBlocklistEmpty": "No excludable apps are running.", "scDelayedCaptureShortcut": "Delayed Capture Shortcut", "scDelayedCapture": "Delayed Capture", "scDelayedCaptureHint": "Opens the capture selector after a countdown.", "scDelayedCaptureSeconds": "Delay (seconds)", "scDelayedCaptureSecondsHint": "draws the selection when it ends", "scDelayedCaptureCancel": "Cancel", "scRecordingMicLevel": "Microphone level", "scRecordingCancelArmed": "Click again to cancel the recording", "scRecordingGIFFPS": "GIF frame rate", "scRecordingGIFWidth": "GIF maximum width", "scRecordingGIFWidthValue": "%d px", "scRecordingPrepare": "Ready to Record", "scRecordingAspectHorizontal": "16:9 landscape", "scRecordingAspectVertical": "9:16 portrait", "scRecordingShowPrepareBar": "Show the ready-to-record bar before recording", "updateTranslocationTitle": "Move MacPilot to the Applications folder", "updateTranslocationBody": "MacPilot is running from a temporary translocated location, which makes Accessibility, Screen Recording, and Automation grants fail repeatedly. Quit the app, drag it into the Applications folder, and reopen it.", "scRecordingIdle": "Idle", "scRecordingPreparing": "Preparing…", "scRecordingActive": "Recording %@", "scRecordingPaused": "Paused %@", "scRecordingStopping": "Saving…", "scRecordingLastFile": "Last recording: %@", "scRecordingExportGIF": "Export GIF", "scRecordingConvertingGIF": "Converting to GIF…", "scRecordingActions": "Recording Actions", "scOpen": "Open",
             "scRecordingPermissionRequired": "Screen Recording permission is required to record the screen.", "scRecordingNoDisplay": "No display is available to record.", "scRecordingAlreadyRunning": "A screen recording is already running.", "scRecordingNotRunning": "There is no active screen recording.", "scRecordingWriterFailed": "The recording file could not be created.", "scRecordingNoVideoFrames": "No usable video frames were received.", "scRecordingStreamFailed": "Screen recording failed: %@", "scRecordingUnknownError": "Screen recording failed. Try again.", "scRecordingGIFSourceUnavailable": "The recording file could not be read.", "scRecordingGIFNoFrames": "The recording has no frames that can be used for a GIF.", "scRecordingGIFDestinationUnavailable": "The GIF output file could not be created.", "scRecordingGIFFailed": "The GIF file could not be generated.",
             "scSmartCapture": "Smart Capture", "scSmartCaptureHint": "Move the pointer to detect a window or UI element, click to capture, or press Escape/right-click to cancel.",
             "scSmartCaptureNow": "Start Capture", "scAreaCaptureNow": "Capture Area", "scApplicationWindowCaptureNow": "Capture Application Window", "scFullscreenCaptureNow": "Capture Full Screen", "scActiveWindowCaptureNow": "Capture Current Window", "scAreaAnnotateNow": "Capture and Annotate", "scOCRCaptureNow": "Capture Area and OCR", "scScrollingCaptureNow": "Scrolling Screenshot", "scObjectCutoutNow": "Object Cutout", "scEditShortcuts": "Edit Screenshot Shortcuts", "scEnableSmartCapture": "Enable the global shortcut", "scChangeShortcut": "Change Shortcut",
@@ -3326,8 +3461,7 @@ final class MacPilotModel: ObservableObject {
                 + windowSwitcher.activeEventTapCount
                 + smoothScrolling.activeEventTapCount,
             activeCaptures: (screenCapture.isCapturing ? 1 : 0)
-                + (screenRecording.state == .recording || screenRecording.state == .paused || screenRecording.state == .stopping ? 1 : 0)
-                + (screenRecording.isDeviceRecording ? 1 : 0),
+                + (screenRecording.state == .recording || screenRecording.state == .paused || screenRecording.state == .stopping ? 1 : 0),
             externalObservers: rightClickMenu.activeObserverCount,
             processIconEntries: cpuMonitor.store.icons.count + memoryMonitor.store.icons.count,
             processIconBytes: cpuMonitor.store.icons.estimatedBytes + memoryMonitor.store.icons.estimatedBytes,
@@ -3514,6 +3648,7 @@ final class MacPilotModel: ObservableObject {
         }
         fileCompression.persist = { [weak self] in self?.saveIfReady() }
         screenCapture.persist = { [weak self] in self?.saveIfReady() }
+        ScreenRecordingModel.terminationOwner = screenRecording
         screenRecording.persist = { [weak self] in self?.saveIfReady() }
         screenCapture.recordingSelectionConfiguration = { [weak screenRecording] in
             guard let screenRecording else { return nil }
@@ -3532,6 +3667,9 @@ final class MacPilotModel: ObservableObject {
                 screenCapture.shortcutBinding(for: $0) == binding
             }
         }
+        screenRecording.onCancelSelection = { [weak self] in self?.screenCapture.cancelRecordingSelection() }
+        screenCapture.onRecordingTarget = { [weak screenRecording] result in screenRecording?.selectedTarget = result }
+        screenCapture.onRecordingSelectionEnded = { [weak screenRecording] reason in screenRecording?.selectionEnded(reason) }
         screenRecording.onRequestSelection = { [weak self] mode in
             self?.screenCapture.startRecordingSelection(mode: mode)
         }
@@ -3554,14 +3692,21 @@ final class MacPilotModel: ObservableObject {
             case .recordingToggleCamera:
                 self.screenRecording.toggleCameraOverlayForSelection()
             case .recordingSettings:
+                self.screenRecording.selectionEnded()
                 self.requestSection(.screenRecording)
                 NotificationCenter.default.post(name: .macPilotShowMainWindow, object: nil)
             default:
                 break
             }
         }
-        screenRecording.onCompleted = { [weak self] url in
-            self?.screenCapture.showRecordingQuickAccess(url: url)
+        screenCapture.shouldKeepRecordingHistory = { [weak self] in
+            self?.screenRecording.settings.keepRecordingHistory == true
+        }
+        screenCapture.shouldShowRecordingPreview = { [weak self] in
+            self?.screenRecording.settings.showPreviewAfterRecord == true
+        }
+        screenRecording.onCompleted = { [weak self] url, preview in
+            self?.screenCapture.showRecordingQuickAccess(url: url, showPreview: preview)
         }
         // Persist the H.264 hardware fallback: when the user accepts
         // switching to HEVC in the pre-record alert, remember it for future
@@ -3571,9 +3716,7 @@ final class MacPilotModel: ObservableObject {
                 self?.screenRecording.setEncoder(encoder)
             },
             onPresenterOverlayChanged: { [weak screenRecording] active in
-                if active {
-                    screenRecording?.cameraOverlay.close()
-                }
+                screenRecording?.presenterChanged(active)
             }
         )
         pictureInPicture.persist = { [weak self] in self?.saveIfReady() }
@@ -3712,12 +3855,11 @@ final class MacPilotModel: ObservableObject {
         case ["record", "screen"], ["record", "fullscreen"]:
             guard isFeatureEnabled(.screenRecording), screenRecording.settings.isEnabled else { return }
             requestSection(.screenRecording)
-            screenRecording.start()
+            screenRecording.startScreenRecording()
         case ["record", "application"], ["record", "window"]:
             guard isFeatureEnabled(.screenRecording), screenRecording.settings.isEnabled else { return }
             requestSection(.screenRecording)
-            screenRecording.setCaptureMode(.application)
-            screenRecording.start()
+            screenRecording.start(captureRect: nil, captureMode: .application)
         case ["record", "stop"]:
             guard isFeatureEnabled(.screenRecording) else { return }
             screenRecording.stop()
@@ -4832,7 +4974,8 @@ extension MacPilotModel {
            ScreenCaptureShortcutKind.allCases.contains(where: { screenCapture.shortcutBinding(for: $0) == binding }) {
             return MainSection.capture.titleKey
         }
-        if isFeatureEnabled(.screenRecording), screenRecording.settings.shortcut == binding {
+        if isFeatureEnabled(.screenRecording),
+           screenRecording.settings.shortcut == binding || screenRecording.settings.hotkeys.values.contains(binding) {
             return MainSection.screenRecording.titleKey
         }
         if isFeatureEnabled(.clipboard), clipboard.settings.hotkey == binding {
@@ -7226,13 +7369,18 @@ struct MenuBarView: View {
         }
         if model.isFeatureEnabled(.screenRecording) && screenRecording.settings.isEnabled {
             Divider()
-            if screenRecording.state == .recording || screenRecording.state == .paused {
+            if screenRecording.state == .stopping {
+                Text(model.t("scRecordingStopping"))
+            } else if screenRecording.isPending || screenRecording.isDeviceRecording {
+                Button(model.t(screenRecording.isDeviceRecording ? "scRecordingStop" : "recCancelStart")) { screenRecording.stop() }
+            } else if screenRecording.state == .recording || screenRecording.state == .paused {
                 if screenRecording.state == .recording {
                     Button(model.t("scRecordingPause")) { screenRecording.pause() }
                 } else {
                     Button(model.t("scRecordingResume")) { screenRecording.resume() }
                 }
                 Button(model.t("scRecordingStop")) { screenRecording.stop() }
+                Button(model.t("recDiscard")) { deferCaptureAction { screenRecording.confirmDiscard() } }
             } else {
                 Menu(model.t("scRecordingStart")) {
                     ForEach(ScreenRecordingCaptureMode.allCases) { mode in
@@ -7249,7 +7397,7 @@ struct MenuBarView: View {
                         }
                     }
                 }
-                .disabled(screenRecording.state != .idle || screenRecording.isDeviceRecording)
+                .disabled(screenRecording.isBusy)
             }
         }
         if model.isFeatureEnabled(.memoryMonitor) {

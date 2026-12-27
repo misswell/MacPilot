@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-27 录屏三阶段回归（待实机验收）
+
+- 异步取消、目标失效和退出可能错录或丢片，混音和裁剪可能漏音、覆盖文件 → 固定目标和声源，等待唯一一次收尾，校验成品并防止覆盖，历史与预览独立 → `shot-006`、`RecordingWorkflowTests`、`RecordingDeliveryTests`、`RecordingMediaRegressionTests`、[实机清单](acceptance/recording-workflow-2026-12-27.md)。
+
 ## 2026-12-27 屏幕控制复核（待 Beta 发布、待实机验收）
 
 - 系统重新启用屏幕、主屏改变或虚拟屏消失后仍可确认或续期 → 核对当前输出后再确认，变化时回滚，不停用新接入的屏幕，移除虚拟屏前必须有独立物理输出 → `DisplayTopologyLifecycleTests`。

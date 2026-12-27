@@ -1914,6 +1914,7 @@ final class SmartScreenshotController {
     /// owns Quick Access card pins, which are not ours to close).
     private var directPinWindowIDs: Set<UUID> = []
     private var quickAccessControllers: [UUID: SmartQuickAccessWindowController] = [:]
+    var onMediaExport: ((URL) -> Void)?
     private var mediaQuickAccessControllers: [UUID: SmartMediaQuickAccessWindowController] = [:]
     private var quickAccessStack = SmartQuickAccessStackState()
     private var mediaEditorControllers: [UUID: SmartMediaEditorWindowController] = [:]
@@ -1951,6 +1952,14 @@ final class SmartScreenshotController {
     private var initialTargetUpdateTask: Task<Void, Never>?
     private var snapzyPreparationTask: Task<Void, Never>?
     private var snapzySessionID: UUID?
+    private var recordingSelectionID: UUID?
+    var recordingTargetSelected: ((AreaSelectionResult) -> Void)?
+    var recordingSelectionAborted: ((String?) -> Void)?
+
+    func cancelRecordingSelection() {
+        guard let recordingSelectionID, recordingSelectionID == snapzySessionID else { return }
+        cancelSelection()
+    }
     private var snapzyRefreshTask: Task<Void, Never>?
     private var snapzyRefreshToken: UUID?
     private var snapzyRefreshHideToken: UUID?
@@ -2984,7 +2993,7 @@ final class SmartScreenshotController {
     }
 
     @discardableResult
-    private func startSnapzySelection(
+    func startSnapzySelection(
         mode: SmartCaptureSelectionMode,
         recordingConfiguration: RecordingSelectionBarConfiguration? = nil
     ) -> UUID? {
@@ -3147,6 +3156,7 @@ final class SmartScreenshotController {
                 }
             }
         snapzySessionID = sessionID
+        if isRecordingMode { recordingSelectionID = sessionID }
 
         // A popup on screen must be photographed before any window of ours takes
         // key status.  Without one, keep the fast present-first path: the overlay
@@ -3178,6 +3188,10 @@ final class SmartScreenshotController {
                   self.snapzySessionID == sessionID,
                   self.snapzyFrozenSession == nil else { return }
             let wasPresented = SnapzyAreaSelectionController.shared.isPresenting(sessionID: sessionID)
+            if self.recordingSelectionID == sessionID {
+                self.recordingSelectionID = nil
+                self.recordingSelectionAborted?(AppText.value("scCapturePreparationTimedOut", language: self.language()))
+            }
             self.endSnapzySelectionSession()
             if wasPresented {
                 SnapzyAreaSelectionController.shared.cancelSelection()
@@ -3248,6 +3262,10 @@ final class SmartScreenshotController {
                 // presented, so tearing down the shared controller here would
                 // cancel somebody else's overlay.
                 let wasPresented = SnapzyAreaSelectionController.shared.isPresenting(sessionID: sessionID)
+                if self.recordingSelectionID == sessionID {
+                    self.recordingSelectionID = nil
+                    self.recordingSelectionAborted?(error.localizedDescription)
+                }
                 self.endSnapzySelectionSession()
                 if wasPresented {
                     SnapzyAreaSelectionController.shared.cancelSelection()
@@ -3265,6 +3283,13 @@ final class SmartScreenshotController {
         guard snapzySessionID == sessionID else { return }
         guard let result else {
             endSnapzySelectionSession()
+            return
+        }
+        if requestedMode == .recordingArea || requestedMode == .recordingApplication {
+            recordingSelectionID = nil
+            recordingTargetSelected?(result)
+            endSnapzySelectionSession()
+            onRecordingSelection(result.rect, requestedMode)
             return
         }
         guard let frozenSession = snapzyFrozenSession else {
@@ -3321,6 +3346,10 @@ final class SmartScreenshotController {
             // it when the user starts recording or opens full settings.
             let isTerminal = action == .recordingStart || action == .recordingSettings
             if isTerminal {
+                if action == .recordingStart {
+                    recordingSelectionID = nil
+                    recordingTargetSelected?(result)
+                }
                 endSnapzySelectionSession()
                 SnapzyAreaSelectionController.shared.dismissSelection()
             }
@@ -3432,6 +3461,10 @@ final class SmartScreenshotController {
     }
 
     private func resetSnapzyPreparationState(invalidateFrozenSession: Bool = true) {
+        if recordingSelectionID != nil {
+            recordingSelectionID = nil
+            recordingSelectionAborted?(nil)
+        }
         snapzyPreparationTask?.cancel()
         snapzyPreparationTask = nil
         releaseSnapzyRefreshHide()
@@ -4162,7 +4195,7 @@ final class SmartScreenshotController {
         layoutQuickAccessStack()
     }
 
-    func showQuickAccess(mediaURL: URL, onDelete: (() -> Void)? = nil) {
+    func showQuickAccess(mediaURL: URL, onDelete: (() async -> Bool)? = nil) {
         let id = UUID()
         let controller = SmartMediaQuickAccessWindowController(
             url: mediaURL,
@@ -4191,7 +4224,7 @@ final class SmartScreenshotController {
             url: url,
             language: language(),
             onExport: { [weak self] exportedURL in
-                self?.showQuickAccess(mediaURL: exportedURL)
+                self?.onMediaExport?(exportedURL)
             },
             onClose: { [weak self] in
                 self?.mediaEditorControllers.removeValue(forKey: id)
@@ -5850,6 +5883,30 @@ private struct SendableMediaThumbnail: @unchecked Sendable {
     let image: CGImage
 }
 
+extension SmartCaptureHistoryItem {
+    // Retain the historical on-disk kind for older versions.
+    var isRecordingAudio: Bool {
+        kind == .video && (RecordingFile.isAudio(url) || (width == 0 && height == 0 && duration != nil))
+    }
+}
+
+enum RecordingFile {
+    static func isAudio(_ url: URL) -> Bool { ["m4a", "caf", "flac"].contains(url.pathExtension.lowercased()) }
+
+    static func matches(_ url: URL, _ identity: CaptureHistoryFileIdentity?) -> Bool {
+        guard let identity else { return false }
+        return CaptureHistoryFileIdentity(url) == identity && FileManager.default.isReadableFile(atPath: url.path)
+    }
+
+    @MainActor
+    static func copy(_ url: URL, _ identity: CaptureHistoryFileIdentity?, to pasteboard: NSPasteboard) -> Bool {
+        let item = NSPasteboardItem()
+        guard matches(url, identity), item.setString(url.absoluteString, forType: .fileURL) else { return false }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([item])
+    }
+}
+
 @MainActor
 private final class SmartMediaQuickAccessWindowController: NSObject, NSWindowDelegate, ObservableObject {
     private static let autoDismissDelay: TimeInterval = 10
@@ -5857,7 +5914,10 @@ private final class SmartMediaQuickAccessWindowController: NSObject, NSWindowDel
     private let url: URL
     private let language: AppLanguage
     private let onEdit: () -> Void
-    private let onDelete: (() -> Void)?
+    private let onDelete: (() async -> Bool)?
+    private let identity: CaptureHistoryFileIdentity?
+    @Published private(set) var failure: String?
+    @Published private(set) var deleting = false
     private let onClose: () -> Void
     private var panel: NSPanel?
     private var countdownTimer: BackgroundTask?
@@ -5869,10 +5929,11 @@ private final class SmartMediaQuickAccessWindowController: NSObject, NSWindowDel
         url: URL,
         language: AppLanguage,
         onEdit: @escaping () -> Void,
-        onDelete: (() -> Void)?,
+        onDelete: (() async -> Bool)?,
         onClose: @escaping () -> Void
     ) {
         self.url = url
+        self.identity = CaptureHistoryFileIdentity(url)
         self.language = language
         self.onEdit = onEdit
         self.onDelete = onDelete
@@ -5957,30 +6018,45 @@ private final class SmartMediaQuickAccessWindowController: NSObject, NSWindowDel
     }
 
     private func advanceCountdown() {
-        guard !isHovered, !countdownPaused else { return }
+        guard !isHovered, !countdownPaused, !deleting, failure == nil else { return }
         remainingTime = max(0, remainingTime - 0.1)
         if remainingTime <= 0 { close() }
     }
 
+    private func validate() -> Bool {
+        failure = nil
+        guard RecordingFile.matches(url, identity) else {
+            failure = AppText.value("recFileFailed", language: language)
+            return false
+        }
+        return true
+    }
+
     private func copyMedia() {
-        NSPasteboard.general.clearContents()
-        _ = NSPasteboard.general.writeObjects([url as NSURL])
+        guard validate() else { return }
+        if !RecordingFile.copy(url, identity, to: .general) {
+            failure = AppText.value("recFileFailed", language: language)
+        }
     }
 
     private func openMedia() {
-        NSWorkspace.shared.open(url)
+        guard validate() else { return }
+        if !NSWorkspace.shared.open(url) { failure = AppText.value("recFileFailed", language: language) }
     }
 
     private func editMedia() {
+        guard validate() else { return }
         setCountdownPaused(true)
         onEdit()
     }
 
     private func revealMedia() {
+        guard validate() else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    private func deleteMedia(with action: () -> Void) {
+    private func deleteMedia(with action: @escaping () async -> Bool) {
+        guard !deleting, validate() else { return }
         let confirmation = NSAlert()
         confirmation.messageText = AppText.value("scHistoryTrashQuestion", language: language, url.lastPathComponent)
         confirmation.informativeText = url.path
@@ -5989,8 +6065,14 @@ private final class SmartMediaQuickAccessWindowController: NSObject, NSWindowDel
         setCountdownPaused(true)
         defer { setCountdownPaused(false) }
         guard confirmation.runModal() == .alertSecondButtonReturn else { return }
-        action()
-        close()
+        deleting = true
+        Task { @MainActor [weak self] in
+            let success = await action()
+            guard let self else { return }
+            deleting = false
+            if success { close() }
+            else { failure = AppText.value("recDeleteFailed", language: language) }
+        }
     }
 }
 
@@ -6015,7 +6097,7 @@ private struct SmartMediaQuickAccessView: View {
                         .scaledToFit()
                 } else {
                     VStack(spacing: 8) {
-                        Image(systemName: url.pathExtension.lowercased() == "gif" ? "photo.on.rectangle" : "film")
+                        Image(systemName: url.pathExtension.lowercased() == "gif" ? "photo.on.rectangle" : (RecordingFile.isAudio(url) ? "waveform" : "film"))
                             .font(.system(size: 42))
                             .foregroundStyle(.secondary)
                         Text(url.lastPathComponent)
@@ -6030,9 +6112,11 @@ private struct SmartMediaQuickAccessView: View {
             .background(Color.black.opacity(0.06))
 
             HStack(spacing: 8) {
-                Button(action: onCopy) { Label(AppText.value("scCopy", language: language), systemImage: "doc.on.doc") }
+                Button(action: onCopy) { Label(AppText.value("recCopyFile", language: language), systemImage: "doc.on.doc") }
                 Button(action: onOpen) { Label(AppText.value("scOpen", language: language), systemImage: "arrow.up.right.square") }
-                Button(action: onEdit) { Label(AppText.value("scEditMedia", language: language), systemImage: "scissors") }
+                if url.pathExtension.lowercased() != "gif" {
+                    Button(action: onEdit) { Label(AppText.value("scEditMedia", language: language), systemImage: "scissors") }
+                }
                 Button(action: onReveal) { Label(AppText.value("scReveal", language: language), systemImage: "folder") }
                 if let onDelete {
                     Button(role: .destructive, action: onDelete) {
@@ -6045,9 +6129,15 @@ private struct SmartMediaQuickAccessView: View {
                     .help(AppText.value("scClose", language: language))
             }
             .buttonStyle(.borderless)
+            .disabled(controller.deleting)
             .padding(.horizontal, 10)
             .frame(height: 42)
             .background(.ultraThinMaterial)
+        }
+        .overlay(alignment: .top) {
+            if let message = controller.failure {
+                Text(message).font(.caption).padding(8).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            }
         }
         .task(id: url) {
             guard let loaded = await Self.loadThumbnail(from: url) else {
@@ -6073,6 +6163,13 @@ private struct SmartMediaQuickAccessView: View {
 
     private static func loadThumbnail(from url: URL) async -> SendableMediaThumbnail? {
         await Task.detached(priority: .utility) {
+            if url.pathExtension.lowercased() == "gif",
+               let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 800
+               ] as CFDictionary) { return SendableMediaThumbnail(image: image) }
+            guard !RecordingFile.isAudio(url) else { return nil }
             let asset = AVURLAsset(url: url)
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
@@ -6084,14 +6181,12 @@ private struct SmartMediaQuickAccessView: View {
 }
 
 private enum SmartMediaEditingError: Error, Equatable {
-    case unsupportedGIF
     case invalidRange
     case exporterUnavailable
     case exportFailed
 
     var messageKey: String {
         switch self {
-        case .unsupportedGIF: return "scMediaGIFEditorHint"
         case .invalidRange: return "scMediaInvalidTrimRange"
         case .exporterUnavailable: return "scMediaExporterUnavailable"
         case .exportFailed: return "scMediaExportFailed"
@@ -6111,66 +6206,120 @@ private final class SmartAssetExporterBox: @unchecked Sendable {
     }
 }
 
-@MainActor
-private enum SmartMediaEditing {
+enum SmartMediaEditing {
+    static let minimumDuration: Double = 0.25
+
+    static func valid(start: Double, end: Double, duration: Double) -> Bool {
+        start.isFinite && end.isFinite && duration.isFinite && start >= 0 && end <= duration &&
+            end - start >= minimumDuration - 0.000001
+    }
+
     static func duration(of url: URL) async -> TimeInterval {
         let seconds = (try? await AVURLAsset(url: url).load(.duration))?.seconds ?? 0
         return seconds.isFinite && seconds > 0 ? seconds : 0
     }
 
     static func trim(url: URL, start: TimeInterval, end: TimeInterval) async throws -> URL {
-        guard url.pathExtension.lowercased() != "gif" else {
-            throw SmartMediaEditingError.unsupportedGIF
-        }
-        guard end > start, end - start >= 0.25 else {
-            throw SmartMediaEditingError.invalidRange
-        }
+        try Task.checkCancellation()
+        guard let identity = CaptureHistoryFileIdentity(url) else { throw SmartMediaEditingError.exportFailed }
         let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration)
-        guard duration.isValid, duration.seconds > 0 else {
-            throw SmartMediaEditingError.invalidRange
-        }
-        let clampedStart = max(0, min(start, duration.seconds))
-        let clampedEnd = max(clampedStart, min(end, duration.seconds))
-        guard clampedEnd - clampedStart >= 0.25 else {
-            throw SmartMediaEditingError.invalidRange
-        }
-        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
-            throw SmartMediaEditingError.exporterUnavailable
-        }
-        let exporterBox = SmartAssetExporterBox(exporter)
+        guard valid(start: start, end: end, duration: duration.seconds) else { throw SmartMediaEditingError.invalidRange }
+        let range = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 48000),
+                                end: CMTime(seconds: end, preferredTimescale: 48000))
+        let video = try await asset.loadTracks(withMediaType: .video)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        guard !video.isEmpty || !audio.isEmpty else { throw SmartMediaEditingError.exporterUnavailable }
+        let audioOnly = video.isEmpty
+        let ext = audioOnly ? (url.pathExtension.lowercased() == "caf" ? "caf" : "m4a")
+            : (url.pathExtension.lowercased() == "mp4" ? "mp4" : "mov")
+        let staged = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).\(ext)")
+        defer { try? FileManager.default.removeItem(at: staged) }
 
-        let fileExtension = url.pathExtension.lowercased() == "mp4" ? "mp4" : "mov"
-        let base = url.deletingPathExtension().appendingPathExtension("trimmed")
-        var outputURL = base.appendingPathExtension(fileExtension)
-        var suffix = 2
-        while FileManager.default.fileExists(atPath: outputURL.path) {
-            outputURL = url.deletingPathExtension()
-                .appendingPathExtension("trimmed-\(suffix)")
-                .appendingPathExtension(fileExtension)
-            suffix += 1
-        }
-
-        exporter.outputURL = outputURL
-        exporter.outputFileType = fileExtension == "mp4" ? .mp4 : .mov
-        exporter.shouldOptimizeForNetworkUse = true
-        exporter.timeRange = CMTimeRange(
-            start: CMTime(seconds: clampedStart, preferredTimescale: 600),
-            duration: CMTime(seconds: clampedEnd - clampedStart, preferredTimescale: 600)
-        )
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            exporterBox.exporter.exportAsynchronously {
-                switch exporterBox.exporter.status {
-                case .completed:
-                    continuation.resume(returning: ())
-                case .failed, .cancelled:
-                    continuation.resume(throwing: SmartMediaEditingError.exportFailed)
-                default:
-                    continuation.resume(throwing: SmartMediaEditingError.exportFailed)
+        var expectedAudio = 0
+        var expectedVideo = 0
+        if ext == "caf" {
+            guard audio.count == 1 else { throw SmartMediaEditingError.exporterUnavailable }
+            try trimCAF(url: url, output: staged, start: start, end: end)
+            expectedAudio = 1
+        } else {
+            let composition = AVMutableComposition()
+            // AVAssetExportSession ignores alternate tracks disabled by default in a movie.
+            // Copy every overlapping stream explicitly and retain its offset in the selection.
+            for source in video + audio {
+                let intersection = CMTimeRangeGetIntersection(try await source.load(.timeRange), otherRange: range)
+                guard intersection.isValid, intersection.duration > .zero else { continue }
+                let type = source.mediaType
+                guard let target = composition.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid)
+                else { throw SmartMediaEditingError.exporterUnavailable }
+                try target.insertTimeRange(intersection, of: source, at: intersection.start - range.start)
+                target.isEnabled = true
+                if type == .video {
+                    expectedVideo += 1
+                    target.preferredTransform = try await source.load(.preferredTransform)
+                } else {
+                    expectedAudio += 1
                 }
             }
+            let type: AVFileType = audioOnly ? .m4a : (ext == "mp4" ? .mp4 : .mov)
+            guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough),
+                  exporter.supportedFileTypes.contains(type) else { throw SmartMediaEditingError.exporterUnavailable }
+            exporter.outputURL = staged
+            exporter.outputFileType = type
+            exporter.timeRange = CMTimeRange(start: .zero, duration: range.duration)
+            let box = SmartAssetExporterBox(exporter)
+            try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                await box.exporter.export()
+                try Task.checkCancellation()
+                guard box.exporter.status == .completed else { throw SmartMediaEditingError.exportFailed }
+            } onCancel: { box.exporter.cancelExport() }
         }
-        return outputURL
+        let result = AVURLAsset(url: staged)
+        let length = try await result.load(.duration).seconds
+        guard expectedVideo + expectedAudio > 0, length.isFinite, length > 0,
+              abs(length - range.duration.seconds) < 0.15,
+              try await result.loadTracks(withMediaType: .audio).count == expectedAudio,
+              try await result.loadTracks(withMediaType: .video).count == expectedVideo,
+              CaptureHistoryFileIdentity(url) == identity else { throw SmartMediaEditingError.exportFailed }
+        for index in 1...1000 {
+            try Task.checkCancellation()
+            let suffix = index == 1 ? "trimmed" : "trimmed-\(index)"
+            let destination = url.deletingPathExtension().appendingPathExtension(suffix).appendingPathExtension(ext)
+            if renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return destination }
+            if errno != EEXIST { break }
+        }
+        throw SmartMediaEditingError.exportFailed
+    }
+
+    private static func trimCAF(url: URL, output: URL, start: Double, end: Double) throws {
+        let input = try AVAudioFile(forReading: url)
+        let format = input.processingFormat
+        let file = try AVAudioFile(forWriting: output, settings: input.fileFormat.settings)
+        guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8192) else {
+            throw SmartMediaEditingError.exporterUnavailable
+        }
+        input.framePosition = AVAudioFramePosition(start * format.sampleRate)
+        let limit = min(input.length, AVAudioFramePosition(end * format.sampleRate))
+        while input.framePosition < limit {
+            try Task.checkCancellation()
+            try input.read(into: pcm, frameCount: AVAudioFrameCount(min(8192, limit - input.framePosition)))
+            guard pcm.frameLength > 0 else { throw SmartMediaEditingError.exportFailed }
+            try file.write(from: pcm)
+        }
+    }
+
+    static func waveform(_ url: URL) async -> [Float] {
+        guard let input = try? AVAudioFile(forReading: url), input.length > 0,
+              let pcm = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: 512) else { return [] }
+        var result = [Float]()
+        for i in 0..<120 {
+            if Task.isCancelled { return [] }
+            input.framePosition = input.length * Int64(i) / 120
+            guard (try? input.read(into: pcm, frameCount: 512)) != nil, let data = pcm.floatChannelData?[0] else { break }
+            result.append(UnsafeBufferPointer(start: data, count: Int(pcm.frameLength)).reduce(Float.zero) { max($0, abs($1)) })
+        }
+        return result
     }
 }
 
@@ -6181,6 +6330,7 @@ private final class SmartMediaEditorWindowController: NSObject, NSWindowDelegate
     private let onExport: (URL) -> Void
     private let onClose: () -> Void
     private var panel: NSPanel?
+    private let job = RecordingExportJob()
 
     init(
         url: URL,
@@ -6207,7 +6357,7 @@ private final class SmartMediaEditorWindowController: NSObject, NSWindowDelegate
         panel.isReleasedWhenClosed = false
         panel.delegate = self
         panel.contentView = NSHostingView(rootView: SmartMediaEditorView(
-            url: url,
+            job: job, url: url,
             language: language,
             onExport: { [weak self] exportedURL in
                 self?.onExport(exportedURL)
@@ -6225,13 +6375,26 @@ private final class SmartMediaEditorWindowController: NSObject, NSWindowDelegate
     }
 
     func windowWillClose(_ notification: Notification) {
+        job.cancel()
         panel?.contentView = nil
         panel = nil
         onClose()
     }
 }
 
+@MainActor
+private final class RecordingExportJob {
+    var task: Task<Void, Never>?
+    func cancel() {
+        task?.cancel()
+        task = nil
+    }
+}
+
 private struct SmartMediaEditorView: View {
+    let job: RecordingExportJob
+    let identity: CaptureHistoryFileIdentity?
+    @State private var amplitudes = [Float]()
     let url: URL
     let language: AppLanguage
     let onExport: (URL) -> Void
@@ -6244,11 +6407,14 @@ private struct SmartMediaEditorView: View {
     @State private var player: AVPlayer
 
     init(
+        job: RecordingExportJob,
         url: URL,
         language: AppLanguage,
         onExport: @escaping (URL) -> Void,
         onClose: @escaping () -> Void
     ) {
+        self.job = job
+        self.identity = CaptureHistoryFileIdentity(url)
         self.url = url
         self.language = language
         self.onExport = onExport
@@ -6258,7 +6424,9 @@ private struct SmartMediaEditorView: View {
         _player = State(initialValue: AVPlayer(url: url))
     }
 
-    private var isGIF: Bool { url.pathExtension.lowercased() == "gif" }
+    private var valid: Bool {
+        SmartMediaEditing.valid(start: startSeconds, end: endSeconds, duration: mediaDuration)
+    }
     private var duration: Double { max(mediaDuration, 0.25) }
 
     var body: some View {
@@ -6280,23 +6448,23 @@ private struct SmartMediaEditorView: View {
                     .background(.quaternary, in: Capsule())
             }
 
-            if isGIF {
-                VStack(spacing: 10) {
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.system(size: 44))
-                        .foregroundStyle(.secondary)
-                    Text(AppText.value("scMediaGIFEditorHint", language: language))
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, minHeight: 280)
-                .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-            } else {
+            ZStack {
                 VideoPlayer(player: player)
-                    .frame(maxWidth: .infinity, minHeight: 280)
+                    .frame(maxWidth: .infinity, minHeight: 235)
                     .background(Color.black, in: RoundedRectangle(cornerRadius: 10))
                     .clipShape(RoundedRectangle(cornerRadius: 10))
-
+                if !amplitudes.isEmpty {
+                    HStack(alignment: .center, spacing: 2) {
+                        ForEach(amplitudes.indices, id: \.self) { i in
+                            Capsule().fill(Color.accentColor)
+                                .frame(height: max(2, CGFloat(amplitudes[i]) * 145))
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .allowsHitTesting(false)
+                }
+            }
+            Group {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(AppText.value("scMediaTrimStart", language: language))
@@ -6311,13 +6479,23 @@ private struct SmartMediaEditorView: View {
                             .font(.system(.caption, design: .monospaced))
                     }
                 }
-                .onChange(of: startSeconds) { _, value in
-                    if value >= endSeconds { endSeconds = min(duration, value + 0.25) }
+                .onChange(of: startSeconds) { _, value in seek(value) }
+                .onChange(of: endSeconds) { old, value in
+                    if old > 0 { seek(value) }
                 }
-                .onChange(of: endSeconds) { _, value in
-                    if value <= startSeconds { startSeconds = max(0, value - 0.25) }
+                HStack {
+                    Button(AppText.value("recPlayRange", language: language)) {
+                        player.currentItem?.forwardPlaybackEndTime = CMTime(seconds: endSeconds, preferredTimescale: 600)
+                        player.seek(to: CMTime(seconds: startSeconds, preferredTimescale: 600),
+                                    toleranceBefore: .zero, toleranceAfter: .zero)
+                        player.play()
+                    }.disabled(!valid)
+                    Text(AppText.value(valid ? "recTrimTracks" : "recClipMinimum", language: language))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
+            .disabled(isExporting)
 
             if let message {
                 Text(message)
@@ -6326,10 +6504,13 @@ private struct SmartMediaEditorView: View {
             }
 
             HStack {
-                Button(AppText.value("cancel", language: language), role: .cancel, action: onClose)
+                Button(AppText.value("cancel", language: language), role: .cancel) {
+                    job.cancel()
+                    onClose()
+                }
+                .keyboardShortcut(.cancelAction)
                 Spacer()
-                if !isGIF {
-                    Button(
+                Button(
                         isExporting
                             ? AppText.value("scMediaExporting", language: language)
                             : AppText.value("scMediaExportTrim", language: language)
@@ -6337,38 +6518,52 @@ private struct SmartMediaEditorView: View {
                         exportTrim()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(isExporting || endSeconds <= startSeconds)
-                }
+                    .disabled(isExporting || !valid)
             }
         }
         .padding(24)
         .frame(minWidth: 700, minHeight: 500)
-        .onDisappear { player.pause() }
+        .onDisappear { player.pause(); job.cancel() }
         .task {
-            guard !isGIF else { return }
             let loadedDuration = await SmartMediaEditing.duration(of: url)
             mediaDuration = loadedDuration
             if endSeconds <= 0 {
                 endSeconds = loadedDuration
             }
+            let asset = AVURLAsset(url: url)
+            if (try? await asset.loadTracks(withMediaType: .video).isEmpty) == true {
+                amplitudes = await SmartMediaEditing.waveform(url)
+            }
         }
     }
 
+    private func seek(_ seconds: Double) {
+        player.pause()
+        player.currentItem?.forwardPlaybackEndTime = .invalid
+        player.seek(to: CMTime(seconds: max(0, min(seconds, mediaDuration - 0.001)), preferredTimescale: 48000),
+                    toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
     private func exportTrim() {
+        guard valid, !isExporting, RecordingFile.matches(url, identity) else {
+            message = AppText.value("recFileFailed", language: language)
+            return
+        }
         isExporting = true
         message = nil
-        Task { @MainActor in
+        job.task = Task { @MainActor in
             do {
                 let output = try await SmartMediaEditing.trim(
                     url: url,
                     start: startSeconds,
                     end: endSeconds
                 )
+                try Task.checkCancellation()
                 isExporting = false
                 message = AppText.value("scMediaExported", language: language, arguments: [output.lastPathComponent])
                 onExport(output)
-                NSWorkspace.shared.open(output)
             } catch {
+                guard !Task.isCancelled else { return }
                 isExporting = false
                 let key = (error as? SmartMediaEditingError)?.messageKey ?? "scMediaExportFailed"
                 message = AppText.value(key, language: language)

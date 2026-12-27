@@ -351,8 +351,11 @@ struct RecordingEngineTests {
         #expect(model.hotKey(for: .stop) == binding)
         #expect(persisted)
 
-        model.setHotKey(.saveFrame, binding)
+        #expect(!model.setHotKey(.saveFrame, binding))
+        #expect(model.hotKey(for: .stop) == binding)
+        #expect(model.hotKey(for: .saveFrame) == nil)
         model.setHotKey(.stop, nil)
+        #expect(model.setHotKey(.saveFrame, binding))
         #expect(model.hotKey(for: .stop) == nil)
         #expect(model.hotKey(for: .saveFrame) == binding)
 
