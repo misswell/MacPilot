@@ -58,6 +58,143 @@ struct DisplayControlSettingsTests {
 
 @MainActor
 struct DisplayControlIntegrationTests {
+    @Test func aRowClickCannotCancelAnOutstandingReleaseOfAllDisplays() async {
+        let client = MockDisplayClient(ready: true)
+        client.state = .active
+        client.generation = UUID()
+        let model = makeModel(client)
+        await model.refresh()
+        model.restore()
+        #expect(!model.canRestoreSingleDisplay)
+        model.restore(targetUUID: "second")
+        for _ in 0..<200 where model.isBusy { await Task.yield() }
+        let requests = client.requests.filter { $0.command == .restore }
+        #expect(requests.count == 1)
+        #expect(requests.first?.targetUUID == nil)
+        #expect(!model.hasRecoveryObligation)
+        #expect(model.canRestoreSingleDisplay)
+    }
+
+    @Test func aVerifiedRowRestoreWithALostReceiptKeepsTheRemainingLeaseAlive() async {
+        let client = MockDisplayClient(ready: true)
+        client.state = .active
+        client.generation = UUID()
+        let model = makeModel(client)
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        let panel = DisplayControlDisplay(uuid: "second", displayID: 2, name: "Second",
+            isBuiltIn: false, isVirtual: false, isOnline: false, isActive: false, isMain: false,
+            width: 1920, height: 1080, isOwned: true)
+        client.statusResponse = .init(displays: [client.display, panel], state: .active,
+            generation: client.generation, helperReady: true, policy: .localPhysical)
+        await model.refresh()
+        model.start()
+        defer { model.stop() }
+        client.restoreFailuresRemaining = 1
+        model.restore(targetUUID: panel.uuid)
+        for _ in 0..<200 where model.isBusy { await Task.yield() }
+        #expect(model.hasRecoveryObligation)
+        client.statusResponse = .init(displays: [client.display, .init(uuid: "second", displayID: 5,
+            name: "Second", isBuiltIn: false, isVirtual: false, isOnline: true, isActive: true,
+            isMain: false, width: 1920, height: 1080)], state: .active,
+            generation: client.generation, helperReady: true, policy: .localPhysical)
+        await model.poll()
+        #expect(!model.hasRecoveryObligation)
+        #expect(model.holdsControl)
+        await model.poll()
+        #expect(client.requests.last?.command == .heartbeat)
+        #expect(client.requests.filter { $0.command == .restore }.count == 1)
+    }
+
+    @Test func losingTheHelperDisablesNewChangesUntilALiveReply() async {
+        let client = MockDisplayClient(ready: true)
+        let model = makeModel(client)
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        model.start()
+        defer { model.stop() }
+        await model.refresh()
+        #expect(model.canChange)
+        client.fails = true
+        await model.refresh()
+        #expect(!model.helperReady)
+        #expect(!model.canChange)
+        client.fails = false
+        await model.refresh()
+        #expect(model.canChange)
+    }
+
+    @Test func aRemoteTransactionCannotAcceptAnIncompatibleLocalChange() async {
+        let client = MockDisplayClient(ready: true)
+        client.statusResponse = .init(displays: [client.display], state: .active,
+            generation: UUID(), helperReady: true, policy: .remotePhysical, remoteSessionID: "tablet")
+        let model = makeModel(client)
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        model.start()
+        defer { model.stop() }
+        await model.refresh()
+        #expect(model.holdsControl)
+        #expect(!model.canChange)
+        model.keepOnly(client.display)
+        #expect(!model.isBusy)
+        model.restore()
+        for _ in 0..<200 where model.isBusy { await Task.yield() }
+        #expect(client.requests.contains { $0.command == .restore })
+    }
+
+    @Test func anAutomaticPhysicalRuleWaitsForItsConfiguredPanelToReconnect() async {
+        let client = MockDisplayClient(ready: true)
+        let service = MockRecoveryService()
+        let monitor = UUSessionMonitor(read: { .init(status: .connected, controllers: ["UU tablet"]) })
+        let model = DisplayControlModel(client: client, monitor: monitor,
+            showsConfirmation: false, prepareVisibleOutputs: { true }, controlStateChanged: { _ in },
+            recoveryService: service)
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        settings.uuPolicy = .keepPhysical
+        settings.targetUUID = "external"
+        model.applyLoadedSettings(settings)
+        model.start()
+        defer { model.stop() }
+        await waitForInitialUUObservation(model)
+        await model.poll()
+        #expect(!client.requests.contains { $0.command == .keepOnly })
+        #expect(model.errorKey == "displaySelectTarget")
+        let external = DisplayControlDisplay(uuid: "external", displayID: 2, name: "External",
+            isBuiltIn: false, isVirtual: false, isOnline: true, isActive: true, isMain: false,
+            width: 1920, height: 1080)
+        client.statusResponse = .init(displays: [client.display, external], state: .idle,
+            generation: UUID(), helperReady: true)
+        await model.poll()
+        for _ in 0..<200 where model.isBusy { await Task.yield() }
+        #expect(client.requests.filter { $0.command == .keepOnly }.map(\.targetUUID) == ["external"])
+    }
+
+    @Test func refreshingAfterSystemApprovalInstallsTheExitBarrier() async {
+        let client = MockDisplayClient(ready: true)
+        let service = MockRecoveryService()
+        service.status = .requiresApproval
+        var owner: ObjectIdentifier?
+        let model = DisplayControlModel(client: client, prepareVisibleOutputs: { true },
+            controlStateChanged: { _ in }, recoveryService: service,
+            terminationOwnerRegistration: { owner = ObjectIdentifier($0) })
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        model.start()
+        defer { model.stop() }
+        #expect(!model.canChange)
+        service.status = .enabled
+        await model.refresh()
+        #expect(model.canChange)
+        #expect(owner == ObjectIdentifier(model))
+        #expect(service.registerCount == 0)
+    }
+
     @Test func legacyConfigurationCannotEnableNewScreenControl() throws {
         let legacy = try JSONDecoder().decode(MacPilotModel.StoredConfiguration.self, from: Data("{}".utf8))
         #expect(!legacy.enabledFeatures.contains(MainSection.displayControl.rawValue))

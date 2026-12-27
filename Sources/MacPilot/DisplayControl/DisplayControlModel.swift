@@ -103,7 +103,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     }
 
     var displays: [DisplayControlDisplay] { snapshot?.displays ?? [] }
-    var helperReady: Bool { snapshot?.helperReady == true }
+    var helperReady: Bool { consecutiveIdleFailures == 0 && snapshot?.helperReady == true }
     var hasControl: Bool {
         // An unacknowledged release is an exit barrier even if the last
         // snapshot happened to be idle.
@@ -150,8 +150,10 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     var canChange: Bool {
         guard let snapshot else { return false }
         return isRunning && helperReady && !isBusy && !isPreparingHelper && !hasRecoveryObligation && snapshot.confirmationDeadline == nil
-            && [.idle, .active].contains(snapshot.state)
+            && (snapshot.state == .idle || (snapshot.state == .active && snapshot.remoteSessionID == nil
+                && (snapshot.policy == nil || snapshot.policy == .localPhysical)))
     }
+    var canRestoreSingleDisplay: Bool { !isBusy && pendingRelease == nil }
     var isConfirmingVirtual: Bool { snapshot?.state == .awaitingVirtualConfirmation }
 
     func t(_ key: String) -> String { AppText.value(key, language: language) }
@@ -629,7 +631,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     func openLoginItems() { SMAppService.openSystemSettingsLoginItems() }
 
     func refresh() async {
-        guard !Task.isCancelled else { return }
+        guard !isBusy, !Task.isCancelled else { return }
         if isRunning {
             pollTask?.cancel()
             pollTask = nil
@@ -637,7 +639,12 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
         let epoch = operationEpoch
         do {
             let response = try await client.send(.init(command: .status))
-            if epoch == operationEpoch, !Task.isCancelled { apply(response) }
+            guard epoch == operationEpoch, !Task.isCancelled else { return }
+            if managesServiceLifecycle, recoveryService.status == .enabled {
+                startRunningResources()
+            }
+            settlePendingRelease(from: response)
+            apply(response)
         }
         catch {
             guard epoch == operationEpoch, !Task.isCancelled else { return }
@@ -686,7 +693,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
         let backgroundRecovery = [.recovering, .recoveryRequired].contains(response.state)
             || (response.state == .idle && response.message == "recoveryIncomplete")
         let restoredTarget = targetUUID.map { target in
-            response.message == nil && response.displays.contains { $0.uuid == target && $0.isUsable }
+            DisplayControlSafety.usableTarget(target, in: response.displays) != nil && response.message == nil
         } ?? false
         guard response.isRestorationComplete || backgroundRecovery || restoredTarget else {
             deferReleaseRetry(errorKey: response.message.map { "displayError_" + $0 })
@@ -700,7 +707,14 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     @discardableResult
     private func settlePendingRelease(from response: DisplayControlResponse) -> Bool {
         guard let pending = pendingRelease else { return true }
-        if response.isRestorationComplete || [.recovering, .recoveryRequired].contains(response.state)
+        // A row restore can succeed without ending the other panels' lease.
+        // Only a live view of this generation can substitute for its lost reply.
+        let rowRestored = pending.request.targetUUID.map { target in
+            pending.originalGeneration != nil && response.generation == pending.originalGeneration
+                && [.active, .awaitingKeepConfirmation].contains(response.state)
+                && DisplayControlSafety.usableTarget(target, in: response.displays) != nil
+        } ?? false
+        if rowRestored || response.isRestorationComplete || [.recovering, .recoveryRequired].contains(response.state)
             || (response.state == .idle && response.message == "recoveryIncomplete") {
             acknowledgeRelease(response, targetUUID: pending.request.targetUUID)
             return pendingRelease == nil
@@ -715,6 +729,8 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     }
 
     func restore(targetUUID: String? = nil) {
+        // A full release may supersede a row restore, never the reverse.
+        guard targetUUID == nil || pendingRelease == nil else { return }
         inhibitedSessionID = sessionID
         appliedSessionID = nil
         // Supersede UI callbacks; helper also fences stale commands itself.
@@ -738,11 +754,19 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     /// override left by a confirmation timeout or an emergency release; the
     /// automatic rule must never clear it and undo the user's restored desktop.
     func applyRemotePolicy(userInitiated: Bool = false) {
-        guard canChange, uuObservation.status == .connected, let sessionID else {
+        guard canChange, !hasControl else { return }
+        guard uuObservation.status == .connected, let sessionID else {
             errorKey = "displayUURequired"
             DiagnosticLog.write("DisplayControl",
                 "remote policy ignored reason=noUUState state=\(snapshot?.state.rawValue ?? "none") uu=\(uuObservation.status.rawValue)")
             return
+        }
+        if settings.uuPolicy == .keepPhysical {
+            let target = DisplayControlMenuPolicy.target(uuid: settings.targetUUID, displays: displays)
+            guard DisplayControlMenuPolicy.canKeepOnly(target, displays: displays) else {
+                errorKey = "displaySelectTarget"
+                return
+            }
         }
         guard let request = Self.remotePolicyRequest(
             settings: settings,

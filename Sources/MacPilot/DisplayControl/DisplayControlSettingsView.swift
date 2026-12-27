@@ -41,6 +41,7 @@ struct DisplayControlSettingsView: View {
                     ForEach(control.displays) { display in screenRow(display) }
                     HStack {
                         Button(model.t("displayRefresh")) { Task { await control.refresh() } }
+                            .disabled(control.isBusy)
                         Spacer()
                         Button(model.t("displayRestoreAll")) { control.restore() }
                             .macPilotProminentButtonStyle()
@@ -136,7 +137,7 @@ struct DisplayControlSettingsView: View {
     }
 
     private var canApplyRemoteRule: Bool {
-        guard control.canChange, control.uuObservation.status == .connected else { return false }
+        guard control.canChange, !control.hasControl, control.uuObservation.status == .connected else { return false }
         switch control.settings.uuPolicy {
         case .none: return false
         case .keepPhysical: return hasRetainedScreen
@@ -169,6 +170,7 @@ struct DisplayControlSettingsView: View {
             Spacer()
             if !display.isActive, display.isOwned {
                 Button(model.t("displayRestoreScreen")) { control.restore(targetUUID: display.uuid) }
+                    .disabled(!control.canRestoreSingleDisplay)
             } else if display.isUsable, !display.isVirtual {
                 Button(model.t("displayKeepOnly")) { control.keepOnly(display) }
                     .disabled(!control.canChange || !DisplayControlMenuPolicy.canKeepOnly(display, displays: control.displays))

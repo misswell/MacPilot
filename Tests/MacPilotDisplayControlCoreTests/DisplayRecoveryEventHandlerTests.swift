@@ -6,6 +6,26 @@ import Testing
 
 @MainActor
 struct DisplayRecoveryEventHandlerTests {
+    @Test func aTemporaryEmergencyShortcutConflictRetriesOnlyUntilRegistrationSucceeds() async {
+        var attempts = 0
+        let registered = await DisplayRecoveryEventHandler.retryRegistration(interval: .zero) {
+            attempts += 1
+            return attempts == 3
+        }
+        #expect(registered)
+        #expect(attempts == 3)
+
+        let retry = Task { @MainActor in
+            await DisplayRecoveryEventHandler.retryRegistration(interval: .zero) {
+                attempts += 1
+                return true
+            }
+        }
+        retry.cancel()
+        #expect(await retry.value == false)
+        #expect(attempts == 3)
+    }
+
     @Test func utilityTimerCallbacksEnqueueEachTickOffTheCreatingActor() {
         let operations = DispatchQueue(label: "display-recovery.event-handler.operations", qos: .utility)
         let timerQueue = DispatchQueue(label: "display-recovery.event-handler.timer", qos: .utility)

@@ -1,5 +1,11 @@
 # 问题与修复速记
 
+## 2026-12-27 屏幕控制复核（待 Beta 发布、待实机验收）
+
+- 系统重新启用屏幕、主屏改变或虚拟屏消失后仍可确认或续期 → 核对当前输出后再确认，变化时回滚，不停用新接入的屏幕，移除虚拟屏前必须有独立物理输出 → `DisplayTopologyLifecycleTests`。
+- 单屏恢复可能打断全部解除，回执丢失会拖累其他屏幕，在线恢复失败被当成拔线 → 全部解除优先，按原事务和屏幕身份核实回执，保留失败记录并重试 → `DisplayControlIntegrationTests`、`DisplayTopologyLifecycleTests`。
+- 助手失联、审批后刷新、首次写入失败或快捷键暂时冲突可能导致误操作或无法再次控制 → 禁止冲突操作，重新接管退出恢复，复查存储并重试快捷键注册 → `DisplayControlIntegrationTests`、`DisplayTopologyLifecycleTests`、`DisplayRecoveryEventHandlerTests`。
+
 ## 2026-12-27 屏幕控制和解除（待 Beta 发布、待实机验收）
 
 - 主进程与助手在唤醒后仍存活，未证实这次退出原因。菜单丢失绑定、热插拔后仍使用旧目标 → 修复现有入口，拒绝过期控制并保留解除动作 → `MenuBarStatusItemVisibilityTests`、`DisplayControlMenuTests`。

@@ -81,6 +81,16 @@ final class DisplayRecoveryAgent: NSObject, NSXPCListenerDelegate, @unchecked Se
             controller.setEmergencyHotKeyReady(hotKeyReady && listenerReady)
             statusCache.update(controller.response())
         }
+        if authenticationReady && !hotKeyReady {
+            Task { @MainActor in
+                guard await DisplayRecoveryEventHandler.retryRegistration(register: self.registerEmergencyHotKey) else { return }
+                self.operations.async {
+                    guard !self.terminationRequested else { return }
+                    self.controller.setEmergencyHotKeyReady(true)
+                    self.statusCache.update(self.controller.response())
+                }
+            }
+        }
 
         heartbeatTimer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
         heartbeatTimer.setEventHandler(handler: makeHeartbeatHandler())

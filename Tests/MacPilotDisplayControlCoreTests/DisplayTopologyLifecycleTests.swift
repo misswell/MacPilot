@@ -3,6 +3,116 @@ import Testing
 @testable import MacPilotDisplayControlCore
 
 struct DisplayTopologyLifecycleTests {
+    @Test func onlineInactivePanelStillOffersItsOwnRestoreAction() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        f.driver.afterDisable = {
+            for (name, id) in [("two", UInt32(2)), ("other", UInt32(3))] {
+                f.driver.current.append(.init(uuid: name, displayID: id, name: name, isBuiltIn: false,
+                    isVirtual: false, isOnline: true, isActive: false, isMain: false, width: 1920, height: 1080))
+            }
+        }
+        f.controller.handle(.init(command: .disable, targetUUID: "two", generation: f.generation))
+        let rows = f.controller.response().displays
+        let row = try #require(rows.first { $0.uuid == "two" })
+        #expect(row.isOnline && !row.isActive && row.isOwned)
+        #expect(rows.filter(\.isOwned).map(\.uuid) == ["two"])
+        #expect(try f.store.load()?.disabledDisplayUUIDs == ["two"])
+    }
+
+    @Test(arguments: [DisplayControlCommand.disable, .keepOnly])
+    func aPanelThatComesBackBeforeConfirmationCannotBeReportedAsDisabled(_ command: DisplayControlCommand) throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        let second = f.driver.current[1]
+        f.controller.handle(.init(command: command, targetUUID: command == .disable ? "two" : "one", generation: f.generation))
+        #expect(f.controller.response().state == .awaitingKeepConfirmation)
+        f.driver.current.append(second)
+        f.controller.handle(.init(command: .confirmChange, generation: f.generation, confirmed: true))
+        #expect(f.controller.response().state != .active)
+        #expect(f.controller.response().confirmationDeadline == nil)
+        f.controller.expireLeases(now: Date().addingTimeInterval(2))
+        #expect(f.controller.response().isRestorationComplete)
+        #expect(f.driver.enabledUUIDs == ["two"])
+        #expect(try f.store.load() == nil)
+    }
+
+    @Test func keepOnlyCannotRenewAfterTheChosenPanelLosesMainStatus() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        f.controller.handle(.init(command: .keepOnly, targetUUID: "two", generation: f.generation))
+        f.controller.handle(.init(command: .confirmChange, generation: f.generation, confirmed: true))
+        #expect(f.driver.mainUUIDs == ["two"])
+        #expect(f.controller.response().state == .active)
+        f.driver.current.append(.init(uuid: "new", displayID: 3, name: "new", isBuiltIn: false,
+            isVirtual: false, isOnline: true, isActive: true, isMain: false, width: 1280, height: 720))
+        #expect(f.driver.setMain(f.driver.current[1]))
+        f.controller.handle(.init(command: .heartbeat, generation: f.generation))
+        #expect(f.controller.response().state != .active)
+        #expect(f.driver.current.contains { $0.uuid == "one" && $0.isUsable })
+        #expect(!f.driver.enabledUUIDs.contains("new"))
+    }
+
+    @Test func partialRestoreLeavesOnlyTheOtherPanelsUnderControl() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        f.driver.current.append(.init(uuid: "three", displayID: 3, name: "three", isBuiltIn: false,
+            isVirtual: false, isOnline: true, isActive: true, isMain: false, width: 1280, height: 720))
+        f.controller.handle(.init(command: .keepOnly, targetUUID: "one", generation: f.generation))
+        f.controller.handle(.init(command: .confirmChange, generation: f.generation, confirmed: true))
+        f.controller.handle(.init(command: .restore, targetUUID: "three", generation: f.generation))
+        f.controller.handle(.init(command: .heartbeat, generation: f.generation))
+        #expect(f.controller.response().state == .active)
+        #expect(try f.store.load()?.disabledDisplayUUIDs == ["two"])
+        f.controller.releaseControl()
+        f.controller.expireLeases(now: Date().addingTimeInterval(2))
+        #expect(f.controller.response().isRestorationComplete)
+        #expect(Set(f.driver.current.filter(\.isUsable).map(\.uuid)) == ["one", "two", "three"])
+    }
+
+    @Test func aNewOutputEndsKeepOnlyWithoutDisablingTheNewArrival() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        f.controller.handle(.init(command: .keepOnly, targetUUID: "one", generation: f.generation))
+        f.controller.handle(.init(command: .confirmChange, generation: f.generation, confirmed: true))
+        f.driver.current.append(.init(uuid: "new", displayID: 3, name: "new", isBuiltIn: false,
+            isVirtual: false, isOnline: true, isActive: true, isMain: false, width: 1280, height: 720))
+        f.controller.expireLeases()
+        f.controller.expireLeases(now: Date().addingTimeInterval(2))
+        #expect(f.controller.response().isRestorationComplete)
+        #expect(!f.driver.enabledUUIDs.contains("new"))
+        #expect(f.driver.current.filter(\.isUsable).count == 3)
+    }
+
+    @Test func addingAVirtualDisplayCannotRemainActiveAfterItDisappears() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        f.controller.handle(.init(command: .prepareVirtual, virtualSpec: .init(width: 1920, height: 1080),
+            generation: f.generation, remoteSessionID: "tablet", policy: .remoteVirtualWithPhysical))
+        f.controller.handle(.init(command: .confirmVirtual, generation: f.generation,
+            remoteSessionID: "tablet", confirmed: true))
+        #expect(f.controller.response().state == .active)
+        f.driver.current.removeAll { $0.isVirtual }
+        f.controller.handle(.init(command: .heartbeat, generation: f.generation, remoteSessionID: "tablet"))
+        #expect(f.controller.response().state != .active)
+        #expect(f.driver.enabledUUIDs.isEmpty)
+    }
+
+    @Test func failedFirstJournalWriteCannotPermanentlyBlockTheNextAttempt() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        try Data().write(to: f.root)
+        f.controller.handle(.init(command: .disable, targetUUID: "two", generation: f.generation))
+        #expect(!f.controller.response().helperReady)
+        #expect(f.driver.enabledUUIDs.isEmpty)
+        try FileManager.default.removeItem(at: f.root)
+        f.controller.expireLeases()
+        #expect(f.controller.response().helperReady)
+        f.controller.handle(.init(command: .disable, targetUUID: "two", generation: f.generation))
+        #expect(f.controller.response().state == .awaitingKeepConfirmation)
+        #expect(try f.store.load()?.disabledDisplayUUIDs == ["two"])
+    }
+
     @Test func delayedDisableReadbackDoesNotUndoAValidChange() throws {
         let f = LifecycleFixture()
         defer { f.removeFiles() }
@@ -280,6 +390,51 @@ struct DisplayTopologyLifecycleTests {
         #expect(f.driver.current.contains { $0.uuid == "two" && $0.isUsable })
         #expect(f.controller.response().state == .idle)
         #expect(try f.store.load() == nil)
+    }
+
+    @Test func rejectedEnableOfAnOnlinePanelRemainsAVisibleRecoveryFailure() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        let originals = f.driver.current
+        f.controller.handle(.init(command: .disable, targetUUID: "two", generation: f.generation))
+        f.driver.current.append(.init(uuid: "two", displayID: 2, name: "two", isBuiltIn: false,
+            isVirtual: false, isOnline: true, isActive: false, isMain: false, width: 1920, height: 1080))
+        f.driver.failEnableUUID = "two"
+        f.controller.releaseControl()
+        #expect(f.controller.response().state == .recoveryRequired)
+        #expect(try f.store.load()?.pendingRestoreUUIDs == ["two"])
+        f.driver.current = originals
+        f.controller.expireLeases()
+        f.controller.expireLeases(now: Date().addingTimeInterval(2))
+        #expect(f.controller.response().isRestorationComplete)
+        #expect(try f.store.load() == nil)
+    }
+
+    @Test func aMirrorOfTheVirtualScreenCannotBeItsOnlyRecoveryOutput() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        let original = f.driver.current[1]
+        let desktop = DisplayControlDisplay(uuid: "desktop", displayID: 4, name: "desktop", isBuiltIn: false,
+            isVirtual: true, isOnline: true, isActive: true, isMain: true, width: 1920, height: 1080)
+        let virtual = DisplayControlDisplay(uuid: "virtual", displayID: 3, name: "virtual", isBuiltIn: false,
+            isVirtual: true, isOnline: true, isActive: true, isMain: false, width: 1920, height: 1080, isOwned: true)
+        f.driver.current = [.init(uuid: "two", displayID: 2, name: "two", isBuiltIn: false,
+            isVirtual: false, isOnline: true, isActive: true, isMain: false, width: 1920, height: 1080,
+            mirrorMasterUUID: "virtual"), virtual, desktop]
+        var journal = DisplayRecoveryJournal(generation: UUID(), policy: .remoteVirtualOnly,
+            originalDisplays: [original, desktop])
+        journal.remoteSessionID = "session"
+        journal.virtualDisplayUUID = virtual.uuid
+        journal.phase = .active
+        try f.store.save(journal)
+        f.controller.releaseControl()
+        #expect(f.driver.destroyCount == 0)
+        #expect(f.controller.response().state == .recoveryRequired)
+        f.driver.current[0] = original
+        f.controller.expireLeases()
+        f.controller.expireLeases(now: Date().addingTimeInterval(2))
+        #expect(f.driver.destroyCount == 1)
+        #expect(f.controller.response().isRestorationComplete)
     }
 
     @Test func virtualConfirmationCapturesDisplaysAttachedAfterPreparation() throws {

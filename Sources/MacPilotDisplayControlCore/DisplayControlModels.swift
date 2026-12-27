@@ -103,7 +103,7 @@ public struct DisplayControlDisplay: Codable, Equatable, Identifiable, Sendable 
     public let isMain: Bool
     public let width: Int
     public let height: Int
-    public let isOwned: Bool
+    public internal(set) var isOwned: Bool
     public let isAsleep: Bool
     public let mirrorMasterUUID: String?
     public let vendorID: UInt32
@@ -220,6 +220,12 @@ public enum DisplayControlSafety {
               !displays.contains(where: { $0.displayID == target.displayID && $0.uuid != uuid && $0.isOnline })
         else { return nil }
         return target
+    }
+
+    static func hasIndependentPhysicalOutput(in displays: [DisplayControlDisplay]) -> Bool {
+        displays.contains {
+            !$0.isVirtual && $0.mirrorMasterUUID == nil && usableTarget($0.uuid, in: displays) != nil
+        }
     }
 
     public static func canDisable(
