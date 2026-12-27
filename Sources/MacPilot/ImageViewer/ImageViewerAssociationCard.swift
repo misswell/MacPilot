@@ -3,6 +3,7 @@ import SwiftUI
 struct ImageViewerAssociationCard: View {
     let language: AppLanguage
     @StateObject private var model = ImageViewerAssociations()
+    @State private var batchTask: Task<Void, Never>?
     @Environment(\.controlActiveState) private var controlActiveState
 
     var body: some View {
@@ -16,11 +17,19 @@ struct ImageViewerAssociationCard: View {
             Text(t("viewerAssociationHint")).font(.subheadline).foregroundStyle(.secondary)
             if model.rows.isEmpty {
                 Text(t("viewerAssociationEmpty")).font(.caption).foregroundStyle(.secondary)
+            } else {
+                batchControls
             }
             ForEach(model.rows) { row in
                 if row.id != model.rows.first?.id { Divider() }
                 HStack {
-                    Text(row.format.title).font(.subheadline.weight(.medium))
+                    Toggle(row.format.title, isOn: Binding(
+                        get: { model.selectedIDs.contains(row.id) },
+                        set: { model.setSelected($0, for: row.id) }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .font(.subheadline.weight(.medium))
+                    .disabled(model.isApplying || !row.canAssociateWithMacPilot)
                     Spacer()
                     Menu {
                         ForEach(row.choices, id: \.self) { app in
@@ -50,9 +59,33 @@ struct ImageViewerAssociationCard: View {
             }
         }
         .onAppear { model.refresh() }
+        .onDisappear { batchTask?.cancel() }
         .onChange(of: controlActiveState) { _, state in
             if state == .key { model.refresh() }
         }
+    }
+
+    private var batchControls: some View {
+        HStack {
+            Button(t("viewerAssociationSelectAll")) { model.setAllSelected(true) }
+                .disabled(model.selectedIDs == model.selectableIDs)
+            Button(t("viewerAssociationClear")) { model.setAllSelected(false) }
+                .disabled(model.selectedIDs.isEmpty)
+            Text(t("viewerAssociationSelected", model.selectedIDs.count))
+                .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            Spacer()
+            if batchTask != nil { ProgressView().controlSize(.small) }
+            Button(t("viewerAssociationApply")) {
+                guard batchTask == nil else { return }
+                batchTask = Task {
+                    await model.applySelection()
+                    batchTask = nil
+                }
+            }
+            .macPilotProminentButtonStyle()
+            .disabled(model.selectedIDs.isEmpty)
+        }
+        .disabled(model.isApplying || batchTask != nil)
     }
 
     private func appName(_ url: URL, in row: ImageViewerAssociations.Row) -> String {

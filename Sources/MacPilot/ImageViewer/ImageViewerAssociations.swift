@@ -64,13 +64,19 @@ final class ImageViewerAssociations: ObservableObject {
         let choices: [URL]
         let macPilot: URL?
         var id: String { format.id }
+        var canAssociateWithMacPilot: Bool { macPilot != nil && current != macPilot }
     }
 
     private let formats: [ImageViewerAssociationFormat]
     private let system: ImageViewerAssociationSystem
     @Published private(set) var rows: [Row] = []
+    @Published private(set) var selectedIDs: Set<String> = []
     @Published private(set) var isApplying = false
     @Published private(set) var notices: [String: Notice] = [:]
+
+    var selectableIDs: Set<String> {
+        Set(rows.filter(\.canAssociateWithMacPilot).map(\.id))
+    }
 
     init(formats: [ImageViewerAssociationFormat] = ImageViewerAssociationFormat.supported,
          system: ImageViewerAssociationSystem = .live) {
@@ -82,23 +88,56 @@ final class ImageViewerAssociations: ObservableObject {
         guard !isApplying else { return }
         notices = [:]
         rows = formats.map(read)
+        selectedIDs.formIntersection(selectableIDs)
+    }
+
+    func setSelected(_ selected: Bool, for id: String) {
+        guard !isApplying, selectableIDs.contains(id) else { return }
+        if selected { selectedIDs.insert(id) }
+        else { selectedIDs.remove(id) }
+    }
+
+    func setAllSelected(_ selected: Bool) {
+        guard !isApplying else { return }
+        selectedIDs = selected ? selectableIDs : []
+    }
+
+    func applySelection() async {
+        guard let app = system.macPilotURL else { return }
+        let targets = rows.filter { selectedIDs.contains($0.id) }
+        await apply(targets, to: Self.canonicalURL(app))
     }
 
     func change(_ id: String, to app: URL) async {
-        guard !isApplying, let row = rows.first(where: { $0.id == id }),
+        guard let row = rows.first(where: { $0.id == id }),
               row.choices.contains(app), row.current != app else { return }
-        let currentRow = read(row.format)
-        guard currentRow.choices.contains(app), currentRow.current != app else {
-            update(currentRow)
-            return
-        }
+        await apply([row], to: app)
+    }
 
+    private func apply(_ targets: [Row], to app: URL) async {
+        guard !isApplying, !targets.isEmpty else { return }
         isApplying = true
-        notices[id] = nil
         defer { isApplying = false }
+
+        // A system confirmation can suspend us while another format's default changes.
+        for row in targets {
+            guard !Task.isCancelled else { return }
+            notices[row.id] = nil
+            let current = read(row.format)
+            guard current.choices.contains(app), current.current != app else {
+                update(current)
+                continue
+            }
+            let result = await setDefault(app, for: row.format)
+            notices[row.id] = result
+            if result == .cancelled { return }
+        }
+    }
+
+    private func setDefault(_ app: URL, for format: ImageViewerAssociationFormat) async -> Notice {
         var failure: Notice?
         do {
-            try await system.setDefaultApplication(app, row.format.type)
+            try await system.setDefaultApplication(app, format.type)
         } catch {
             let details = error as NSError
             if error is CancellationError || (details.domain == NSCocoaErrorDomain && details.code == NSUserCancelledError) {
@@ -107,13 +146,14 @@ final class ImageViewerAssociations: ObservableObject {
                 failure = .failed(error.localizedDescription)
             }
         }
-        let updated = read(row.format)
+        let updated = read(format)
         update(updated)
-        notices[id] = failure ?? (updated.current == app ? .changed : .unchanged)
+        return failure ?? (updated.current == app ? .changed : .unchanged)
     }
 
     private func update(_ row: Row) {
         if let index = rows.firstIndex(where: { $0.id == row.id }) { rows[index] = row }
+        if !row.canAssociateWithMacPilot { selectedIDs.remove(row.id) }
     }
 
     private func read(_ format: ImageViewerAssociationFormat) -> Row {

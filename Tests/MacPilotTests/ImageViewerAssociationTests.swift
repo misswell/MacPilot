@@ -108,4 +108,101 @@ struct ImageViewerAssociationTests {
         #expect(workspace.writes.map(\.type) == [.jpeg])
         #expect(associations.rows.map(\.current) == [workspace.macPilot, workspace.preview])
     }
+
+    @Test func selectingFormatsIsReadOnlyAndAppliesOnlyCheckedTypesInDisplayOrder() async {
+        let workspace = Workspace()
+        workspace.defaults = [.jpeg: workspace.preview, .pdf: workspace.preview]
+        let associations = ImageViewerAssociations(
+            formats: formats + [.init(type: .pdf, extensions: ["pdf"])], system: workspace.system
+        )
+        associations.refresh()
+        associations.setAllSelected(true)
+        #expect(associations.selectedIDs.count == 3)
+        associations.setAllSelected(false)
+        await associations.applySelection()
+        let jpeg = UTType.jpeg.identifier
+        let png = UTType.png.identifier
+        associations.setSelected(true, for: png)
+        associations.setSelected(true, for: jpeg)
+        associations.setSelected(true, for: UTType.image.identifier)
+        associations.refresh()
+        #expect(associations.selectedIDs == [jpeg, png])
+        #expect(workspace.writes.isEmpty)
+
+        await associations.applySelection()
+        #expect(workspace.writes.map(\.type) == [.jpeg, .png])
+        #expect(workspace.writes.allSatisfy { $0.app == workspace.macPilot })
+        #expect(associations.rows.map(\.current) == [workspace.macPilot, workspace.macPilot, workspace.preview])
+        #expect(associations.selectedIDs.isEmpty)
+        #expect(associations.notices == [jpeg: .changed, png: .changed])
+        associations.setAllSelected(true)
+        #expect(associations.selectedIDs == [UTType.pdf.identifier])
+    }
+
+    @Test func batchExcludesReentryAndRechecksEachDefaultAfterSystemConsent() async {
+        let workspace = Workspace()
+        let associations = ImageViewerAssociations(formats: formats, system: workspace.system)
+        associations.refresh()
+        associations.setAllSelected(true)
+        workspace.apply = { app, type in
+            #expect(associations.isApplying)
+            associations.setAllSelected(false)
+            associations.setSelected(false, for: UTType.png.identifier)
+            #expect(associations.selectedIDs.count == 2)
+            await associations.change(UTType.png.identifier, to: app)
+            await associations.applySelection()
+            workspace.defaults[type] = app
+            workspace.defaults[.png] = app
+        }
+        defer { workspace.apply = nil }
+
+        await associations.applySelection()
+        #expect(workspace.writes.map(\.type) == [.jpeg])
+        #expect(associations.rows.map(\.current) == [workspace.macPilot, workspace.macPilot])
+        #expect(associations.selectedIDs.isEmpty)
+        #expect(!associations.isApplying)
+    }
+
+    @Test func failedAndUnconfirmedFormatsStaySelectedForRetry() async {
+        let workspace = Workspace()
+        let associations = ImageViewerAssociations(formats: formats, system: workspace.system)
+        associations.refresh()
+        associations.setAllSelected(true)
+        workspace.apply = { _, type in
+            if type == .jpeg { throw CocoaError(.fileWriteNoPermission) }
+        }
+
+        await associations.applySelection()
+        #expect(workspace.writes.map(\.type) == [.jpeg, .png])
+        guard case .failed = associations.notices[UTType.jpeg.identifier] else {
+            Issue.record("A failed association must report the error")
+            return
+        }
+        #expect(associations.notices[UTType.png.identifier] == .unchanged)
+        #expect(associations.selectedIDs == [UTType.jpeg.identifier, UTType.png.identifier])
+        workspace.defaults[.png] = workspace.macPilot
+        associations.refresh()
+        #expect(associations.selectedIDs == [UTType.jpeg.identifier])
+    }
+
+    @Test(arguments: [false, true])
+    func cancellingConsentOrLeavingThePageStopsTheRemainingRequests(leavePage: Bool) async {
+        let workspace = Workspace()
+        let associations = ImageViewerAssociations(formats: formats, system: workspace.system)
+        associations.refresh()
+        associations.setAllSelected(true)
+        workspace.apply = { app, type in
+            if !leavePage { throw CocoaError(.userCancelled) }
+            workspace.defaults[type] = app
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        defer { workspace.apply = nil }
+
+        await Task { await associations.applySelection() }.value
+        #expect(workspace.writes.map(\.type) == [.jpeg])
+        #expect(associations.notices[UTType.jpeg.identifier] == (leavePage ? .changed : .cancelled))
+        #expect(associations.selectedIDs.contains(UTType.png.identifier))
+        #expect(associations.selectedIDs.contains(UTType.jpeg.identifier) == !leavePage)
+        #expect(!associations.isApplying)
+    }
 }
