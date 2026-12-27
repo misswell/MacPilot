@@ -104,6 +104,54 @@ struct InputSourceSwitchTests {
         #expect(mock.liveIdentifier == wechatIdentifier)
     }
 
+    @Test func automaticSwitchLeavesTheLoginWindowOnItsSystemLayout() async {
+        let mock = InputSourceCatalogMock(identifiers: [abcIdentifier, wechatIdentifier], live: abcIdentifier)
+        mock.ignoredSelects = 99
+        let report = await switcher(for: mock).run(InputSourceSwitchRequest(
+            desiredIdentifier: wechatIdentifier, origin: .automatic,
+            applicationBundleIdentifier: "com.apple.loginwindow"
+        ))
+
+        #expect(report.outcome == .superseded)
+        #expect(mock.selectCalls == 0)
+        #expect(mock.liveIdentifier == abcIdentifier)
+    }
+
+    @Test func lockDuringRetryStopsSelectionUntilTheNextActivation() async {
+        let mock = InputSourceCatalogMock(identifiers: [abcIdentifier, wechatIdentifier], live: abcIdentifier)
+        mock.ignoredSelects = 1
+        var seams = mock.seams
+        seams.isScreenLocked = { mock.selectCalls > 0 }
+        let request = InputSourceSwitchRequest(desiredIdentifier: wechatIdentifier, origin: .automatic)
+        let locked = await InputSourceSwitcher(seams: seams, sleep: { _ in }).run(request)
+
+        #expect(locked.outcome == .superseded)
+        #expect(mock.selectCalls == 1)
+        #expect(mock.liveIdentifier == abcIdentifier)
+
+        let unlocked = await switcher(for: mock).run(request)
+        #expect(unlocked.outcome == .verified)
+        #expect(mock.liveIdentifier == wechatIdentifier)
+    }
+
+    @Test func userChoiceDuringConfirmationSurvivesAnAutomaticSwitch() async {
+        let mock = InputSourceCatalogMock(
+            identifiers: [abcIdentifier, wechatIdentifier, shuangpinIdentifier], live: abcIdentifier
+        )
+        let switcher = InputSourceSwitcher(seams: mock.seams, sleep: { delay in
+            if delay == InputSourceSwitchPolicy.standard.confirmationDelay, mock.selectCalls == 1 {
+                mock.liveIdentifier = shuangpinIdentifier
+            }
+        })
+        let report = await switcher.run(
+            InputSourceSwitchRequest(desiredIdentifier: wechatIdentifier, origin: .automatic)
+        )
+
+        #expect(report.outcome == .interruptedByUser)
+        #expect(mock.selectedIdentifiers == [wechatIdentifier])
+        #expect(mock.liveIdentifier == shuangpinIdentifier)
+    }
+
     @Test func exhaustedBudgetLeavesTheSystemSourceSelected() async {
         let mock = InputSourceCatalogMock(identifiers: [abcIdentifier, wechatIdentifier], live: abcIdentifier)
         mock.ignoredSelects = 99
@@ -154,6 +202,39 @@ struct InputSourceSwitchTests {
         #expect(report.attempts == 0)
         #expect(report.finalIdentifier == wechatIdentifier)
         #expect(mock.selectCalls == 0)
+    }
+
+    @Test func activationRechecksAnInitiallyMatchingSourceAfterSystemRestore() async {
+        let mock = InputSourceCatalogMock(identifiers: [abcIdentifier, wechatIdentifier], live: wechatIdentifier)
+        let model = InputSourceModel(catalogSeams: mock.seams)
+        var settings = InputSourceSettings()
+        settings.isEnabled = true
+        settings.globalShortcutEnabled = false
+        settings.defaultInputSourceIdentifier = wechatIdentifier
+        model.applyLoadedSettings(settings)
+        defer { model.shutdown() }
+
+        model.handleApplicationNotification(.current)
+        // The workspace notification arrived before the new context restored ABC.
+        mock.liveIdentifier = abcIdentifier
+        for _ in 0..<100 where mock.selectCalls == 0 { await Task.yield() }
+
+        #expect(mock.liveIdentifier == wechatIdentifier)
+        #expect(mock.selectedIdentifiers == [wechatIdentifier])
+    }
+
+    @Test func initiallyMatchingSourceCanRevertDuringTheSettleWindow() async {
+        let mock = InputSourceCatalogMock(identifiers: [abcIdentifier, wechatIdentifier], live: wechatIdentifier)
+        let switcher = InputSourceSwitcher(seams: mock.seams, sleep: { _ in
+            if mock.selectCalls == 0 { mock.liveIdentifier = abcIdentifier }
+        })
+        let report = await switcher.run(
+            InputSourceSwitchRequest(desiredIdentifier: wechatIdentifier, origin: .automatic)
+        )
+
+        #expect(report.outcome == .verified)
+        #expect(mock.selectedIdentifiers == [wechatIdentifier])
+        #expect(mock.liveIdentifier == wechatIdentifier)
     }
 
     @Test func refusedSelectionReportsUnavailableWithoutTouchingTheSource() async {

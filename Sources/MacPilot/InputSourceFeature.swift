@@ -403,11 +403,13 @@ struct MacPilotInputSourceCatalogSeams: Sendable {
     var list: @Sendable () -> [MacPilotInputSource]
     var current: @Sendable () -> MacPilotInputSource?
     var select: @Sendable (String) -> Bool
+    var isScreenLocked: @Sendable () -> Bool = { false }
 
     static let live = MacPilotInputSourceCatalogSeams(
         list: { MacPilotInputSourceCatalog.all() },
         current: { MacPilotInputSourceCatalog.current() },
-        select: { MacPilotInputSourceCatalog.select(identifier: $0) }
+        select: { MacPilotInputSourceCatalog.select(identifier: $0) },
+        isScreenLocked: { ScreenLockStateReader.current() == .locked }
     )
 }
 
@@ -579,6 +581,12 @@ struct InputSourceSwitcher {
                     return report(.interruptedByUser, finalIdentifier: live)
                 }
                 guard attempts < policy.maximumAttempts else { break }
+                // The login window owns its keyboard layout. Unlock starts a
+                // fresh decision for the foreground app, even after a wake.
+                if request.origin == .automatic,
+                   request.applicationBundleIdentifier == "com.apple.loginwindow" || seams.isScreenLocked() {
+                    return report(.superseded, finalIdentifier: live)
+                }
                 guard seams.select(request.desiredIdentifier) else {
                     return report(.unavailable, finalIdentifier: live)
                 }
@@ -595,6 +603,11 @@ struct InputSourceSwitcher {
             let confirmed = seams.current()?.persistentIdentifier
             if confirmed == request.desiredIdentifier {
                 return report(attempts == 0 ? .alreadyCurrent : .verified, finalIdentifier: confirmed)
+            }
+            // Respect a third source during the settle window just as we do
+            // between attempts. Only the previous source is a known restore.
+            if attempts > 0, let lastObserved, let confirmed, confirmed != lastObserved {
+                return report(.interruptedByUser, finalIdentifier: confirmed)
             }
             if !observedTarget {
                 return report(.exhausted, finalIdentifier: confirmed)
@@ -1424,13 +1437,14 @@ final class InputSourceModel: ObservableObject, ManagedFeature {
         let applicationNames: [Notification.Name] = [
             NSWorkspace.didActivateApplicationNotification,
             NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification,
             NSWorkspace.didWakeNotification
         ]
         for name in applicationNames {
             observers.add(workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
                 let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.isRunning else { return }
                     if name == NSWorkspace.didWakeNotification {
                         self.refreshSources()
                     }
@@ -1441,6 +1455,15 @@ final class InputSourceModel: ObservableObject, ManagedFeature {
 
         let inputSourceNotification = Notification.Name(rawValue: kTISNotifySelectedKeyboardInputSourceChanged as String)
         let distributedCenter = DistributedNotificationCenter.default()
+        observers.add(distributedCenter.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.switchScheduler.cancel() }
+        }, center: distributedCenter)
+        observers.add(distributedCenter.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isRunning else { return }
+                self.evaluateCurrentApplication()
+            }
+        }, center: distributedCenter)
         observers.add(distributedCenter.addObserver(forName: inputSourceNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.handleSelectedInputSourceChanged() }
         }, center: distributedCenter)
@@ -1557,9 +1580,9 @@ final class InputSourceModel: ObservableObject, ManagedFeature {
         // typing into and feed the switch notification back into this model.
         let ownBundleIdentifier = Bundle.main.bundleIdentifier ?? AppIdentity.bundleIdentifier
         let isMacPilotItself = bundleIdentifier?.caseInsensitiveCompare(ownBundleIdentifier) == .orderedSame
-        if !isMacPilotItself,
-           let desiredIdentifier,
-           desiredIdentifier != currentSource?.persistentIdentifier {
+        // The first read may still belong to the previous app. Even a match
+        // needs the settle check; a stable match makes no selection call.
+        if !isMacPilotItself, let desiredIdentifier {
             applyInputSourceSelection(
                 desiredIdentifier,
                 origin: .automatic,
