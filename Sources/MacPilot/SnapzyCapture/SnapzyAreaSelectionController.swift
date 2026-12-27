@@ -79,6 +79,18 @@ nonisolated struct RefreshHideLedger {
     }
 }
 
+/// 刷新截图 coverage gate: a refresh only replaces the frozen snapshots when
+/// every display the session holds returned a fresh frame in the same round.
+/// A partial result would otherwise splice two moments together.
+nonisolated enum SnapzyRefreshSnapshotGate {
+    static func accepts(
+        requested: Set<CGDirectDisplayID>,
+        captured: Set<CGDirectDisplayID>
+    ) -> Bool {
+        !requested.isEmpty && requested.isSubset(of: captured)
+    }
+}
+
 @MainActor
 final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate {
     static let shared = SnapzyAreaSelectionController()
@@ -90,7 +102,10 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
 
     init(
         presentationEffect: (([AreaSelectionWindow]) -> Void)? = nil,
-        cursorSetEffect: @escaping (NSCursor) -> Void = { $0.set() }
+        cursorSetEffect: @escaping (NSCursor) -> Void = { cursor in
+            guard !SmartCaptureToast.isTestHost else { return }
+            cursor.set()
+        }
     ) {
         self.presentationEffect = presentationEffect
         self.cursorSetEffect = cursorSetEffect
@@ -113,12 +128,18 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
     private var manualRect: CGRect?
     private var postSelectionPinShortcut = ScreenCaptureShortcutKind.postSelectionPin.defaultBinding
     private var sessionID = UUID()
+    /// Resolves the application-window candidate list. Cancelled on every
+    /// teardown so a late answer can never touch a newer session.
+    private var windowSelectionTask: Task<Void, Never>?
     private var inlineAnnotationModel: SmartAnnotationModel?
     private var inlineAnnotationImage: CGImage?
     private var inlineAnnotationScaleFactor: CGFloat = 1
     private var inlineAnnotationLanguage: AppLanguage = .system
-    private var inlineAnnotationActionHandler: ((CGImage, AreaSelectionAction) -> Void)?
+    private var inlineAnnotationActionHandler: ((CGImage, AreaSelectionAction, @escaping (Bool) -> Void) -> Void)?
     private var inlineAnnotationCancelHandler: (() -> Void)?
+    private var inlineAnnotationCloseHandler: (() -> Void)?
+    private var inlineAnnotationBusy = false
+    private var inlineAnnotationGeneration = 0
     /// Clipboard surface for inline Copy / Copy & Close. Production always uses
     /// the system pasteboard; tests inject an isolated pasteboard so a capture
     /// test can never clear or overwrite the user's clipboard.
@@ -146,7 +167,10 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
 
     private override init() {
         presentationEffect = nil
-        cursorSetEffect = { $0.set() }
+        cursorSetEffect = { cursor in
+            guard !SmartCaptureToast.isTestHost else { return }
+            cursor.set()
+        }
         super.init()
     }
 
@@ -154,7 +178,19 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
 
     #if DEBUG
       var testWindows: [AreaSelectionWindow] { windows }
+      var testSessionID: UUID { sessionID }
+      var testLastFinalizedPixelSize: CGSize?
     #endif
+
+    /// Post-selection pin is a convenience shortcut; it must never take over
+    /// the copy/save/undo combinations the selection editor depends on.
+    static func effectivePostSelectionPinShortcut(
+        _ binding: SmartCaptureShortcutBinding
+    ) -> SmartCaptureShortcutBinding {
+        binding.isValid && !binding.conflictsWithSelectionAction
+            ? binding
+            : ScreenCaptureShortcutKind.postSelectionPin.defaultBinding
+    }
 
     @discardableResult
     func startSelection(
@@ -164,6 +200,7 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
         initialInteractionMode: AreaSelectionInteractionMode = .manualRegion,
         postSelectionPinShortcut: SmartCaptureShortcutBinding = ScreenCaptureShortcutKind.postSelectionPin.defaultBinding,
         elementTargetResolver: ((CGPoint) -> CGRect?)? = nil,
+        language: AppLanguage = .system,
         sessionID requestedSessionID: UUID? = nil,
         recordingConfiguration: RecordingSelectionBarConfiguration? = nil,
         pixelSizeProvider: ((AreaSelectionResult) -> CGSize?)? = nil,
@@ -179,7 +216,7 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
         self.selectionPreview = selectionPreview
         self.actionHandler = actionHandler
         self.selectionPixelSizeProvider = pixelSizeProvider
-        self.postSelectionPinShortcut = postSelectionPinShortcut
+        self.postSelectionPinShortcut = Self.effectivePostSelectionPinShortcut(postSelectionPinShortcut)
         self.recordingSelectionConfiguration = recordingConfiguration
         selectedResult = nil
         selectedWindow = nil
@@ -200,6 +237,7 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
             // the frozen frame had arrived.
             let window = AreaSelectionWindow(screen: screen, pooled: true)
             window.selectionDelegate = self
+            window.setLanguage(language)
             window.updateSelectionMode(mode)
             window.setReceivesKeyboardInput(true)
             window.overlayView.setAllowsApplicationWindowSelection(applicationConfiguration != nil)
@@ -218,7 +256,8 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
         if applicationConfiguration != nil {
             let task = applicationConfiguration?.prefetchedContentTask
             let sessionPanels = windows
-            Task { @MainActor [weak self] in
+            windowSelectionTask?.cancel()
+            windowSelectionTask = Task { @MainActor [weak self] in
                 // These panels are the only windows removed from the candidate list, so
                 // the hit test can never land on the selection overlay while still
                 // reaching MacPilot's own windows.  Window numbers are read here rather
@@ -230,7 +269,8 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
                     prefetchedContentTask: task,
                     excludedWindowIDs: excludedWindowIDs
                 )
-                guard let self, self.sessionID == sessionID else { return }
+                guard let self, self.sessionID == sessionID, !Task.isCancelled else { return }
+                self.windowSelectionTask = nil
                 for window in self.windows {
                     switch outcome {
                     case .ready(let snapshot):
@@ -312,10 +352,44 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
                   let backdrop = backdrops[displayID] else { continue }
             window.overlayView.applyBackdrop(backdrop)
         }
+        // The first frozen frame can arrive after the selection was committed.
+        // Recompute the real pixel size so the badge stops showing points,
+        // without swapping the visible backdrop (anti-flash stays intact).
+        updateFinalizedPixelSizeIfNeeded()
+    }
+
+    /// 刷新截图: an explicit user refresh replaces the visible frozen frame
+    /// immediately (the late first-frame path keeps its anti-flash deferral),
+    /// recalculates the pixel-size badge and restores keyboard focus.
+    func applyRefreshedBackdrops(
+        _ backdrops: [CGDirectDisplayID: AreaSelectionBackdrop],
+        pixelSize: CGSize? = nil,
+        for sessionID: UUID
+    ) {
+        guard self.sessionID == sessionID, !windows.isEmpty else { return }
+        for window in windows {
+            guard let displayID = window.displayID,
+                  let backdrop = backdrops[displayID] else { continue }
+            window.overlayView.applyRefreshedBackdrop(backdrop)
+        }
+        updateFinalizedPixelSizeIfNeeded(explicit: pixelSize)
+    }
+
+    private func updateFinalizedPixelSizeIfNeeded(explicit: CGSize? = nil) {
+        guard let selectedResult else { return }
+        guard let size = explicit ?? selectionPixelSizeProvider?(selectedResult) else { return }
+        for window in windows {
+            window.overlayView.updateFinalizedPixelSize(size)
+        }
+        #if DEBUG
+        testLastFinalizedPixelSize = size
+        #endif
     }
 
     func cancelSelection() {
         guard !windows.isEmpty || completion != nil else { return }
+        windowSelectionTask?.cancel()
+        windowSelectionTask = nil
         let oldWindows = windows
         windows.removeAll(keepingCapacity: false)
         completion = nil
@@ -353,6 +427,8 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
         testDismissSelectionCount += 1
         #endif
         guard !windows.isEmpty else { return }
+        windowSelectionTask?.cancel()
+        windowSelectionTask = nil
         let oldWindows = windows
         windows.removeAll(keepingCapacity: false)
         completion = nil
@@ -377,7 +453,18 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
         cursorSetEffect(.arrow)
     }
 
+    /// Closes the HUD only while it still belongs to `sessionID`. A late
+    /// completion from a cancelled session must never close a newer one.
+    @discardableResult
+    func dismissSelection(for sessionID: UUID) -> Bool {
+        if !windows.isEmpty, self.sessionID != sessionID { return false }
+        dismissSelection()
+        return true
+    }
+
     private func complete(_ result: AreaSelectionResult?) {
+        windowSelectionTask?.cancel()
+        windowSelectionTask = nil
         guard let completion else {
             cancelSelection()
             return
@@ -603,8 +690,9 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
         scaleFactor: CGFloat,
         language: AppLanguage,
         initialTool: AreaSelectionAnnotationTool,
-        onAction: @escaping (CGImage, AreaSelectionAction) -> Void,
-        onCancel: @escaping () -> Void
+        onAction: @escaping (CGImage, AreaSelectionAction, @escaping (Bool) -> Void) -> Void,
+        onCancel: @escaping () -> Void,
+        onClose: @escaping () -> Void = {}
     ) -> Bool {
         guard let selectedWindow, let selectedResult else { return false }
         let toolbarPlacement = SmartAnnotationEditor.toolbarPlacement(
@@ -618,33 +706,46 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
         inlineAnnotationLanguage = language
         inlineAnnotationActionHandler = onAction
         inlineAnnotationCancelHandler = onCancel
+        inlineAnnotationCloseHandler = onClose
+        inlineAnnotationBusy = false
+        inlineAnnotationGeneration += 1
 
-        let editor = NSHostingView(rootView: SmartAnnotationEditor(
-            image: image,
-            language: language,
-            model: model,
-            embedded: true,
-            showsToolbar: false,
-            embeddedToolbarPlacement: toolbarPlacement,
-            embeddedCanvasSize: selectedResult.rect.size,
-            onCancel: { [weak self] in
-                self?.commitInlineAnnotation(as: .cancel)
-            },
-            onComplete: { [weak self] in
-                self?.commitInlineAnnotation(as: .save)
-            },
-            onDoubleClickCanvas: { [weak self] in
-                self?.commitInlineAnnotation(as: .copyAndClose)
-            }
-        ))
-        selectedWindow.overlayView.showEmbeddedAnnotationEditor(
-            editor,
-            screenRect: selectedResult.rect,
-            toolbarPlacement: toolbarPlacement,
-            showsToolbar: false
-        )
-        selectedWindow.overlayView.attachAnnotationSession(model: model) { [weak self] action in
+        let commit: (AreaSelectionAction) -> Void = { [weak self] action in
             self?.commitInlineAnnotation(as: action)
+        }
+        // A cross-display selection needs the same live canvas installed on
+        // every panel that intersects the frame, not only the active one.
+        for window in windows {
+            let editor = NSHostingView(rootView: SmartAnnotationEditor(
+                image: image,
+                language: language,
+                model: model,
+                embedded: true,
+                showsToolbar: false,
+                embeddedToolbarPlacement: toolbarPlacement,
+                embeddedCanvasSize: selectedResult.rect.size,
+                onCancel: { [weak self] in
+                    self?.commitInlineAnnotation(as: .cancel)
+                },
+                onComplete: { [weak self] in
+                    // The checkmark ends the annotation session and hands the
+                    // rendered pixels to the configured post-capture actions.
+                    self?.commitInlineAnnotation(as: .capture)
+                },
+                onDoubleClickCanvas: { [weak self] in
+                    self?.commitInlineAnnotation(as: .copyAndClose)
+                }
+            ))
+            window.overlayView.isTextEditingProvider = { [weak self] in
+                self?.inlineAnnotationModel?.isEditingText ?? false
+            }
+            window.overlayView.showEmbeddedAnnotationEditor(
+                editor,
+                screenRect: selectedResult.rect,
+                toolbarPlacement: toolbarPlacement,
+                showsToolbar: false
+            )
+            window.overlayView.attachAnnotationSession(model: model, commit: commit)
         }
         return true
     }
@@ -656,7 +757,29 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
         image: CGImage,
         initialTool: SmartAnnotationTool = .rectangle,
         onAction: @escaping (CGImage, AreaSelectionAction) -> Void = { _, _ in },
-        onCancel: @escaping () -> Void = {}
+        onCancel: @escaping () -> Void = {},
+        onClose: @escaping () -> Void = {}
+    ) {
+        testInstallInlineAnnotationSessionWithResult(
+            image: image,
+            initialTool: initialTool,
+            onAction: { rendered, action, completion in
+                onAction(rendered, action)
+                completion(true)
+            },
+            onCancel: onCancel,
+            onClose: onClose
+        )
+    }
+
+    /// Test seam: installs an inline session whose terminal delivery reports
+    /// its result asynchronously (save/upload/copy confirmation).
+    func testInstallInlineAnnotationSessionWithResult(
+        image: CGImage,
+        initialTool: SmartAnnotationTool = .rectangle,
+        onAction: @escaping (CGImage, AreaSelectionAction, @escaping (Bool) -> Void) -> Void,
+        onCancel: @escaping () -> Void = {},
+        onClose: @escaping () -> Void = {}
     ) {
         inlineAnnotationModel = SmartAnnotationModel(initialTool: initialTool)
         inlineAnnotationImage = image
@@ -664,6 +787,9 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
         inlineAnnotationLanguage = .system
         inlineAnnotationActionHandler = onAction
         inlineAnnotationCancelHandler = onCancel
+        inlineAnnotationCloseHandler = onClose
+        inlineAnnotationBusy = false
+        inlineAnnotationGeneration += 1
     }
 
     var testInlineAnnotationModel: SmartAnnotationModel? { inlineAnnotationModel }
@@ -675,12 +801,68 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
     #endif
 
     private func clearInlineAnnotationSession() {
+        inlineAnnotationGeneration += 1
+        inlineAnnotationBusy = false
         inlineAnnotationModel = nil
         inlineAnnotationImage = nil
         inlineAnnotationScaleFactor = 1
         inlineAnnotationLanguage = .system
         inlineAnnotationActionHandler = nil
         inlineAnnotationCancelHandler = nil
+        inlineAnnotationCloseHandler = nil
+    }
+
+    /// Images up to this size render synchronously so Copy / Copy & Close give
+    /// instant feedback; larger images render off the main actor.
+    private static let inlineSynchronousRenderPixelLimit = 1_000_000
+
+    private nonisolated static func renderInlineOutput(
+        image: CGImage,
+        annotations: [SmartAnnotation],
+        styles: [SmartAnnotationStyle],
+        style: SmartCaptureOutputStyle,
+        scaleFactor: CGFloat
+    ) -> CGImage? {
+        guard let rendered = SmartAnnotationRenderer.render(
+            image: image,
+            annotations: annotations,
+            styles: styles
+        ) else { return nil }
+        return SmartCaptureOutputStyling.apply(
+            to: rendered,
+            style: style,
+            scaleFactor: scaleFactor
+        )
+    }
+
+    private nonisolated static func renderInlineOutputOffMain(
+        image: CGImage,
+        annotations: [SmartAnnotation],
+        styles: [SmartAnnotationStyle],
+        style: SmartCaptureOutputStyle,
+        scaleFactor: CGFloat
+    ) async -> CGImage? {
+        await Task.detached(priority: .userInitiated) {
+            await CaptureImageWorkGate.shared.withPermit {
+                renderInlineOutput(
+                    image: image,
+                    annotations: annotations,
+                    styles: styles,
+                    style: style,
+                    scaleFactor: scaleFactor
+                )
+            }
+        }.value
+    }
+
+    /// Shared termination for a successful inline annotation delivery or
+    /// Copy & Close: tears down the editor, closes the HUD and runs the one
+    /// session-termination callback that resumes Quick Access (A06).
+    private func finishInlineAnnotationSession() {
+        let closeHandler = inlineAnnotationCloseHandler
+        clearInlineAnnotationSession()
+        dismissSelection()
+        closeHandler?()
     }
 
     /// Copies the current annotated render while keeping the inline session
@@ -690,33 +872,78 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
     /// Copy & Close never disagree about the delivered pixels.
     @discardableResult
     func copyInlineAnnotationWithoutClosing() -> Bool {
+        performInlineCopy(closeOnSuccess: false) ?? false
+    }
+
+    /// Renders, styles and copies the current inline annotation. Small images
+    /// take a synchronous path for instant feedback; large images render off
+    /// the main actor. Returns `nil` while an asynchronous render is in flight.
+    @discardableResult
+    private func performInlineCopy(closeOnSuccess: Bool) -> Bool? {
         guard let model = inlineAnnotationModel,
               let image = inlineAnnotationImage,
-              let rendered = SmartAnnotationRenderer.render(
-                  image: image,
-                  annotations: model.annotations,
-                  styles: model.styledAnnotations.map(\.style)
-              )
-        else { return false }
-        let output = SmartCaptureOutputStyling.apply(
-            to: rendered,
-            style: outputStyle,
-            scaleFactor: inlineAnnotationScaleFactor
+              !inlineAnnotationBusy else { return false }
+        // Pending smart-redaction detection or unapplied candidates must never
+        // be bypassed by Copy / Copy & Close (including keyboard shortcuts).
+        guard !model.blocksExportForPendingPrivacy else { return false }
+        SmartAnnotationEditor.prepareForOutputExit(
+            closeOnSuccess ? .copyAndClose : .copy,
+            model: model
         )
-        #if DEBUG
-        if testFailInlineClipboardWrite {
-            showInlineClipboardFailure()
-            return false
+        let annotations = model.annotations
+        let styles = model.styledAnnotations.map(\.style)
+        let style = outputStyle
+        let scaleFactor = inlineAnnotationScaleFactor
+        let generation = inlineAnnotationGeneration
+        let pasteboard = clipboardPasteboard
+
+        func deliver(_ output: CGImage?) -> Bool {
+            guard !model.blocksExportForPendingPrivacy else { return false }
+            guard let output else {
+                showInlineClipboardFailure()
+                return false
+            }
+            #if DEBUG
+            if testFailInlineClipboardWrite {
+                showInlineClipboardFailure()
+                return false
+            }
+            #endif
+            guard SmartCaptureClipboard.copy(image: output, to: pasteboard) else {
+                showInlineClipboardFailure()
+                return false
+            }
+            if closeOnSuccess {
+                finishInlineAnnotationSession()
+            }
+            return true
         }
-        #endif
-        guard SmartCaptureClipboard.copy(
-            image: output,
-            to: clipboardPasteboard
-        ) else {
-            showInlineClipboardFailure()
-            return false
+
+        if image.width * image.height <= Self.inlineSynchronousRenderPixelLimit {
+            let output = Self.renderInlineOutput(
+                image: image,
+                annotations: annotations,
+                styles: styles,
+                style: style,
+                scaleFactor: scaleFactor
+            )
+            return deliver(output)
         }
-        return true
+
+        inlineAnnotationBusy = true
+        Task { [weak self] in
+            let output = await Self.renderInlineOutputOffMain(
+                image: image,
+                annotations: annotations,
+                styles: styles,
+                style: style,
+                scaleFactor: scaleFactor
+            )
+            guard let self, self.inlineAnnotationGeneration == generation else { return }
+            self.inlineAnnotationBusy = false
+            _ = deliver(output)
+        }
+        return nil
     }
 
     private func showInlineClipboardFailure() {
@@ -733,9 +960,10 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
     /// capture coordinator for the requested action.  Non-terminal actions
     /// (toggles/refresh) are ignored here — they never end the session.
     func commitInlineAnnotation(as action: AreaSelectionAction) {
-        guard let model = inlineAnnotationModel else { return }
+        guard let model = inlineAnnotationModel, !inlineAnnotationBusy else { return }
         switch action {
         case .cancel:
+            model.cancelPendingText()
             let onCancel = inlineAnnotationCancelHandler
             clearInlineAnnotationSession()
             dismissSelection()
@@ -751,37 +979,82 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
         case .copy:
             // The visible Copy action keeps the inline session alive, matching
             // Snapzy. Only Copy & Close / Done end the session.
-            copyInlineAnnotationWithoutClosing()
+            performInlineCopy(closeOnSuccess: false)
             return
         case .copyAndClose:
             // Copy first, close only when the clipboard write succeeded: a
             // failed copy must leave the user's annotations on screen.
-            if copyInlineAnnotationWithoutClosing() {
-                clearInlineAnnotationSession()
-                dismissSelection()
-            }
+            performInlineCopy(closeOnSuccess: true)
             return
         case .refreshCapture, .scrollingCapture, .newSelection, .adjustSelection, .more, .annotate, .annotateTool:
             return
         default:
             break
         }
-        guard let image = inlineAnnotationImage,
-              let rendered = SmartAnnotationRenderer.render(
-                  image: image,
-                  annotations: model.annotations,
-                  styles: model.styledAnnotations.map(\.style)
-              )
-        else { return }
-        let output = SmartCaptureOutputStyling.apply(
-            to: rendered,
-            style: outputStyle,
-            scaleFactor: inlineAnnotationScaleFactor
+        // Cancel and non-terminal toggles above still work; every export path
+        // below must wait until pending privacy redaction is confirmed.
+        guard !model.blocksExportForPendingPrivacy else { return }
+        guard let image = inlineAnnotationImage else { return }
+        SmartAnnotationEditor.prepareForOutputExit(
+            action == .save ? .save : .complete,
+            model: model
         )
+        let annotations = model.annotations
+        let styles = model.styledAnnotations.map(\.style)
+        let style = outputStyle
+        let scaleFactor = inlineAnnotationScaleFactor
+        let generation = inlineAnnotationGeneration
         let handler = inlineAnnotationActionHandler
-        clearInlineAnnotationSession()
-        dismissSelection()
-        handler?(output, action)
+
+        let deliver: (CGImage?) -> Void = { [weak self] output in
+            guard let self, self.inlineAnnotationGeneration == generation else { return }
+            guard !model.blocksExportForPendingPrivacy else {
+                self.inlineAnnotationBusy = false
+                return
+            }
+            guard let output else {
+                self.inlineAnnotationBusy = false
+                self.showInlineClipboardFailure()
+                return
+            }
+            guard let handler else {
+                self.inlineAnnotationBusy = false
+                self.finishInlineAnnotationSession()
+                return
+            }
+            // Busy stays set until the delivery pipeline reports its result;
+            // a failed save/upload keeps the annotations and the session alive.
+            handler(output, action) { [weak self] succeeded in
+                guard let self, self.inlineAnnotationGeneration == generation else { return }
+                self.inlineAnnotationBusy = false
+                if succeeded {
+                    self.finishInlineAnnotationSession()
+                }
+            }
+        }
+
+        inlineAnnotationBusy = true
+        if image.width * image.height <= Self.inlineSynchronousRenderPixelLimit {
+            let output = Self.renderInlineOutput(
+                image: image,
+                annotations: annotations,
+                styles: styles,
+                style: style,
+                scaleFactor: scaleFactor
+            )
+            deliver(output)
+        } else {
+            Task {
+                let output = await Self.renderInlineOutputOffMain(
+                    image: image,
+                    annotations: annotations,
+                    styles: styles,
+                    style: style,
+                    scaleFactor: scaleFactor
+                )
+                deliver(output)
+            }
+        }
     }
 
     func areaSelectionWindowDidCancel(_: AreaSelectionWindow) {
@@ -793,7 +1066,13 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
     }
 
     func areaSelectionWindow(_ window: AreaSelectionWindow, didReceiveKeyEvent event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        // While a text field is the first responder, or an inline text/watermark
+        // draft is active, the text input owns the keyboard (B06).
+        let editingText = window.firstResponder is NSTextView
+            || (inlineAnnotationModel?.isEditingText ?? false)
         if event.keyCode == 53 {
+            guard !editingText else { return false }
             if hasInlineAnnotationSession {
                 // Esc during the in-place session discards the annotations and
                 // tears the capture down through the cancel path.
@@ -807,8 +1086,15 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
             }
             return true
         }
+        // B05: an active magnifier owns plain C for color sampling; Command-C
+        // remains the image copy below.
+        if !hasInlineAnnotationSession, !editingText, modifiers.isEmpty,
+           window.overlayView.copyMagnifierColorIfActive(for: event) {
+            return true
+        }
         let eventModifiers = InputSourceShortcutModifiers(event.modifierFlags)
-        if !event.isARepeat,
+        if !editingText, !event.isARepeat,
+           !postSelectionPinShortcut.conflictsWithSelectionAction,
            event.keyCode == postSelectionPinShortcut.keyCode,
            eventModifiers == postSelectionPinShortcut.modifiers {
             if hasInlineAnnotationSession {
@@ -818,14 +1104,12 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
             }
             return true
         }
-        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        // While a text field is the first responder, Cmd+Z/Cmd+Shift+Z belong to
-        // the text editor. Routing them to the annotation history would undo
-        // the whole picture instead of the character the user just typed.
-        let editingText = window.firstResponder is NSTextView
         if handleInlineAnnotationKey(keyCode: event.keyCode, modifiers: modifiers, editingText: editingText) {
             return true
         }
+        // Text input wins: never copy/save/arrow/confirm the picture while a
+        // text field or inline text draft is active.
+        guard !editingText else { return false }
         guard let selectedResult else { return false }
         if event.keyCode == 8, modifiers == [.command] || modifiers == [.control] {
             commitOrRequest(.copy, window: window)
@@ -841,40 +1125,30 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
             return true
         }
         if [123, 124, 125, 126].contains(event.keyCode) {
-            let delta: CGFloat = 1
-            var rect = selectedResult.rect
-            let isShrinking = modifiers.contains(.shift)
-            let isExpanding = modifiers.contains(.control)
-            if isShrinking || isExpanding {
-                let amount = isShrinking ? -delta : delta
-                switch event.keyCode {
-                case 123: rect.size.width += amount
-                case 124:
-                    rect.origin.x -= amount
-                    rect.size.width += amount
-                case 125: rect.size.height += amount
-                case 126:
-                    rect.origin.y -= amount
-                    rect.size.height += amount
-                default: break
-                }
-            } else {
-                switch event.keyCode {
-                case 123: rect.origin.x -= delta
-                case 124: rect.origin.x += delta
-                case 125: rect.origin.y -= delta
-                case 126: rect.origin.y += delta
-                default: break
-                }
-            }
-            guard rect.width >= 4, rect.height >= 4 else { return true }
-            areaSelectionWindow(window, didChangeSelectionRect: rect)
+            guard let direction = SelectionNudgeDirection(keyCode: event.keyCode) else { return true }
+            let nudgeModifiers = SelectionNudgeModifiers(eventFlags: event.modifierFlags)
+            let scaleFactor = selectedWindow?.backingScaleFactor ?? window.backingScaleFactor
+            guard let adjusted = SelectionNudgePolicy.adjustedRect(
+                selectedResult.rect,
+                direction: direction,
+                modifiers: nudgeModifiers,
+                scaleFactor: scaleFactor
+            ) else { return true }
+            areaSelectionWindow(window, didChangeSelectionRect: adjusted)
             return true
         }
         if event.keyCode == 36, modifiers.isEmpty {
-            // Enter confirms the session like the classic editor's Done button;
-            // without a live session it keeps the historical copy action.
-            commitOrRequest(hasInlineAnnotationSession ? .save : .copy, window: window)
+            // Enter follows the visible primary action: plain selections copy,
+            // inline annotation matches the checkmark, scrolling starts stitching.
+            let action: AreaSelectionAction
+            if hasInlineAnnotationSession {
+                action = .capture
+            } else if selectionMode == .scrollingCapture {
+                action = .scrollingCapture
+            } else {
+                action = .copy
+            }
+            commitOrRequest(action, window: window)
             return true
         }
         return false
@@ -890,8 +1164,8 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
         editingText: Bool = false
     ) -> Bool {
         guard hasInlineAnnotationSession else { return false }
-        if !editingText, keyCode == 6, modifiers.contains(.command) {
-            if modifiers.contains(.shift) {
+        if !editingText, keyCode == 6, modifiers == [.command] || modifiers == [.command, .shift] {
+            if modifiers == [.command, .shift] {
                 inlineAnnotationModel?.redo()
             } else {
                 inlineAnnotationModel?.undo()
@@ -902,7 +1176,7 @@ final class SnapzyAreaSelectionController: NSObject, AreaSelectionWindowDelegate
             commitInlineAnnotation(as: .copyAndClose)
             return true
         }
-        if keyCode == 8, modifiers == [.command] || modifiers == [.control] {
+        if !editingText, keyCode == 8, modifiers == [.command] || modifiers == [.control] {
             // Snapzy's inline Copy keeps the session alive so the user can keep
             // annotating. Closing is a separate, explicit action.
             copyInlineAnnotationWithoutClosing()

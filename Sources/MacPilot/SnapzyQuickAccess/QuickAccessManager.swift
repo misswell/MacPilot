@@ -15,6 +15,20 @@ import SwiftUI
 
 private let logger = Logger(subsystem: "Snapzy", category: "QuickAccessManager")
 
+private enum QuickAccessDeleteError: Error {
+  case fileChanged
+  case notRegularFile
+}
+
+/// Immutable annotation snapshot handed to a detached renderer. SmartAnnotation
+/// predates Sendable annotations, so the snapshot documents why crossing the
+/// actor boundary is safe here (value-only geometry, strings and styles).
+private struct QuickAccessAnnotationSnapshot: @unchecked Sendable {
+  let image: CGImage
+  let annotations: [SmartAnnotation]
+  let styles: [SmartAnnotationStyle]
+}
+
 enum QuickAccessAnimationStyle: String, CaseIterable, Identifiable {
   case slide
   case scale
@@ -39,7 +53,32 @@ final class QuickAccessManager: ObservableObject {
   /// Clipboard surface for card and annotation copies. Production uses the
   /// system pasteboard; tests inject a named pasteboard so they exercise the
   /// real write/lease path without touching the user's clipboard.
-  var clipboardPasteboard: NSPasteboard = .general
+  var clipboardPasteboard: NSPasteboard = SmartCaptureToast.isTestHost
+    ? NSPasteboard(name: NSPasteboard.Name("MacPilotQuickAccessTests-\(UUID().uuidString)"))
+    : .general
+
+  /// App language used for card/pin copy and error messages. Wired by the app
+  /// model so Quick Access never disagrees with the rest of Settings.
+  @Published var language: AppLanguage = .system
+
+  /// When enabled, a card saved to the export folder is encoded as PNG even if
+  /// the screenshot format setting is HEIC/JPEG (lossless copy preference).
+  @Published var keepsLosslessCopy: Bool = false {
+    didSet {
+      UserDefaults.standard.set(keepsLosslessCopy, forKey: Keys.keepsLosslessCopy)
+    }
+  }
+
+  /// Supplies the screenshot feature's output folder, format and quality.
+  /// Unset falls back to the same defaults as `ScreenCaptureSettings`.
+  var saveConfigurationProvider: (@MainActor () -> QuickAccessSaveConfiguration)?
+
+  /// Test seam: when false the manager updates state without creating a panel
+  /// window (headless tests must not draw GUI).
+  var presentsPanel = !SmartCaptureToast.isTestHost
+  /// Logical panel visibility for the headless host so copy/dismiss state
+  /// transitions stay testable without creating an NSWindow.
+  private var headlessPanelVisible = false
 
   // MARK: - Published State
 
@@ -170,7 +209,7 @@ final class QuickAccessManager: ObservableObject {
   private let tempCaptureManager = TempCaptureManager.shared
   private var dismissTimers: [UUID: QuickAccessCountdownTimer] = [:]
   private var artifactRetryHandlers: [UUID: @MainActor () -> Void] = [:]
-  @Published private(set) var lastOperationError: String?
+  @Published var lastOperationError: String?
   /// Monotonic per-item save tokens; guards the async save-and-close thumbnail push
   /// against out-of-order arrival when the same item is saved twice quickly.
   private var thumbnailSaveGenerations: [UUID: UInt64] = [:]
@@ -179,12 +218,24 @@ final class QuickAccessManager: ObservableObject {
   /// The current annotation editor replaces the existing Quick Access panel
   /// content in-place, so no second centered editor window is needed.
   private var annotationEditingItemID: UUID?
+  private var annotationEditingURL: URL?
+  private var annotationSourceIdentity: CaptureHistoryFileIdentity?
+  private var annotationEditorLanguage: AppLanguage = .system
+  private var annotationEditorSessionID: UUID?
+  private var annotationRenderInFlight: Set<UUID> = []
+  private var annotationWriteInFlight: Set<UUID> = []
   /// Tracks items doing async work, such as GIF conversion or cloud upload.
   private var activityHoldItemIds: Set<UUID> = []
   private let hoverShortcutRegistry = QuickAccessHoverShortcutRegistry()
   private var editHotKeyRef: EventHotKeyRef?
   private var editHotKeyHandler: EventHandlerRef?
   fileprivate let editHotKeyID = EventHotKeyID(signature: OSType(0x5A51_4145), id: 1)
+
+  #if DEBUG
+  var testAnnotationWriteDelay: TimeInterval = 0
+  var testTextCopyHandler: ((String, Int?, NSPasteboard) -> Bool)?
+  var testShowCopyFallback: ((String, AppLanguage) -> Void)?
+  #endif
 
   // MARK: - UserDefaults Keys (preserved for backward compatibility)
 
@@ -202,6 +253,7 @@ final class QuickAccessManager: ObservableObject {
     static let pauseCountdownOnHover = "floatingScreenshot.pauseCountdownOnHover"
     static let openEditorShortcut = "quickAccess.openEditorShortcut"
     static let openEditorShortcutEnabled = "quickAccess.openEditorShortcutEnabled"
+    static let keepsLosslessCopy = "quickAccess.keepLosslessCopy"
   }
 
   private let explicitEmptyShortcutData = Data("null".utf8)
@@ -247,6 +299,8 @@ final class QuickAccessManager: ObservableObject {
       UserDefaults.standard.object(forKey: Keys.pauseCountdownOnHover) as? Bool ?? true
     openEditorShortcutEnabled =
       UserDefaults.standard.object(forKey: Keys.openEditorShortcutEnabled) as? Bool ?? false
+    keepsLosslessCopy =
+      UserDefaults.standard.object(forKey: Keys.keepsLosslessCopy) as? Bool ?? false
     loadOpenEditorShortcut()
     DiagnosticLogger.shared.log(
       .debug,
@@ -261,6 +315,98 @@ final class QuickAccessManager: ObservableObject {
         "swipeSensitivity": "\(swipeSensitivity)",
       ]
     )
+  }
+
+  // MARK: - Save configuration & occupancy
+
+  /// Effective folder/format for saving a card. The screenshot feature injects
+  /// its own settings; without a provider the defaults match ScreenCapture.
+  func resolvedSaveConfiguration() -> QuickAccessSaveConfiguration {
+    var configuration = saveConfigurationProvider?() ?? .default
+    if keepsLosslessCopy {
+      configuration.format = .png
+      configuration.quality = 1
+    }
+    return configuration
+  }
+
+  /// Whether a history record's URL may be moved to the Trash right now.
+  /// A URL with no open card is always allowed; a card that is editing,
+  /// writing back annotations, promoting or still waiting for its file is not.
+  func canTrashFromHistory(_ url: URL) -> Bool {
+    guard let item = item(matching: url) else { return true }
+    if annotationEditingItemID == item.id
+      || annotationWriteInFlight.contains(item.id)
+      || annotationRenderInFlight.contains(item.id) {
+      return false
+    }
+    switch item.artifactState {
+    case .ready, .failed:
+      return true
+    case .reserved, .writing, .promoting, .deleted:
+      return false
+    }
+  }
+
+  /// Used by `TempCaptureManager` so orphan cleanup never removes a file a
+  /// live card or its annotation editor still points at.
+  func isHoldingFile(_ url: URL) -> Bool {
+    let key = url.standardizedFileURL
+    return items.contains { $0.url.standardizedFileURL == key }
+  }
+
+  private func retainCardFile(_ item: QuickAccessItem) {
+    ClipboardArtifactLeaseManager.shared.retain(
+      url: item.url,
+      consumer: "quick-access-card:\(item.id.uuidString)"
+    )
+  }
+
+  private func releaseCardFile(_ item: QuickAccessItem) {
+    ClipboardArtifactLeaseManager.shared.release(
+      url: item.url,
+      consumer: "quick-access-card:\(item.id.uuidString)"
+    )
+  }
+
+  private func isClipboardReferencing(_ url: URL) -> Bool {
+    ClipboardArtifactLeaseManager.shared.synchronize(changeCount: clipboardPasteboard.changeCount)
+    let key = url.standardizedFileURL
+    if !ClipboardArtifactLeaseManager.shared.canReclaim(url: key) { return true }
+    for item in clipboardPasteboard.pasteboardItems ?? [] {
+      if let string = item.string(forType: .fileURL),
+         URL(string: string)?.standardizedFileURL == key {
+        return true
+      }
+      if let fileURL = item.propertyList(forType: .fileURL) as? String,
+         URL(string: fileURL)?.standardizedFileURL == key {
+        return true
+      }
+    }
+    return false
+  }
+
+  // MARK: - Text copy
+
+  @discardableResult
+  private func copyText(_ text: String, to pasteboard: NSPasteboard) -> Bool {
+    #if DEBUG
+    if let testTextCopyHandler {
+      return testTextCopyHandler(text, nil, pasteboard)
+    }
+    #endif
+    return SmartCaptureClipboard.copyText(text, to: pasteboard)
+  }
+
+  private func showTextCopyFallback(_ text: String, language: AppLanguage? = nil) {
+    #if DEBUG
+    if let testShowCopyFallback {
+      testShowCopyFallback(text, language ?? self.language)
+      return
+    }
+    #endif
+    guard !SmartCaptureToast.isTestHost else { return }
+    SmartCaptureClipboard.showCopyFallback(text, language: language ?? self.language)
   }
 
   // MARK: - Public Methods
@@ -299,7 +445,8 @@ final class QuickAccessManager: ObservableObject {
       needsRetry = true
     }
 
-    let item = QuickAccessItem(url: url, thumbnail: thumbnail)
+    var item = QuickAccessItem(url: url, thumbnail: thumbnail)
+    item.isTemporaryArtifact = tempCaptureManager.isTempFile(url)
 
     insertScreenshotItem(item, retryURL: needsRetry ? url : nil)
 
@@ -322,7 +469,8 @@ final class QuickAccessManager: ObservableObject {
       return nil
     }
 
-    let item = QuickAccessItem(url: url, thumbnail: thumbnail)
+    var item = QuickAccessItem(url: url, thumbnail: thumbnail)
+    item.isTemporaryArtifact = tempCaptureManager.isTempFile(url)
     insertScreenshotItem(item)
     return item
   }
@@ -369,10 +517,21 @@ final class QuickAccessManager: ObservableObject {
     warning: String? = nil
   ) {
     guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+    let previousURL = items[index].url
+    if previousURL.standardizedFileURL != url.standardizedFileURL {
+      ClipboardArtifactLeaseManager.shared.release(
+        url: previousURL,
+        consumer: "quick-access-card:\(id.uuidString)"
+      )
+    }
     items[index].url = url
     items[index].artifactState = .ready
     items[index].artifactErrorDescription = warning
     items[index].isTemporaryArtifact = isTemporary
+    ClipboardArtifactLeaseManager.shared.retain(
+      url: url,
+      consumer: "quick-access-card:\(id.uuidString)"
+    )
     artifactRetryHandlers.removeValue(forKey: id)
     if warning != nil {
       lastOperationError = warning
@@ -394,11 +553,28 @@ final class QuickAccessManager: ObservableObject {
   /// Retry a failed artifact write. The handler re-runs only the persistence
   /// step for the original capture, never a new capture.
   func retryArtifact(id: UUID) {
-    guard let item = items.first(where: { $0.id == id }), item.artifactState == .failed else { return }
+    guard let item = items.first(where: { $0.id == id }) else { return }
+    let retryable = item.artifactState == .failed
+      || (item.artifactState == .ready && item.artifactErrorDescription != nil)
+    guard retryable else { return }
     guard let handler = artifactRetryHandlers[id] else { return }
     lastOperationError = nil
-    updateArtifactState(id: id, state: .writing, error: nil)
+    if item.artifactState == .failed {
+      updateArtifactState(id: id, state: .writing, error: nil)
+    } else {
+      cancelDismissTimer(for: id)
+      if let index = items.firstIndex(where: { $0.id == id }) {
+        items[index].artifactErrorDescription = nil
+      }
+    }
     handler()
+  }
+
+  func canRetryArtifact(id: UUID) -> Bool {
+    guard let item = items.first(where: { $0.id == id }) else { return false }
+    let retryable = item.artifactState == .failed
+      || (item.artifactState == .ready && item.artifactErrorDescription != nil)
+    return retryable && artifactRetryHandlers[id] != nil
   }
 
   private func updateArtifactState(
@@ -605,6 +781,11 @@ final class QuickAccessManager: ObservableObject {
     editingItemIds.remove(id)
     activityHoldItemIds.remove(id)
     artifactRetryHandlers.removeValue(forKey: id)
+    releaseCardFile(item)
+    ClipboardArtifactLeaseManager.shared.release(
+      url: item.url,
+      consumer: "quick-access-annotation:\(item.id.uuidString)"
+    )
     // Fast animation (0.15s) for immediate perceived response
     withAnimation(.spring(response: 0.15, dampingFraction: 0.8)) {
       items.removeAll { $0.id == id }
@@ -650,7 +831,7 @@ final class QuickAccessManager: ObservableObject {
           "Quick access item dismissed; temp file preserved for history",
           context: ["fileName": url.lastPathComponent]
         )
-      } else if ClipboardHelper.isReferencedByGeneralPasteboard(url) {
+      } else if self.isClipboardReferencing(url) {
         // The capture was auto-copied to the clipboard and nothing has been
         // copied since: receivers resolve the file URL at paste time, so
         // deleting it now would break the paste (#234). Leave reclamation to
@@ -661,24 +842,15 @@ final class QuickAccessManager: ObservableObject {
           "Quick access item dismissed; temp file preserved while referenced by pasteboard",
           context: ["fileName": url.lastPathComponent]
         )
+        self.tempCaptureManager.scheduleReclaimIfUnused(url)
       } else {
-        ClipboardArtifactLeaseManager.shared.synchronizeWithGeneralPasteboard()
-        guard ClipboardArtifactLeaseManager.shared.canReclaim(url: url) else {
-          DiagnosticLogger.shared.log(
-            .info,
-            .clipboard,
-            "Quick access item dismissed; temp file preserved by clipboard lease",
-            context: ["fileName": url.lastPathComponent]
-          )
-          return
-        }
         DiagnosticLogger.shared.log(
           .info,
           .action,
           "Quick access item dismissed; temp file auto-delete requested",
           context: ["fileName": url.lastPathComponent]
         )
-        tempCaptureManager.deleteTempFile(at: url)
+        self.tempCaptureManager.scheduleReclaimIfUnused(url)
       }
     }
   }
@@ -698,6 +870,13 @@ final class QuickAccessManager: ObservableObject {
     editingItemIds.remove(id)
     activityHoldItemIds.remove(id)
     artifactRetryHandlers.removeValue(forKey: id)
+    if let item = items.first(where: { $0.id == id }) {
+      releaseCardFile(item)
+      ClipboardArtifactLeaseManager.shared.release(
+        url: item.url,
+        consumer: "quick-access-annotation:\(id.uuidString)"
+      )
+    }
     withAnimation(.spring(response: 0.15, dampingFraction: 0.8)) {
       items.removeAll { $0.id == id }
     }
@@ -759,7 +938,7 @@ final class QuickAccessManager: ObservableObject {
     let result = await ThumbnailGenerator.generate(from: url)
     let thumbnail = result.thumbnail ?? ThumbnailGenerator.placeholderThumbnail()
     let item = QuickAccessItem(url: url, thumbnail: thumbnail)
-    let didShowWindow = pinWindowManager.show(item: item) { closedId in
+    let didShowWindow = pinWindowManager.show(item: item, language: language) { closedId in
       DiagnosticLogger.shared.log(
         .debug,
         .action,
@@ -812,7 +991,7 @@ final class QuickAccessManager: ObservableObject {
     items[index].isPinned = isPinned
 
     if isPinned {
-      let didShowWindow = pinWindowManager.show(item: items[index]) { [weak self] closedId in
+      let didShowWindow = pinWindowManager.show(item: items[index], language: language) { [weak self] closedId in
         self?.handlePinWindowClosed(id: closedId)
       }
 
@@ -897,19 +1076,16 @@ final class QuickAccessManager: ObservableObject {
       return
     }
     let existing = items[index]
-    let thumbnail = newThumbnail ?? existing.thumbnail
-    items[index] = QuickAccessItem(
-      id: existing.id,
-      url: newURL,
-      thumbnail: thumbnail,
-      capturedAt: existing.capturedAt,
-      itemType: existing.itemType,
-      duration: existing.duration,
-      cloudURL: existing.cloudURL,
-      cloudKey: existing.cloudKey,
-      isCloudStale: existing.isCloudStale,
-      isPinned: existing.isPinned
-    )
+    if existing.url.standardizedFileURL != newURL.standardizedFileURL {
+      releaseCardFile(existing)
+    }
+    items[index].url = newURL
+    if let newThumbnail {
+      items[index].thumbnail = newThumbnail
+      items[index].thumbnailVersion = UUID()
+    }
+    items[index].isTemporaryArtifact = tempCaptureManager.isTempFile(newURL)
+    retainCardFile(items[index])
     pinWindowManager.update(item: items[index])
     DiagnosticLogger.shared.log(
       .info,
@@ -924,21 +1100,10 @@ final class QuickAccessManager: ObservableObject {
   /// Preserves existing isCloudStale — callers should use markCloudStale(id:) if needed.
   func updateItemThumbnail(id: UUID, image: NSImage) {
     guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-    let existing = items[index]
     let maxSize: CGFloat = 200
-    let thumbnail = scaleThumbnail(image, maxSize: maxSize)
-    items[index] = QuickAccessItem(
-      id: existing.id,
-      url: existing.url,
-      thumbnail: thumbnail,
-      capturedAt: existing.capturedAt,
-      itemType: existing.itemType,
-      duration: existing.duration,
-      cloudURL: existing.cloudURL,
-      cloudKey: existing.cloudKey,
-      isCloudStale: existing.isCloudStale,
-      isPinned: existing.isPinned
-    )
+    let thumbnail = Self.cgScaleThumbnail(image, maxSize: maxSize)
+    items[index].thumbnail = thumbnail
+    items[index].thumbnailVersion = UUID()
     pinWindowManager.update(item: items[index], imageOverride: image)
     logger.info("Thumbnail updated directly for item \(id)")
   }
@@ -954,19 +1119,8 @@ final class QuickAccessManager: ObservableObject {
       guard generation >= thumbnailSaveGenerations[id, default: 0] else { return }
     }
     guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-    let existing = items[index]
-    items[index] = QuickAccessItem(
-      id: existing.id,
-      url: existing.url,
-      thumbnail: thumbnail,
-      capturedAt: existing.capturedAt,
-      itemType: existing.itemType,
-      duration: existing.duration,
-      cloudURL: existing.cloudURL,
-      cloudKey: existing.cloudKey,
-      isCloudStale: existing.isCloudStale,
-      isPinned: existing.isPinned
-    )
+    items[index].thumbnail = thumbnail
+    items[index].thumbnailVersion = UUID()
     if let fullResImage {
       pinWindowManager.update(item: items[index], imageOverride: fullResImage)
     }
@@ -1088,19 +1242,8 @@ final class QuickAccessManager: ObservableObject {
     }
     // Re-check index (item may have been removed during async thumbnail generation)
     guard let freshIndex = items.firstIndex(where: { $0.id == id }) else { return }
-    let existing = items[freshIndex]
-    items[freshIndex] = QuickAccessItem(
-      id: existing.id,
-      url: existing.url,
-      thumbnail: newThumbnail,
-      capturedAt: existing.capturedAt,
-      itemType: existing.itemType,
-      duration: existing.duration,
-      cloudURL: existing.cloudURL,
-      cloudKey: existing.cloudKey,
-      isCloudStale: existing.isCloudStale,
-      isPinned: existing.isPinned
-    )
+    items[freshIndex].thumbnail = newThumbnail
+    items[freshIndex].thumbnailVersion = UUID()
     pinWindowManager.update(item: items[freshIndex])
     logger.info("Thumbnail refreshed for \(url.lastPathComponent)")
     DiagnosticLogger.shared.log(
@@ -1171,14 +1314,24 @@ final class QuickAccessManager: ObservableObject {
     let count = items.count
     if annotationEditingItemID != nil {
       annotationEditingItemID = nil
+      annotationEditingURL = nil
+      annotationSourceIdentity = nil
+      annotationEditorSessionID = nil
       panelController.setAnnotationEditorInteractionEnabled(false)
     }
     for item in items {
       cancelDismissTimer(for: item.id)
+      releaseCardFile(item)
+      ClipboardArtifactLeaseManager.shared.release(
+        url: item.url,
+        consumer: "quick-access-annotation:\(item.id.uuidString)"
+      )
     }
     pinWindowManager.closeAll()
     items.removeAll()
     editingItemIds.removeAll()
+    annotationWriteInFlight.removeAll()
+    annotationRenderInFlight.removeAll()
     activityHoldItemIds.removeAll()
     artifactRetryHandlers.removeAll()
     hidePanel()
@@ -1209,9 +1362,9 @@ final class QuickAccessManager: ObservableObject {
         return
       }
       let pasteboard = clipboardPasteboard
-      pasteboard.clearContents()
-      guard pasteboard.setString(cloudURL.absoluteString, forType: .string) else {
-        lastOperationError = AppText.value("qaClipboardFailed", language: .system)
+      guard copyText(cloudURL.absoluteString, to: pasteboard) else {
+        lastOperationError = AppText.value("qaClipboardFailed", language: language)
+        showTextCopyFallback(cloudURL.absoluteString)
         return
       }
       DiagnosticLogger.shared.log(
@@ -1249,7 +1402,7 @@ final class QuickAccessManager: ObservableObject {
     }
 
     guard copied else {
-      lastOperationError = AppText.value("qaClipboardFailed", language: .system)
+      lastOperationError = AppText.value("qaClipboardFailed", language: language)
       DiagnosticLogger.shared.log(
         .error,
         .clipboard,
@@ -1275,12 +1428,13 @@ final class QuickAccessManager: ObservableObject {
     // can read it at paste time. The lease is released when the pasteboard
     // changeCount moves past this copy.
 
+    tempCaptureManager.reclaimPendingIfReleased()
     SoundManager.play("Pop")
   }
 
   private func reportNotReady(_ item: QuickAccessItem, operation: QuickAccessFileOperation) {
     guard let key = QuickAccessOperationCoordinator.userMessageKey(for: item.artifactState) else { return }
-    let message = AppText.value(key, language: .system)
+    let message = AppText.value(key, language: language)
     lastOperationError = message
     DiagnosticLogger.shared.log(
       .warning,
@@ -1297,7 +1451,8 @@ final class QuickAccessManager: ObservableObject {
   ///
   /// The card is removed only after the file operation succeeded, so a failed
   /// delete never leaves the user with no way to retry.
-  func deleteItem(id: UUID) {
+  @discardableResult
+  func deleteItem(id: UUID) -> Bool {
     guard let item = items.first(where: { $0.id == id }) else {
       DiagnosticLogger.shared.log(
         .warning,
@@ -1305,11 +1460,15 @@ final class QuickAccessManager: ObservableObject {
         "Quick access delete missed item",
         context: ["itemId": id.uuidString]
       )
-      return
+      return false
     }
     guard QuickAccessOperationCoordinator.mayStartDelete(state: item.artifactState) else {
       reportNotReady(item, operation: .delete)
-      return
+      return false
+    }
+    guard !annotationWriteInFlight.contains(id), !annotationRenderInFlight.contains(id) else {
+      reportNotReady(item, operation: .delete)
+      return false
     }
 
     let url = item.url
@@ -1328,13 +1487,43 @@ final class QuickAccessManager: ObservableObject {
       } else if FileManager.default.fileExists(atPath: url.path) {
         let fileAccess = fileAccessManager.beginAccessingURL(url)
         defer { fileAccess.stop() }
-        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        let historyEntry = SmartCaptureHistoryStore.entries().first {
+          $0.url.standardizedFileURL == url.standardizedFileURL
+        }
+        if let historyEntry {
+          switch CaptureHistoryFileStatus.check(historyEntry) {
+          case .available:
+            try CaptureHistoryFile.trash(historyEntry)
+          case .unverified:
+            guard CaptureHistoryFileIdentity(url) != nil else {
+              throw QuickAccessDeleteError.notRegularFile
+            }
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+          case .changed:
+            throw QuickAccessDeleteError.fileChanged
+          case .unavailable:
+            if FileManager.default.fileExists(atPath: url.path) {
+              throw QuickAccessDeleteError.fileChanged
+            }
+          }
+        } else {
+          // No history identity to compare: still refuse directories and
+          // symlinks (lstat must report a regular file).
+          guard CaptureHistoryFileIdentity(url) != nil else {
+            throw QuickAccessDeleteError.notRegularFile
+          }
+          try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        }
         if item.isVideo {
           try? RecordingMetadataStore.delete(for: url)
         }
       }
     } catch {
-      let message = AppText.value("qaDeleteFailed", language: .system)
+      let isIdentityFailure = error is QuickAccessDeleteError || error is CaptureHistoryFile.Failure
+      let message = AppText.value(
+        isIdentityFailure ? "qaDeleteChanged" : "qaDeleteFailed",
+        language: language
+      )
       if let index = items.firstIndex(where: { $0.id == id }) {
         items[index].artifactErrorDescription = message
       }
@@ -1346,11 +1535,12 @@ final class QuickAccessManager: ObservableObject {
         "Quick access delete failed; card kept",
         context: ["fileName": url.lastPathComponent]
       )
-      return
+      return false
     }
 
     CaptureHistoryStore.shared.removeByFilePath(url.path)
     removeItem(id: id)
+    return true
   }
 
   /// Open screenshot in Finder
@@ -1412,6 +1602,10 @@ final class QuickAccessManager: ObservableObject {
       reportNotReady(item, operation: revealInFinder ? .open : .save)
       return
     }
+    guard !annotationWriteInFlight.contains(id), !annotationRenderInFlight.contains(id) else {
+      reportNotReady(item, operation: revealInFinder ? .open : .save)
+      return
+    }
 
     guard item.isTemporaryArtifact else {
       // Already permanent: never copy it a second time.
@@ -1428,18 +1622,12 @@ final class QuickAccessManager: ObservableObject {
     }
 
     let tempURL = item.url
-    let artifact = CaptureArtifact(
-      id: item.artifactID,
-      captureID: item.captureID,
-      url: tempURL,
-      isTemporary: true,
-      format: ScreenCaptureImageFormat(fileExtension: tempURL.pathExtension) ?? .png,
-      pixelWidth: item.pixelWidth,
-      pixelHeight: item.pixelHeight,
-      state: .ready
-    )
-    let exportDirectory = fileAccessManager.resolvedExportDirectoryURL()
+    let configuration = resolvedSaveConfiguration()
     let baseName = tempURL.deletingPathExtension().lastPathComponent
+    let captureID = item.captureID
+    let isVideo = item.isVideo
+    let fallbackWidth = item.pixelWidth
+    let fallbackHeight = item.pixelHeight
     cancelDismissTimer(for: id)
     updateArtifactState(id: id, state: .promoting, error: nil)
 
@@ -1452,7 +1640,17 @@ final class QuickAccessManager: ObservableObject {
 
     Task { @MainActor [weak self] in
       let result = await Task.detached(priority: .utility) {
-        Result { try CaptureArtifactStore.shared.promote(artifact, to: exportDirectory, baseName: baseName) }
+        Result {
+          try Self.promoteTemporaryFile(
+            sourceURL: tempURL,
+            isVideo: isVideo,
+            configuration: configuration,
+            baseName: baseName,
+            captureID: captureID,
+            fallbackWidth: fallbackWidth,
+            fallbackHeight: fallbackHeight
+          )
+        }
       }.value
 
       guard let self else { return }
@@ -1464,23 +1662,35 @@ final class QuickAccessManager: ObservableObject {
           height: promoted.pixelHeight,
           byteCount: promoted.byteCount,
           previousPath: tempURL.path,
-          isVideo: item.isVideo
+          isVideo: isVideo
         )
 
         if let index = self.items.firstIndex(where: { $0.id == id }) {
+          let previousURL = self.items[index].url
+          if previousURL.standardizedFileURL != promoted.url.standardizedFileURL {
+            ClipboardArtifactLeaseManager.shared.release(
+              url: previousURL,
+              consumer: "quick-access-card:\(id.uuidString)"
+            )
+          }
           self.items[index].url = promoted.url
           self.items[index].artifactState = .ready
           self.items[index].artifactErrorDescription = nil
           self.items[index].isTemporaryArtifact = false
+          self.items[index].pixelWidth = promoted.pixelWidth
+          self.items[index].pixelHeight = promoted.pixelHeight
+          ClipboardArtifactLeaseManager.shared.retain(
+            url: promoted.url,
+            consumer: "quick-access-card:\(id.uuidString)"
+          )
+          self.pinWindowManager.update(item: self.items[index])
         }
         self.artifactRetryHandlers.removeValue(forKey: id)
         self.lastOperationError = nil
 
-        let captureType: CaptureType = item.isVideo ? .recording : .screenshot
-        PostCaptureActionHandler.shared.copyEditedCaptureToClipboardIfEnabled(
-          for: captureType,
-          url: promoted.url
-        )
+        if tempURL.standardizedFileURL != promoted.url.standardizedFileURL {
+          self.tempCaptureManager.scheduleReclaimIfUnused(tempURL)
+        }
 
         if revealInFinder {
           let fileAccess = self.fileAccessManager.beginAccessingURL(promoted.url)
@@ -1496,7 +1706,7 @@ final class QuickAccessManager: ObservableObject {
         )
 
       case .failure(let error):
-        let message = AppText.value("qaArtifactFailed", language: .system)
+        let message = AppText.value("qaArtifactFailed", language: self.language)
         self.updateArtifactState(id: id, state: .ready, error: message)
         self.lastOperationError = message
         DiagnosticLogger.shared.logError(
@@ -1507,6 +1717,85 @@ final class QuickAccessManager: ObservableObject {
         )
       }
     }
+  }
+
+  private struct QuickAccessPromotionResult: Sendable {
+    let url: URL
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let byteCount: Int64
+  }
+
+  private enum QuickAccessPromotionError: Error {
+    case unreadableSource
+    case destinationCollision
+  }
+
+  /// Re-encode (or copy, for recordings) a temporary capture into the unified
+  /// save folder. The temporary source is never removed here: a pasteboard
+  /// lease may still need it after the card has been promoted.
+  private nonisolated static func promoteTemporaryFile(
+    sourceURL: URL,
+    isVideo: Bool,
+    configuration: QuickAccessSaveConfiguration,
+    baseName: String,
+    captureID: UUID,
+    fallbackWidth: Int,
+    fallbackHeight: Int
+  ) throws -> QuickAccessPromotionResult {
+    try configuration.validateDestination()
+    if isVideo {
+      let fileManager = FileManager.default
+      let directory = configuration.outputDirectory
+      try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+      guard fileManager.isWritableFile(atPath: directory.path) else {
+        throw CaptureArtifactError.destinationNotWritable
+      }
+      let ext = sourceURL.pathExtension.isEmpty ? "mov" : sourceURL.pathExtension
+      var index = 1
+      while true {
+        let suffix = index == 1 ? "" : "_\(index)"
+        let candidate = directory.appendingPathComponent("\(baseName)\(suffix).\(ext)")
+        do {
+          try fileManager.copyItem(at: sourceURL, to: candidate)
+          let attributes = try? fileManager.attributesOfItem(atPath: candidate.path)
+          let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+          return QuickAccessPromotionResult(
+            url: candidate.resolvingSymlinksInPath(),
+            pixelWidth: fallbackWidth,
+            pixelHeight: fallbackHeight,
+            byteCount: size
+          )
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+          index += 1
+          if index > 10_000 { throw QuickAccessPromotionError.destinationCollision }
+        } catch {
+          throw error
+        }
+      }
+    }
+
+    guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+      throw QuickAccessPromotionError.unreadableSource
+    }
+    let artifact = try CaptureArtifactStore.shared.write(
+      CaptureArtifactStore.WriteRequest(
+        captureID: captureID,
+        image: SendableScreenCaptureImage(value: image),
+        directory: configuration.outputDirectory,
+        baseName: baseName,
+        format: configuration.format,
+        quality: configuration.quality,
+        isTemporary: false
+      )
+    )
+    return QuickAccessPromotionResult(
+      url: artifact.url.resolvingSymlinksInPath(),
+      pixelWidth: artifact.pixelWidth,
+      pixelHeight: artifact.pixelHeight,
+      byteCount: artifact.byteCount
+    )
   }
 
   /// Update position setting
@@ -1523,6 +1812,16 @@ final class QuickAccessManager: ObservableObject {
   // MARK: - Private Methods
 
   private func showPanel() {
+    guard presentsPanel else {
+      headlessPanelVisible = true
+      DiagnosticLogger.shared.log(
+        .debug,
+        .ui,
+        "Quick access panel suppressed in headless host",
+        context: ["itemCount": "\(items.count)"]
+      )
+      return
+    }
     let stackView = QuickAccessStackView(manager: self)
     let size = calculateMaxPanelSize()
     panelController.show(
@@ -1544,6 +1843,10 @@ final class QuickAccessManager: ObservableObject {
   /// capture happened on. A panel already sliding out is not reusable — it would
   /// finish closing and swallow the new card — so that case gets a fresh show.
   private func showPanelIfNeeded() {
+    guard presentsPanel else {
+      headlessPanelVisible = true
+      return
+    }
     guard panelController.isVisible, !panelController.isDismissing else {
       showPanel()
       return
@@ -1554,18 +1857,34 @@ final class QuickAccessManager: ObservableObject {
   #if DEBUG
   /// Test seam: panel visibility is private state, but "last card copied closes
   /// the panel" is a product guarantee that needs a real assertion.
-  var testIsPanelVisible: Bool { panelController.isVisible }
+  var testIsPanelVisible: Bool { presentsPanel ? panelController.isVisible : headlessPanelVisible }
   var testAnnotationEditingItemID: UUID? { annotationEditingItemID }
 
   func testCopyAndCloseAnnotatedItem(id: UUID, image: CGImage) -> Bool {
     guard let item = items.first(where: { $0.id == id }) else { return false }
     return copyAndCloseAnnotatedItem(item, annotated: image)
   }
+
+  func testCompleteAnnotatedItem(id: UUID, image: CGImage, saveCopy: Bool = false) -> Bool {
+    guard annotationEditingItemID == id,
+          !annotationWriteInFlight.contains(id),
+          let item = items.first(where: { $0.id == id }) else { return false }
+    persistAnnotatedImage(image, for: item, saveCopy: saveCopy)
+    return true
+  }
+
+  func testCancelAnnotationEditing() {
+    restoreAnnotationEditor()
+  }
   #endif
 
   private func hidePanel() {
     clearHoveredItem()
     removeEditHotKey()
+    guard presentsPanel else {
+      headlessPanelVisible = false
+      return
+    }
     panelController.hide()
   }
 
@@ -1574,8 +1893,15 @@ final class QuickAccessManager: ObservableObject {
   /// position and avoids opening a second centered window.
   @discardableResult
   func presentAnnotationEditor(for item: QuickAccessItem, language: AppLanguage) -> Bool {
-    guard !item.isVideo,
-          let source = CGImageSourceCreateWithURL(item.url as CFURL, nil),
+    // The caller may still hold the placeholder snapshot returned before the
+    // artifact became ready. Resolve the live card by identity so its current
+    // state and URL are authoritative.
+    guard let liveItem = items.first(where: { $0.id == item.id }) else { return false }
+    guard !liveItem.isVideo,
+          !annotationWriteInFlight.contains(liveItem.id),
+          !annotationRenderInFlight.contains(liveItem.id),
+          liveItem.artifactState == .ready,
+          let source = CGImageSourceCreateWithURL(liveItem.url as CFURL, nil),
           let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
       return false
     }
@@ -1583,13 +1909,22 @@ final class QuickAccessManager: ObservableObject {
     if annotationEditingItemID != nil {
       restoreAnnotationEditor()
     }
-    if !panelController.isVisible {
+    if presentsPanel, !panelController.isVisible {
       showPanel()
     }
 
-    annotationEditingItemID = item.id
-    setWindowOpen(id: item.id, isOpen: true)
-    pauseCountdownForEditingItem(item.id)
+    annotationEditingItemID = liveItem.id
+    annotationEditingURL = liveItem.url
+    annotationSourceIdentity = CaptureHistoryFileIdentity(liveItem.url)
+    annotationEditorLanguage = language
+    let sessionID = UUID()
+    annotationEditorSessionID = sessionID
+    ClipboardArtifactLeaseManager.shared.retain(
+      url: liveItem.url,
+      consumer: "quick-access-annotation:\(liveItem.id.uuidString)"
+    )
+    setWindowOpen(id: liveItem.id, isOpen: true)
+    pauseCountdownForEditingItem(liveItem.id)
     let model = SmartAnnotationModel(initialTool: .rectangle)
     let editor = SmartAnnotationEditor(
       image: image,
@@ -1601,79 +1936,124 @@ final class QuickAccessManager: ObservableObject {
       },
       onComplete: { [weak self] in
         guard let self,
-              let annotated = SmartAnnotationRenderer.render(
-                image: image,
-                annotations: model.annotations,
-                styles: model.styledAnnotations.map(\.style)
-              ) else {
-          self?.lastOperationError = AppText.value("qaArtifactFailed", language: .system)
-          self?.restoreAnnotationEditor()
-          return
-        }
-        let targetURL = item.url
-        Task { [weak self] in
-          let result = await Task.detached(priority: .userInitiated) {
-            await CaptureImageWorkGate.shared.withPermit {
-              Result { try Self.writeAnnotatedImage(annotated, to: targetURL) }
-            }
-          }.value
-          guard let self else { return }
-          switch result {
-          case .success:
-            let thumbnailImage = NSImage(
-              cgImage: annotated,
-              size: NSSize(width: annotated.width, height: annotated.height)
-            )
-            self.lastOperationError = nil
-            self.updateItemThumbnail(id: item.id, image: thumbnailImage)
-          case .failure(let error):
-            let message = AppText.value("qaArtifactFailed", language: .system)
-            self.lastOperationError = message
-            if let index = self.items.firstIndex(where: { $0.id == item.id }) {
-              self.items[index].artifactErrorDescription = message
-            }
-            DiagnosticLogger.shared.logError(
-              .fileAccess,
-              error,
-              "Quick access annotation write failed; original kept",
-              context: ["fileName": targetURL.lastPathComponent]
-            )
-          }
-          self.restoreAnnotationEditor()
-        }
-      },
-      onCopyAndClose: { [weak self] in
-        guard let self else { return }
-        guard let annotated = SmartAnnotationRenderer.render(
+              self.annotationEditorSessionID == sessionID,
+              self.annotationEditingItemID == liveItem.id,
+              !self.annotationWriteInFlight.contains(liveItem.id),
+              !self.annotationRenderInFlight.contains(liveItem.id),
+              !model.blocksExportForPendingPrivacy else { return }
+        self.annotationRenderInFlight.insert(liveItem.id)
+        let snapshot = QuickAccessAnnotationSnapshot(
           image: image,
           annotations: model.annotations,
           styles: model.styledAnnotations.map(\.style)
-        ) else {
-          self.lastOperationError = AppText.value("qaArtifactFailed", language: .system)
-          return
+        )
+        Task { [weak self] in
+          let annotated = await Task.detached(priority: .userInitiated) {
+            SmartAnnotationRenderer.render(
+              image: snapshot.image,
+              annotations: snapshot.annotations,
+              styles: snapshot.styles
+            )
+          }.value
+          guard let self else { return }
+          self.annotationRenderInFlight.remove(liveItem.id)
+          guard self.annotationEditorSessionID == sessionID,
+                self.annotationEditingItemID == liveItem.id else { return }
+          guard let annotated else {
+            let message = AppText.value("qaArtifactFailed", language: self.language)
+            self.lastOperationError = message
+            if let index = self.items.firstIndex(where: { $0.id == liveItem.id }) {
+              self.items[index].artifactErrorDescription = message
+            }
+            return
+          }
+          self.completeAnnotationWriteback(id: liveItem.id, annotated: annotated)
         }
-        _ = self.copyAndCloseAnnotatedItem(item, annotated: annotated)
+      },
+      onCopyAndClose: { [weak self] in
+        guard let self,
+              self.annotationEditorSessionID == sessionID,
+              self.annotationEditingItemID == liveItem.id,
+              !self.annotationWriteInFlight.contains(liveItem.id),
+              !self.annotationRenderInFlight.contains(liveItem.id),
+              !model.blocksExportForPendingPrivacy else { return }
+        self.annotationRenderInFlight.insert(liveItem.id)
+        let snapshot = QuickAccessAnnotationSnapshot(
+          image: image,
+          annotations: model.annotations,
+          styles: model.styledAnnotations.map(\.style)
+        )
+        Task { [weak self] in
+          let annotated = await Task.detached(priority: .userInitiated) {
+            SmartAnnotationRenderer.render(
+              image: snapshot.image,
+              annotations: snapshot.annotations,
+              styles: snapshot.styles
+            )
+          }.value
+          guard let self else { return }
+          self.annotationRenderInFlight.remove(liveItem.id)
+          guard self.annotationEditorSessionID == sessionID,
+                self.annotationEditingItemID == liveItem.id else { return }
+          guard let annotated else {
+            let message = AppText.value("qaArtifactFailed", language: self.language)
+            self.lastOperationError = message
+            return
+          }
+          _ = self.copyAndCloseAnnotatedItem(liveItem, annotated: annotated)
+        }
       }
     )
+    if presentsPanel {
+      panelController.enterAnnotationEditorLayout()
+    }
     panelController.updateContent(editor)
     panelController.setAnnotationEditorInteractionEnabled(true)
     return true
   }
 
-  /// Copy-first transaction for the Quick Access annotation editor. A failed
-  /// clipboard write keeps the editor and every annotation; a success closes
-  /// the editor, writes the same bytes to the card's source file, and refreshes
-  /// the thumbnail so card, file, clipboard and session all agree.
+  private func completeAnnotationWriteback(id: UUID, annotated: CGImage) {
+    guard annotationEditingItemID == id,
+          !annotationWriteInFlight.contains(id),
+          let item = items.first(where: { $0.id == id }) else { return }
+    if item.isTemporaryArtifact {
+      persistAnnotatedImage(annotated, for: item)
+      return
+    }
+    guard !SmartCaptureToast.isTestHost else { return }
+    let session = annotationEditorSessionID
+    let dialog = NSAlert()
+    dialog.window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
+    dialog.messageText = AppText.value("qaSaveChangesQuestion", language: annotationEditorLanguage)
+    dialog.informativeText = item.url.lastPathComponent
+    dialog.addButton(withTitle: AppText.value("qaSaveCopy", language: annotationEditorLanguage))
+    dialog.addButton(withTitle: AppText.value("cancel", language: annotationEditorLanguage)).keyEquivalent = "\u{1b}"
+    dialog.addButton(withTitle: AppText.value("qaUpdateOriginal", language: annotationEditorLanguage))
+    let choice = dialog.runModal()
+    guard annotationEditorSessionID == session, annotationEditingItemID == id else { return }
+    switch choice {
+    case .alertFirstButtonReturn: persistAnnotatedImage(annotated, for: item, saveCopy: true)
+    case .alertThirdButtonReturn: persistAnnotatedImage(annotated, for: item)
+    default: return
+    }
+  }
+
+  /// Copy leaves permanent originals intact. A temporary card still needs the
+  /// edited pixels so a subsequent Save exports the same picture.
   @discardableResult
   private func copyAndCloseAnnotatedItem(
     _ item: QuickAccessItem,
     annotated: CGImage
   ) -> Bool {
+    guard annotationEditingItemID == item.id, !annotationWriteInFlight.contains(item.id) else {
+      return false
+    }
+    guard let currentItem = items.first(where: { $0.id == item.id }) else { return false }
     guard SmartCaptureClipboard.copy(
       image: annotated,
       to: clipboardPasteboard
     ) else {
-      lastOperationError = AppText.value("qaClipboardFailed", language: .system)
+      lastOperationError = AppText.value("qaClipboardFailed", language: language)
       DiagnosticLogger.shared.log(
         .error,
         .clipboard,
@@ -1681,33 +2061,118 @@ final class QuickAccessManager: ObservableObject {
       )
       return false
     }
+    if currentItem.isTemporaryArtifact {
+      persistAnnotatedImage(annotated, for: currentItem)
+    }
     restoreAnnotationEditor()
-    persistAnnotatedImage(annotated, for: item)
     return true
   }
 
-  private func persistAnnotatedImage(_ annotated: CGImage, for item: QuickAccessItem) {
-    let targetURL = item.url
+  private func persistAnnotatedImage(
+    _ annotated: CGImage, for item: QuickAccessItem, saveCopy: Bool = false,
+    retryIdentity: CaptureHistoryFileIdentity? = nil
+  ) {
+    guard !annotationWriteInFlight.contains(item.id),
+          let currentIndex = items.firstIndex(where: { $0.id == item.id }) else { return }
+    let current = items[currentIndex]
+    guard current.artifactState == .ready || current.artifactState == .failed else { return }
+    let targetURL = current.url
+    let selectedIdentity = retryIdentity ?? annotationSourceIdentity
+    let saveDestination = saveCopy ? resolvedSaveConfiguration() : nil
+    let captureID = current.captureID
+    annotationWriteInFlight.insert(item.id)
+    cancelDismissTimer(for: item.id)
+    updateArtifactState(id: item.id, state: .promoting, error: nil)
+    lastOperationError = nil
+    #if DEBUG
+    let delay = testAnnotationWriteDelay
+    #else
+    let delay: TimeInterval = 0
+    #endif
+    let language = self.annotationEditorLanguage == .system
+      ? self.language
+      : self.annotationEditorLanguage
     Task { [weak self] in
-      let result = await Task.detached(priority: .userInitiated) {
-        await CaptureImageWorkGate.shared.withPermit {
-          Result { try Self.writeAnnotatedImage(annotated, to: targetURL) }
+      let result: Result<CaptureArtifact, Error> = await Task.detached(priority: .userInitiated) {
+        if delay > 0 {
+          try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        }
+        return await CaptureImageWorkGate.shared.withPermit {
+          Result {
+            if let destination = saveDestination {
+              try destination.validateDestination()
+              return try CaptureArtifactStore.shared.write(.init(
+                captureID: captureID,
+                image: SendableScreenCaptureImage(value: annotated),
+                directory: destination.outputDirectory,
+                baseName: "MacPilotCapture_edited_" + UUID().uuidString,
+                format: destination.format,
+                quality: destination.quality,
+                isTemporary: false
+              ))
+            }
+            guard let selectedIdentity, CaptureHistoryFileIdentity(targetURL) == selectedIdentity else {
+              throw CaptureHistoryFile.Failure.changed
+            }
+            let updated = try Self.writeAnnotatedImage(annotated, to: targetURL)
+            ScheduledCaptureOwnership.clear(at: targetURL)
+            return updated
+          }
         }
       }.value
       guard let self else { return }
+      self.annotationWriteInFlight.remove(item.id)
       switch result {
-      case .success:
-        let thumbnailImage = NSImage(
-          cgImage: annotated,
-          size: NSSize(width: annotated.width, height: annotated.height)
-        )
+      case .success(let artifact):
+        self.artifactRetryHandlers.removeValue(forKey: item.id)
+        if saveCopy {
+          CaptureHistoryStore.shared.recordSavedCapture(
+            url: artifact.url, width: artifact.pixelWidth, height: artifact.pixelHeight,
+            byteCount: artifact.byteCount, previousPath: nil, isVideo: false
+          )
+          self.updateItemURL(id: item.id, newURL: artifact.url)
+        } else {
+          CaptureHistoryStore.shared.updateMetrics(
+            url: targetURL, width: artifact.pixelWidth, height: artifact.pixelHeight,
+            byteCount: artifact.byteCount
+          )
+        }
+        if let index = self.items.firstIndex(where: { $0.id == item.id }) {
+          self.items[index].thumbnail = Self.cgImageThumbnail(annotated, maxSize: 200)
+          self.items[index].thumbnailVersion = UUID()
+          self.items[index].pixelWidth = artifact.pixelWidth
+          self.items[index].pixelHeight = artifact.pixelHeight
+          self.updateArtifactState(id: item.id, state: .ready, error: nil)
+          self.markCloudStale(id: item.id)
+          let fullImage = NSImage(
+            cgImage: annotated,
+            size: NSSize(width: annotated.width, height: annotated.height)
+          )
+          self.pinWindowManager.update(item: self.items[index], imageOverride: fullImage)
+        }
         self.lastOperationError = nil
-        self.updateItemThumbnail(id: item.id, image: thumbnailImage)
+        if self.annotationEditingItemID == item.id {
+          self.restoreAnnotationEditor()
+        }
+        DiagnosticLogger.shared.log(
+          .info,
+          .action,
+          "Quick access annotation write completed",
+          context: ["fileName": targetURL.lastPathComponent]
+        )
       case .failure(let error):
-        let message = AppText.value("qaArtifactFailed", language: .system)
+        let message = AppText.value("qaArtifactFailed", language: language)
         self.lastOperationError = message
         if let index = self.items.firstIndex(where: { $0.id == item.id }) {
+          self.items[index].artifactState = .ready
           self.items[index].artifactErrorDescription = message
+          self.cancelDismissTimer(for: item.id)
+        }
+        self.artifactRetryHandlers[item.id] = { [weak self] in
+          guard let self, let retryItem = self.items.first(where: { $0.id == item.id }) else { return }
+          self.persistAnnotatedImage(
+            annotated, for: retryItem, saveCopy: saveCopy, retryIdentity: selectedIdentity
+          )
         }
         DiagnosticLogger.shared.logError(
           .fileAccess,
@@ -1726,9 +2191,10 @@ final class QuickAccessManager: ObservableObject {
   /// This is still one artifact-store write: the store owns staging, decode
   /// validation and the atomic replacement, so an annotation save cannot grow
   /// a second, weaker file-writing path beside the capture pipeline.
-  nonisolated static func writeAnnotatedImage(_ image: CGImage, to url: URL) throws {
+  @discardableResult
+  nonisolated static func writeAnnotatedImage(_ image: CGImage, to url: URL) throws -> CaptureArtifact {
     let format = ScreenCaptureImageFormat(fileExtension: url.pathExtension) ?? .png
-    _ = try CaptureArtifactStore.shared.write(
+    return try CaptureArtifactStore.shared.write(
       to: url,
       image: SendableScreenCaptureImage(value: image),
       format: format,
@@ -1739,12 +2205,24 @@ final class QuickAccessManager: ObservableObject {
   private func restoreAnnotationEditor() {
     guard let id = annotationEditingItemID else { return }
     annotationEditingItemID = nil
+    annotationEditorSessionID = nil
+    annotationSourceIdentity = nil
+    if let url = annotationEditingURL {
+      ClipboardArtifactLeaseManager.shared.release(
+        url: url,
+        consumer: "quick-access-annotation:\(id.uuidString)"
+      )
+    }
+    annotationEditingURL = nil
     panelController.setAnnotationEditorInteractionEnabled(false)
     setWindowOpen(id: id, isOpen: false)
     resumeCountdownForEditingItem(id)
     guard !items.isEmpty else {
       hidePanel()
       return
+    }
+    if presentsPanel {
+      panelController.restoreCardLayout(size: calculateMaxPanelSize())
     }
     panelController.updateContent(QuickAccessStackView(manager: self))
     refreshPanelInteractionMetrics()
@@ -1872,10 +2350,12 @@ final class QuickAccessManager: ObservableObject {
     needsRetry: Bool,
     retryURL: URL
   ) {
+    retainCardFile(item)
     withAnimation(QuickAccessAnimations.cardInsert) {
-      if items.count >= maxVisibleItems, let oldestId = items.last?.id {
-        cancelDismissTimer(for: oldestId)
-        pinWindowManager.close(id: oldestId)
+      if items.count >= maxVisibleItems, let oldest = items.last {
+        cancelDismissTimer(for: oldest.id)
+        pinWindowManager.close(id: oldest.id)
+        releaseCardFile(oldest)
         items.removeLast()
         DiagnosticLogger.shared.log(
           .debug,
@@ -1899,10 +2379,12 @@ final class QuickAccessManager: ObservableObject {
   }
 
   private func insertCapturePlaceholderItem(_ item: QuickAccessItem) {
+    retainCardFile(item)
     withAnimation(QuickAccessAnimations.cardInsert) {
-      if items.count >= maxVisibleItems, let oldestId = items.last?.id {
-        cancelDismissTimer(for: oldestId)
-        pinWindowManager.close(id: oldestId)
+      if items.count >= maxVisibleItems, let oldest = items.last {
+        cancelDismissTimer(for: oldest.id)
+        pinWindowManager.close(id: oldest.id)
+        releaseCardFile(oldest)
         items.removeLast()
       }
       items.insert(item, at: 0)
@@ -1922,11 +2404,13 @@ final class QuickAccessManager: ObservableObject {
   }
 
   private func insertScreenshotItem(_ item: QuickAccessItem, retryURL: URL? = nil) {
+    retainCardFile(item)
     // Animate insertion explicitly — no implicit .animation on the stack.
     withAnimation(QuickAccessAnimations.cardInsert) {
-      if items.count >= maxVisibleItems, let oldestId = items.last?.id {
-        cancelDismissTimer(for: oldestId)
-        pinWindowManager.close(id: oldestId)
+      if items.count >= maxVisibleItems, let oldest = items.last {
+        cancelDismissTimer(for: oldest.id)
+        pinWindowManager.close(id: oldest.id)
+        releaseCardFile(oldest)
         items.removeLast()
         DiagnosticLogger.shared.log(
           .debug,
@@ -2105,18 +2589,8 @@ final class QuickAccessManager: ObservableObject {
       }
 
       if let index = items.firstIndex(where: { $0.id == id }) {
-        let existing = items[index]
-        items[index] = QuickAccessItem(
-          id: existing.id,
-          url: existing.url,
-          thumbnail: newThumbnail,
-          capturedAt: existing.capturedAt,
-          itemType: existing.itemType,
-          duration: existing.duration,
-          cloudURL: existing.cloudURL,
-          cloudKey: existing.cloudKey,
-          isCloudStale: existing.isCloudStale
-        )
+        items[index].thumbnail = newThumbnail
+        items[index].thumbnailVersion = UUID()
         logger.info("Thumbnail retry succeeded for \(url.lastPathComponent)")
         DiagnosticLogger.shared.log(
           .debug,

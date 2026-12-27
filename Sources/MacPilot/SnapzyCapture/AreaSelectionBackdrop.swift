@@ -28,6 +28,8 @@ nonisolated enum AreaSelectionAnnotationTool: String, Equatable, Sendable {
   case spotlight
   case eraser
   case crop
+  case redaction
+  case smartRedaction
 }
 
 /// Actions exposed by the post-selection HUD.  PixPin keeps the selected area

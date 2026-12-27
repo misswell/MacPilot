@@ -230,8 +230,10 @@ final class QuickAccessPinWindow: NSPanel, QuickAccessPinMouseTracking {
     guard let pinState, !pinState.isLocked else { return false }
     guard isKeyWindow || frame.contains(NSEvent.mouseLocation) else { return false }
 
-    onEscapeRequested?()
-    return true
+    return QuickAccessPinWindowManager.shared.routeEscape(
+      eventTimestamp: event.timestamp,
+      sourceWindow: self
+    )
   }
 
   private func handleScrollZoomIfNeeded(_ event: NSEvent) -> Bool {

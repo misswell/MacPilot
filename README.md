@@ -68,14 +68,16 @@ Requires macOS 14 or later. The release includes builds for Apple silicon (`arm6
 
 #### Screenshots and quick access
 
-- Capture a detected interface element, app window, active window, selected area, or full screen. Choose whether to include all displays and the pointer.
+- Capture an interface element, an app window, the active window, a region or the display under the pointer. Scheduled captures can save each display separately. Full-screen and scheduled captures can include the pointer.
 - Use a delay, repeat the previous area, capture a scrolling page, extract a foreground object, or open a selection directly in the annotation toolbar.
-- Annotate with shapes, pencil and arrows, text, numbered counters, blur, and spotlight; run OCR and copy recognized text.
-- Copy or save captures, keep recent captures in Quick Access, pin images above other windows, and edit or remove items from the stack.
-- Review recent screenshot, video, and GIF entries; reveal image files in Finder or remove entries from capture history. Customize Quick Access actions and shortcuts, swipe behavior, and drag items to other apps.
+- Hold `?` during selection to see the current shortcuts. Move a selection with the arrow keys or hold Option to nudge it by a pixel.
+- Annotate with shapes, pencil, arrows, text, counters, blur, and spotlight. Use OCR to copy text.
+- Use Redact to cover sensitive information, or draw a region with Smart Redact to find suggestions on this Mac. The boxes only mark possible matches. Apply redactions and check the image before sharing.
+- Set actions per mode to save, copy, show Quick Access, pin or open the editor. Return copies a selection, finishes an annotation or starts a scrolling capture. Copy, Save and Pin each run only their own action.
+- Customize Quick Access buttons, hover shortcuts and two-finger swipes, or drag an item to another app. Locate moved screenshots, videos and GIFs in history. Removing an entry keeps the original. Moving a file to Trash requires confirmation.
 - Set custom shortcuts for capture modes. Choose HEIC, JPEG, or PNG output, image quality, and an output folder.
-- Optionally upload screenshots to a configured GitHub or Gitee repository and get an image URL.
-- Schedule periodic screenshots with different intervals during busy and idle hours; set the schedule, output format, and retention period.
+- Review the final image and the GitHub or Gitee repository before confirming an optional upload. If you copied something else in the meantime, you can copy the link from the upload result.
+- Schedule captures with separate busy and idle intervals, an output format and a retention period. Only identified scheduled captures expire. Manually saved files are kept.
 
 #### Screen Recording
 

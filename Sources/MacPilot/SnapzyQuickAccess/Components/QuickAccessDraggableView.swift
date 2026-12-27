@@ -84,6 +84,7 @@ struct QuickAccessDraggableView: NSViewRepresentable {
   let thumbnail: NSImage
   let dismissDirection: CGFloat
   let dragDropEnabled: Bool
+  let isFileReady: Bool
   let twoFingerSwipeToDismissEnabled: Bool
   let swipeMode: QuickAccessTrackpadSwipeMode
   let onDragStarted: () -> Void
@@ -98,6 +99,7 @@ struct QuickAccessDraggableView: NSViewRepresentable {
       thumbnail: thumbnail,
       dismissDirection: dismissDirection,
       dragDropEnabled: dragDropEnabled,
+      isFileReady: isFileReady,
       twoFingerSwipeToDismissEnabled: twoFingerSwipeToDismissEnabled,
       swipeMode: swipeMode,
       swipeSensitivity: swipeSensitivity,
@@ -113,6 +115,7 @@ struct QuickAccessDraggableView: NSViewRepresentable {
     nsView.thumbnail = thumbnail
     nsView.dismissDirection = dismissDirection
     nsView.dragDropEnabled = dragDropEnabled
+    nsView.isFileReady = isFileReady
     nsView.twoFingerSwipeToDismissEnabled = twoFingerSwipeToDismissEnabled
     nsView.swipeMode = swipeMode
     nsView.swipeSensitivity = swipeSensitivity
@@ -128,6 +131,7 @@ final class QuickAccessDragMonitorView: NSView, NSDraggingSource {
   var thumbnail: NSImage
   var dismissDirection: CGFloat
   var dragDropEnabled: Bool
+  var isFileReady: Bool
   var twoFingerSwipeToDismissEnabled: Bool
   var swipeMode: QuickAccessTrackpadSwipeMode
   var swipeSensitivity: CGFloat
@@ -153,6 +157,7 @@ final class QuickAccessDragMonitorView: NSView, NSDraggingSource {
     thumbnail: NSImage,
     dismissDirection: CGFloat,
     dragDropEnabled: Bool,
+    isFileReady: Bool,
     twoFingerSwipeToDismissEnabled: Bool,
     swipeMode: QuickAccessTrackpadSwipeMode,
     swipeSensitivity: CGFloat,
@@ -165,6 +170,7 @@ final class QuickAccessDragMonitorView: NSView, NSDraggingSource {
     self.thumbnail = thumbnail
     self.dismissDirection = dismissDirection
     self.dragDropEnabled = dragDropEnabled
+    self.isFileReady = isFileReady
     self.twoFingerSwipeToDismissEnabled = twoFingerSwipeToDismissEnabled
     self.swipeMode = swipeMode
     self.swipeSensitivity = swipeSensitivity
@@ -263,7 +269,10 @@ final class QuickAccessDragMonitorView: NSView, NSDraggingSource {
       gestureIntent = policy.intent(forHorizontalTranslation: translation)
 
       if gestureIntent == .dragToApp {
-        guard dragDropEnabled else { return }
+        guard dragDropEnabled, isFileReady else {
+          resetTracking()
+          return
+        }
         beginFileDrag(with: event)
         return
       }
@@ -414,7 +423,7 @@ final class QuickAccessDragMonitorView: NSView, NSDraggingSource {
   // MARK: - Drag Initiation
 
   private func beginFileDrag(with event: NSEvent) {
-    guard !isDragging else { return }
+    guard !isDragging, isFileReady else { return }
 
     isDragging = true
     sourceAccess = SandboxFileAccessManager.shared.beginAccessingURL(fileURL)

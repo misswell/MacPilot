@@ -84,10 +84,11 @@ nonisolated enum SmartCaptureOutputStyling {
       blur: (16.0 * scale).rounded(),
       color: NSColor.black.withAlphaComponent(0.35).cgColor
     )
-    context.setFillColor(NSColor.black.cgColor)
-    context.fill(contentRect)
-    context.restoreGState()
+    // Let Core Graphics derive the shadow from the image's own alpha
+    // silhouette. Filling the whole content rect first painted an opaque
+    // black rectangle behind rounded or transparent pixels.
     context.draw(image, in: contentRect)
+    context.restoreGState()
     return context.makeImage()
   }
 }

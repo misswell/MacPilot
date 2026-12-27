@@ -23,11 +23,16 @@ enum QuickAccessPinZoomAnimation {
 @MainActor
 final class QuickAccessPinWindowState: ObservableObject {
   let id: UUID
+  let language: AppLanguage
 
   @Published private(set) var url: URL?
   @Published private(set) var image: NSImage?
   @Published private(set) var thumbnail: NSImage?
   @Published private(set) var text: String?
+  /// True when the pixels in `image` are not the bytes at `url`: an in-memory
+  /// pin, an annotated pin, or a file that has gone missing. Drag-out must
+  /// export those pixels and must never fall back to the stale file.
+  @Published private(set) var requiresImageExport = false
   @Published var isLocked = false
   @Published private(set) var isMouseInside = false
   /// Corner shape of the pin's own window.  Published because it is drawn twice:
@@ -61,19 +66,30 @@ final class QuickAccessPinWindowState: ObservableObject {
 
   /// Image pin. `url` supplies the drag-out file name/extension and may be a
   /// reserved temp path that is only written when the user actually drags.
-  init(id: UUID, url: URL?, image: NSImage, thumbnail: NSImage, baseSize: CGSize, maxSize: CGSize) {
+  init(
+    id: UUID,
+    url: URL?,
+    image: NSImage,
+    thumbnail: NSImage,
+    baseSize: CGSize,
+    maxSize: CGSize,
+    language: AppLanguage = .system
+  ) {
     self.id = id
+    self.language = language
     self.url = url
     self.image = image
     self.thumbnail = thumbnail
     self.text = nil
     self.baseSize = baseSize
     self.maxSize = maxSize
+    self.requiresImageExport = url.map { !FileManager.default.fileExists(atPath: $0.path) } ?? true
   }
 
   /// Text pin (clipboard text pasted onto the screen).
-  init(id: UUID, text: String, baseSize: CGSize) {
+  init(id: UUID, text: String, baseSize: CGSize, language: AppLanguage = .system) {
     self.id = id
+    self.language = language
     self.url = nil
     self.image = nil
     self.thumbnail = nil
@@ -126,12 +142,21 @@ final class QuickAccessPinWindowState: ObservableObject {
   func updateImage(_ image: NSImage) {
     self.image = image
     self.thumbnail = image
+    self.requiresImageExport = true
   }
 
-  func update(url: URL, image: NSImage, thumbnail: NSImage, baseSize: CGSize, maxSize: CGSize) -> CGSize {
+  func update(
+    url: URL,
+    image: NSImage,
+    thumbnail: NSImage,
+    baseSize: CGSize,
+    maxSize: CGSize,
+    requiresImageExport: Bool = false
+  ) -> CGSize {
     self.url = url
     self.image = image
     self.thumbnail = thumbnail
+    self.requiresImageExport = requiresImageExport
     return updateSizing(baseSize: baseSize, maxSize: maxSize)
   }
 

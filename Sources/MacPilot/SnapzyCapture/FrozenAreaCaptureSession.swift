@@ -109,14 +109,21 @@ nonisolated final class FrozenAreaCaptureSession {
     snapshots[snapshot.displayID] = snapshot
   }
 
-  /// 刷新截图 support: swaps in freshly captured snapshots for the displays
-  /// they cover, leaving displays that were not recaptured untouched.
-  func replaceSnapshots(_ newSnapshots: [FrozenDisplaySnapshot]) {
-    var updated = snapshots
+  /// 刷新截图 support: swaps the whole frozen session only when the fresh
+  /// capture covers every display the session already owns. A partial result
+  /// would stitch frames from two moments together, so it leaves the old
+  /// snapshots untouched and returns false.
+  @discardableResult
+  func replaceSnapshots(_ newSnapshots: [FrozenDisplaySnapshot]) -> Bool {
+    let requestedDisplayIDs = Set(snapshots.keys)
+    guard !requestedDisplayIDs.isEmpty else { return false }
+    var updated: [CGDirectDisplayID: FrozenDisplaySnapshot] = [:]
     for snapshot in newSnapshots {
       updated[snapshot.displayID] = snapshot
     }
+    guard requestedDisplayIDs.isSubset(of: Set(updated.keys)) else { return false }
     snapshots = updated
+    return true
   }
 
   func backdrop(for displayID: CGDirectDisplayID) -> AreaSelectionBackdrop? {
@@ -134,12 +141,14 @@ nonisolated final class FrozenAreaCaptureSession {
 
   func cropImage(
     for selection: AreaSelectionResult,
-    minimumOutputScaleFactor: CGFloat = 1
+    minimumOutputScaleFactor: CGFloat = 1,
+    language: AppLanguage = .system
   ) throws -> FrozenAreaCropResult {
     try Self.cropImage(
       snapshots: snapshots,
       for: selection,
-      minimumOutputScaleFactor: minimumOutputScaleFactor
+      minimumOutputScaleFactor: minimumOutputScaleFactor,
+      language: language
     )
   }
 
@@ -148,10 +157,11 @@ nonisolated final class FrozenAreaCaptureSession {
   static func cropImage(
     snapshots: [CGDirectDisplayID: FrozenDisplaySnapshot],
     for selection: AreaSelectionResult,
-    minimumOutputScaleFactor: CGFloat = 1
+    minimumOutputScaleFactor: CGFloat = 1,
+    language: AppLanguage = .system
   ) throws -> FrozenAreaCropResult {
     guard let snapshot = snapshots[selection.displayID] else {
-      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureOutsideDisplay", language: .system))
+      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureOutsideDisplay", language: language))
     }
     let scaleFactor = snapshot.pixelScaleFactor
 
@@ -169,7 +179,7 @@ nonisolated final class FrozenAreaCaptureSession {
     )
     let clampedRect = relativeRect.intersection(screenBounds)
     guard !clampedRect.isEmpty else {
-      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureOutsideDisplay", language: .system))
+      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureOutsideDisplay", language: language))
     }
 
     let alignedRect = Self.pixelAlignedRect(
@@ -178,7 +188,7 @@ nonisolated final class FrozenAreaCaptureSession {
       bounds: screenBounds
     )
     guard !alignedRect.isEmpty else {
-      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureOutsideDisplay", language: .system))
+      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureOutsideDisplay", language: language))
     }
 
     let flippedY = snapshot.screenFrame.height - alignedRect.origin.y - alignedRect.height
@@ -197,7 +207,7 @@ nonisolated final class FrozenAreaCaptureSession {
     )
 
     guard let croppedImage = snapshot.image.cropping(to: pixelCropRect), !pixelCropRect.isEmpty else {
-      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureCropFailed", language: .system))
+      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureCropFailed", language: language))
     }
 
     let alignedScreenRect = CGRect(
@@ -224,12 +234,14 @@ nonisolated final class FrozenAreaCaptureSession {
 
   func cropCompositeImage(
     for selection: AreaSelectionResult,
-    minimumOutputScaleFactor: CGFloat = 1
+    minimumOutputScaleFactor: CGFloat = 1,
+    language: AppLanguage = .system
   ) throws -> FrozenAreaCropResult {
     try Self.cropCompositeImage(
       snapshots: snapshots,
       for: selection,
-      minimumOutputScaleFactor: minimumOutputScaleFactor
+      minimumOutputScaleFactor: minimumOutputScaleFactor,
+      language: language
     )
   }
 
@@ -301,22 +313,37 @@ nonisolated final class FrozenAreaCaptureSession {
   static func cropCompositeImage(
     snapshots: [CGDirectDisplayID: FrozenDisplaySnapshot],
     for selection: AreaSelectionResult,
-    minimumOutputScaleFactor: CGFloat = 1
+    minimumOutputScaleFactor: CGFloat = 1,
+    language: AppLanguage = .system
   ) throws -> FrozenAreaCropResult {
     let requestedSelectionRect = selection.rect
     let requestedDisplayIDs = selection.displayIDs.isEmpty ? [selection.displayID] : selection.displayIDs
     // A cross-display capture is all-or-nothing: a missing snapshot used to
     // be skipped, which returned an image with transparent holes.
-    try CaptureCompositeValidator.validateCoverage(
+    let missingDisplayIDs = CaptureCompositeValidator.missingDisplayIDs(
       requested: Set(requestedDisplayIDs),
       captured: Set(snapshots.keys)
     )
+    if !missingDisplayIDs.isEmpty {
+      let template = L10n.localized(
+        "scCompositeMissingDisplays",
+        language: language,
+        chinese: "截图不完整：缺少显示器 {displays}。",
+        english: "Capture incomplete: missing display(s) {displays}."
+      )
+      throw ScreenCaptureError.captureFailed(
+        template.replacingOccurrences(
+          of: "{displays}",
+          with: missingDisplayIDs.sorted().map(String.init).joined(separator: ", ")
+        )
+      )
+    }
     let candidateSnapshots = snapshots.values.filter { snapshot in
       requestedDisplayIDs.contains(snapshot.displayID) && snapshot.screenFrame.intersects(requestedSelectionRect)
     }
 
     guard !candidateSnapshots.isEmpty else {
-      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureOutsideDisplay", language: .system))
+      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureOutsideDisplay", language: language))
     }
 
     let sourceScaleFactor = candidateSnapshots.map(\.pixelScaleFactor).max() ?? 1.0
@@ -330,14 +357,14 @@ nonisolated final class FrozenAreaCaptureSession {
       bounds: captureBounds
     )
     guard !selectionRect.isEmpty else {
-      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureOutsideDisplay", language: .system))
+      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureOutsideDisplay", language: language))
     }
 
     let matchingSnapshots = candidateSnapshots.filter { snapshot in
       snapshot.screenFrame.intersects(selectionRect)
     }
     guard !matchingSnapshots.isEmpty else {
-      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureOutsideDisplay", language: .system))
+      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureOutsideDisplay", language: language))
     }
 
     let outputWidth = max(1, Int((selectionRect.width * outputScaleFactor).rounded()))
@@ -355,7 +382,7 @@ nonisolated final class FrozenAreaCaptureSession {
       space: colorSpace,
       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
     ) else {
-      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureCropFailed", language: .system))
+      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureCropFailed", language: language))
     }
 
     context.clear(CGRect(x: 0, y: 0, width: outputWidth, height: outputHeight))
@@ -382,7 +409,7 @@ nonisolated final class FrozenAreaCaptureSession {
         bounds: screenBounds
       )
       guard !alignedRect.isEmpty else {
-        throw CaptureCompositeError.cropFailed(snapshot.displayID)
+        throw Self.localizedCompositeError(.cropFailed(snapshot.displayID), language: language)
       }
 
       let flippedY = snapshot.screenFrame.height - alignedRect.origin.y - alignedRect.height
@@ -401,7 +428,7 @@ nonisolated final class FrozenAreaCaptureSession {
       )
 
       guard let croppedImage = snapshot.image.cropping(to: pixelCropRect), !pixelCropRect.isEmpty else {
-        throw CaptureCompositeError.cropFailed(snapshot.displayID)
+        throw Self.localizedCompositeError(.cropFailed(snapshot.displayID), language: language)
       }
 
       let alignedScreenRect = CGRect(
@@ -446,12 +473,16 @@ nonisolated final class FrozenAreaCaptureSession {
     }
 
     guard let renderedImage = context.makeImage() else {
-      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureCropFailed", language: .system))
+      throw ScreenCaptureError.captureFailed(AppText.value("scCaptureCropFailed", language: language))
     }
-    try CaptureCompositeValidator.validateOutput(
-      image: renderedImage,
-      expectedSize: CGSize(width: outputWidth, height: outputHeight)
-    )
+    do {
+      try CaptureCompositeValidator.validateOutput(
+        image: renderedImage,
+        expectedSize: CGSize(width: outputWidth, height: outputHeight)
+      )
+    } catch let error as CaptureCompositeError {
+      throw Self.localizedCompositeError(error, language: language)
+    }
 
     return FrozenAreaCropResult(
       image: renderedImage,
@@ -660,5 +691,54 @@ nonisolated final class FrozenAreaCaptureSession {
   private static func colorSpace(from name: CFString?) -> CGColorSpace? {
     guard let name else { return nil }
     return CGColorSpace(name: name)
+  }
+
+  private static func localizedCompositeError(
+    _ error: CaptureCompositeError,
+    language: AppLanguage
+  ) -> ScreenCaptureError {
+    switch error {
+    case .missingSnapshots(let ids):
+      let template = L10n.localized(
+        "scCompositeMissingDisplays",
+        language: language,
+        chinese: "截图不完整：缺少显示器 {displays}。",
+        english: "Capture incomplete: missing display(s) {displays}."
+      )
+      return ScreenCaptureError.captureFailed(
+        template.replacingOccurrences(of: "{displays}", with: ids.map(String.init).joined(separator: ", "))
+      )
+    case .cropFailed(let displayID):
+      let template = L10n.localized(
+        "scCompositeCropFailed",
+        language: language,
+        chinese: "无法从显示器 {display} 获取截图区域。",
+        english: "Couldn’t crop the screenshot from display {display}."
+      )
+      return ScreenCaptureError.captureFailed(
+        template.replacingOccurrences(of: "{display}", with: String(displayID))
+      )
+    case .emptyResult:
+      return ScreenCaptureError.captureFailed(
+        L10n.localized(
+          "scCompositeEmpty",
+          language: language,
+          chinese: "截图为空，未生成图片。",
+          english: "The composed screenshot was empty."
+        )
+      )
+    case .sizeMismatch(let expected, let actual):
+      let template = L10n.localized(
+        "scCompositeSizeMismatch",
+        language: language,
+        chinese: "截图尺寸异常：预期 {expected}，实际 {actual}。",
+        english: "Unexpected screenshot size: expected {expected}, got {actual}."
+      )
+      return ScreenCaptureError.captureFailed(
+        template
+          .replacingOccurrences(of: "{expected}", with: "\(Int(expected.width))×\(Int(expected.height))")
+          .replacingOccurrences(of: "{actual}", with: "\(Int(actual.width))×\(Int(actual.height))")
+      )
+    }
   }
 }

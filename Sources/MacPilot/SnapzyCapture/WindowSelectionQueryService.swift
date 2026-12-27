@@ -69,14 +69,16 @@ enum WindowSelectionQueryService {
     prefetchedContentTask: ShareableContentPrefetchTask?,
     excludedWindowIDs: Set<CGWindowID>
   ) async -> WindowSelectionLoadOutcome {
+    if Task.isCancelled { return .failed }
     do {
       let content = try await loadShareableContent(prefetchedContentTask: prefetchedContentTask).value
+      if Task.isCancelled { return .failed }
       let shareableWindowsByID = Dictionary(
         uniqueKeysWithValues: content.windows.filter { $0.isOnScreen }.map { ($0.windowID, $0) }
       )
       let ownBundleIdentifier = Bundle.main.bundleIdentifier
 
-      let rawWindowInfoList = await Task.detached {
+      let rawWindowInfoTask = Task.detached { () -> [RawWindowInfo] in
         guard
           let rawWindowInfo = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
@@ -87,6 +89,7 @@ enum WindowSelectionQueryService {
         }
 
         return rawWindowInfo.compactMap { windowInfo -> RawWindowInfo? in
+          if Task.isCancelled { return nil }
           guard let number = windowInfo[kCGWindowNumber as String] as? NSNumber else { return nil }
           let windowID = CGWindowID(number.uint32Value)
 
@@ -112,12 +115,19 @@ enum WindowSelectionQueryService {
             title: title
           )
         }
-      }.value
+      }
+      let rawWindowInfoList = await withTaskCancellationHandler {
+        await rawWindowInfoTask.value
+      } onCancel: {
+        rawWindowInfoTask.cancel()
+      }
+      if Task.isCancelled { return .failed }
 
       var seenWindowIDs = Set<CGWindowID>()
       var orderedCandidates: [WindowSelectionCandidate] = []
 
       for info in rawWindowInfoList {
+        if Task.isCancelled { return .failed }
         let windowID = info.windowID
         guard seenWindowIDs.insert(windowID).inserted else { continue }
         // Only this session's own panels are removed. MacPilot's regular windows stay
@@ -178,12 +188,28 @@ enum WindowSelectionQueryService {
 
       return .ready(WindowSelectionSnapshot(orderedCandidates: orderedCandidates))
     } catch {
+      if error is CancellationError || Task.isCancelled { return .failed }
       DiagnosticLogger.shared.logError(
         .capture,
         error,
         "Failed to prepare application mode window candidates"
       )
       return .failed
+    }
+  }
+
+  /// Cancellable handle for the controller: cancelling the selection session
+  /// cancels this task so a slow or retrying window query stops immediately.
+  static func snapshotTask(
+    prefetchedContentTask: ShareableContentPrefetchTask?,
+    excludedWindowIDs: Set<CGWindowID>
+  ) -> Task<WindowSelectionLoadOutcome, Never> {
+    Task { @MainActor in
+      if Task.isCancelled { return .failed }
+      return await prepareSnapshot(
+        prefetchedContentTask: prefetchedContentTask,
+        excludedWindowIDs: excludedWindowIDs
+      )
     }
   }
 
@@ -280,13 +306,16 @@ enum WindowSelectionQueryService {
   ) async -> SCWindow? {
     do {
       let content = try await loadShareableContent(prefetchedContentTask: prefetchedContentTask).value
+      if Task.isCancelled { return nil }
       if let prefetchedMatch = content.windows.first(where: { $0.windowID == windowID && $0.isOnScreen }) {
         return prefetchedMatch
       }
 
-      let refreshedContent = try await loadFreshShareableContent()
+      let refreshedContent = try await ShareableContentLoader.load(prefetchedContentTask: nil)
+      if Task.isCancelled { return nil }
       return refreshedContent.value.windows.first { $0.windowID == windowID && $0.isOnScreen }
     } catch {
+      if error is CancellationError || Task.isCancelled { return nil }
       DiagnosticLogger.shared.logError(
         .capture,
         error,
@@ -302,9 +331,13 @@ enum WindowSelectionQueryService {
     let infosByID = Dictionary(uniqueKeysWithValues: rawWindowInfoList().map { ($0.windowID, $0) })
     return Set(targets.compactMap { target in
       guard let info = infosByID[target.windowID] else { return nil }
-      guard info.alpha > 0, info.quartzBounds?.isEmpty == false else { return nil }
-      if let expectedOwnerPID = target.ownerPID, let actualOwnerPID = info.ownerPID,
-         expectedOwnerPID != actualOwnerPID {
+      guard info.quartzBounds?.isEmpty == false,
+            WindowCaptureSelectionPolicy.matchesTargetWindow(
+              ownerPID: info.ownerPID,
+              isOnScreen: info.alpha > 0,
+              expectedOwnerPID: target.ownerPID
+            )
+      else {
         return nil
       }
       return target.windowID
@@ -314,20 +347,7 @@ enum WindowSelectionQueryService {
   private static func loadShareableContent(
     prefetchedContentTask: ShareableContentPrefetchTask?
   ) async throws -> ShareableContentBox {
-    if let prefetchedContentTask {
-      let box = try await prefetchedContentTask.task.value
-      return box
-    }
-    return try await loadFreshShareableContent()
-  }
-
-  /// Queries ScreenCaptureKit outside the main actor and boxes its
-  /// Objective-C reference result before it crosses back to the UI actor.
-  /// Xcode 16.4 correctly diagnoses a raw SCShareableContent return as a
-  /// non-Sendable actor hop, while the immutable box is the intentional
-  /// boundary used by the migrated Snapzy capture flow.
-  private nonisolated static func loadFreshShareableContent() async throws -> ShareableContentBox {
-    ShareableContentBox(value: try await SCShareableContent.current)
+    try await ShareableContentLoader.load(prefetchedContentTask: prefetchedContentTask)
   }
 
   private static func displayID(for frame: CGRect) -> CGDirectDisplayID? {

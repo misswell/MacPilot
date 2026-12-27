@@ -10,6 +10,7 @@
 | 更新替换成功但首次启动时签名验证中断，退出后未重启 | `FinderSyncRegistrationTests` 的 relaunch 用例、`UpdaterLaunchPlanTests`、`VersionSwitchRecoveryTests`。实机从旧版升级，核实安装路径只有一个新进程、扩展仍启用，启动失败时能回滚。 |
 | 剪贴板短文字右侧空白不展开、面板底角有黑边 | `ClipboardPreviewTests`、`ClipboardPanelPlacementTests`。隔离桌面验证单字行的图标、空白、按钮悬停 0.7 秒展开，行内移动不重计时，移入右栏可复制截图文字，切换图片不串行显示，展开与收起时四角均无直角黑边。 |
 | 截图能粘贴但剪贴板历史没有图片 | `ScreenCaptureClipboardRegressionTests`。隔离桌面验证截图复制后立即呼出面板、连续复制两张、从历史重贴第一张及关闭剪贴板后截图。 |
+| 手动截图被定时清理、标注输出失败后找不回、选区复制了错误版本 | 按 [截图三阶段回归清单](engineering/acceptance/screenshot-workflow-2026-12-27.md) 检查保留期、同名写入、跨屏刷新、编辑重试、贴图遮挡与上传取消。系统权限、输入法、异倍率双屏和真实拖出需在隔离桌面复核。 |
 | 剪贴板去格式粘贴仍带文件或富文本 | `ClipboardCaptureTests`、`ClipboardLocalizationTests`、`ClipboardPreviewTests`。默认复制时，点行尾按钮只粘贴一次正文或图片 OCR 文字，点原行仍复制原格式。隔离桌面验证斜穿多行到右栏仍可复制原图文字。 |
 | 重启 Mac 后权限开关开启但滚轮/窗口切换失效、菜单设置打不开 | `AppLifecycleTests` 验证首次模型构造在 AppKit 启动完成后，`WindowSwitcherFirstPressTests.aRealHostWithAnInitiallyMissingGrantStillChecksForRecovery` 验证生产恢复路径不被 AX=false 禁用，`MainWindowOpenerTests` 验证 creator 晚到消费 pending；真正重启登录验收另列，读取 Release 的 AppStartup/MainWindow 日志。 |
 | `CGDisplayCreateUUIDFromDisplayID` 在当前 macOS 不导出，导致手机点击黑屏获取显示 UUID 失败并提前退出 | `DisplayBlankRecoveryTests.onlineDisplaysHaveRecoverableIdentities`（只读在线显示身份检查）、`sessionBoundFallbackRequiresWindowServerAndDisplayIdentity`、`sessionBoundRecoveryRejectsAnotherWindowServerOrDisplay`；验证 native identity 优先，fallback identity 绑定当前 WindowServer 会话并在恢复时重新核对。真实黑屏/恢复须另行授权及安全环境。 |

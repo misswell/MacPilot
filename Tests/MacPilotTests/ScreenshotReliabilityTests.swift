@@ -116,6 +116,76 @@ struct PostCaptureRoutingTests {
         #expect(!actions.saveToDisk)
     }
 
+    @Test func allAutomaticActionsOffStillKeepsAQuickAccessResult() {
+        let off = PostCaptureActionSet(
+            saveToDisk: false,
+            copyToClipboard: false,
+            showQuickAccess: false,
+            pinToScreen: false,
+            openAnnotation: false
+        )
+        let actions = PostCaptureActionSet.actions(
+            intent: .automatic,
+            mode: .area,
+            global: off,
+            perMode: [:]
+        )
+        #expect(actions.showQuickAccess)
+        #expect(!actions.saveToDisk)
+        #expect(!actions.copyToClipboard)
+        #expect(!actions.pinToScreen)
+        #expect(!actions.openAnnotation)
+        #expect(actions.needsFileArtifact)
+    }
+
+    @Test func singleAutomaticActionStaysSingleAcrossEveryMode() {
+        let singleActions = [
+            PostCaptureActionSet(saveToDisk: true, copyToClipboard: false, showQuickAccess: false, pinToScreen: false),
+            PostCaptureActionSet(saveToDisk: false, copyToClipboard: true, showQuickAccess: false, pinToScreen: false),
+            PostCaptureActionSet(saveToDisk: false, copyToClipboard: false, showQuickAccess: true, pinToScreen: false),
+            PostCaptureActionSet(saveToDisk: false, copyToClipboard: false, showQuickAccess: false, pinToScreen: true),
+            PostCaptureActionSet(saveToDisk: false, copyToClipboard: false, showQuickAccess: false, pinToScreen: false, openAnnotation: true),
+        ]
+        for mode in CaptureMode.allCases {
+            for action in singleActions {
+                let resolved = PostCaptureActionSet.actions(
+                    intent: .automatic,
+                    mode: mode,
+                    global: action,
+                    perMode: [:]
+                )
+                #expect(resolved == action)
+            }
+        }
+    }
+
+    @Test func explicitIntentsNeverBroadenIntoOtherActions() {
+        let all = PostCaptureActionSet(
+            saveToDisk: true,
+            copyToClipboard: true,
+            showQuickAccess: true,
+            pinToScreen: true,
+            openAnnotation: true
+        )
+        let save = PostCaptureActionSet.actions(
+            intent: .explicitSave, mode: .area, global: all, perMode: [:]
+        )
+        let annotatedSave = PostCaptureActionSet.actions(
+            intent: .annotatedSave, mode: .area, global: all, perMode: [:]
+        )
+        let copy = PostCaptureActionSet.actions(
+            intent: .explicitCopy, mode: .area, global: all, perMode: [:]
+        )
+        let pin = PostCaptureActionSet.actions(
+            intent: .explicitPin, mode: .area, global: all, perMode: [:]
+        )
+
+        #expect(save == PostCaptureActionSet(saveToDisk: true, copyToClipboard: false, showQuickAccess: false, pinToScreen: false))
+        #expect(annotatedSave == save)
+        #expect(copy == PostCaptureActionSet(saveToDisk: false, copyToClipboard: true, showQuickAccess: false, pinToScreen: false))
+        #expect(pin == PostCaptureActionSet(saveToDisk: false, copyToClipboard: false, showQuickAccess: false, pinToScreen: true))
+    }
+
     @Test func missingPerModeConfigurationDecodesToLegacyBehaviour() throws {
         let configuration = try JSONDecoder().decode(
             PostCaptureConfiguration.self,
@@ -517,6 +587,95 @@ struct CaptureArtifactStoreTests {
         #expect(artifact.isTemporary)
         #expect(store.fileExists(at: reserved))
     }
+
+    @Test func concurrentWritesWithTheSameBaseNameAllCommitDistinctFiles() throws {
+        let directory = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writerCount = 12
+        let barrier = ConcurrentWriteBarrier(participantCount: writerCount)
+        let store = CaptureArtifactStore(
+            encoder: { _, url, _, _ in
+                barrier.arriveAndWait()
+                return (try? Data("image".utf8).write(to: url)) != nil
+            },
+            validator: acceptsAnySize
+        )
+        let results = ConcurrentResultBox<CaptureArtifact>()
+        let group = DispatchGroup()
+        let queue = DispatchQueue(
+            label: "CaptureArtifactStoreTests.concurrent",
+            attributes: .concurrent
+        )
+
+        for _ in 0..<writerCount {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                do {
+                    let artifact = try store.write(.init(
+                        captureID: UUID(),
+                        image: SendableScreenCaptureImage(value: makeTestImage()),
+                        directory: directory,
+                        baseName: "capture",
+                        format: .png,
+                        quality: 1,
+                        isTemporary: true
+                    ))
+                    results.append(.success(artifact))
+                } catch {
+                    results.append(.failure(error))
+                }
+            }
+        }
+        group.wait()
+
+        let artifacts = try results.values.map { try $0.get() }
+        #expect(artifacts.count == writerCount)
+        #expect(Set(artifacts.map(\.url)).count == writerCount)
+        for artifact in artifacts {
+            #expect(FileManager.default.fileExists(atPath: artifact.url.path))
+        }
+        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        #expect(remaining.count == writerCount)
+        #expect(!remaining.contains { $0.contains(".staging.") })
+    }
+
+    @Test func truncatedImageFailsFullDecodeValidation() throws {
+        let directory = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = makeTestImage(width: 32, height: 32)
+        let store = CaptureArtifactStore()
+        for format in ScreenCaptureImageFormat.allCases {
+            let artifact = try store.write(.init(
+                captureID: UUID(),
+                image: SendableScreenCaptureImage(value: image),
+                directory: directory,
+                baseName: "valid-\(format.rawValue)",
+                format: format,
+                quality: 0.8,
+                isTemporary: true
+            ))
+            #expect(artifact.state == .ready)
+            let validURL = artifact.url
+            let validData = try Data(contentsOf: validURL)
+            #expect(validData.count > 32)
+            let truncatedURL = directory.appendingPathComponent(
+                "truncated-\(format.rawValue).\(format.fileExtension)"
+            )
+            try Data(validData.dropLast(24)).write(to: truncatedURL)
+
+            #expect(CaptureArtifactStore.imageIODecoderValidator(validURL, 32, 32))
+            #expect(!CaptureArtifactStore.imageIODecoderValidator(truncatedURL, 32, 32))
+            if format == .png {
+                // Keep the pixel stream and chunk sizes intact but corrupt the IEND CRC.
+                var invalidChecksum = validData
+                invalidChecksum[invalidChecksum.count - 1] ^= 1
+                let corruptURL = directory.appendingPathComponent("bad-checksum.png")
+                try invalidChecksum.write(to: corruptURL)
+                #expect(!CaptureArtifactStore.imageIODecoderValidator(corruptURL, 32, 32))
+            }
+        }
+    }
 }
 
 @MainActor
@@ -635,6 +794,180 @@ struct CaptureChromeWindowRegistryTests {
         registry.register(offscreen, reason: "offscreen")
         #expect(registry.excludedWindowIDs().isEmpty)
         withExtendedLifetime(offscreen) {}
+    }
+
+    @Test func fullscreenExclusionContainsOnlyRegisteredChromeWindowIDs() {
+        let available: [CGWindowID] = [10, 20, 30]
+        let registered: Set<CGWindowID> = [20, 99]
+        #expect(
+            ScreenCaptureChromeExclusion.excludedWindowIDs(
+                available: available,
+                registered: registered
+            ) == [20]
+        )
+    }
+}
+
+struct ScreenCaptureStorageReliabilityTests {
+    @Test func folderOccupancyAndManagedScreenshotCountAreSeparate() throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let day = root.appendingPathComponent("2026-01-01", isDirectory: true)
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 100).write(
+            to: day.appendingPathComponent("MacPilot_2026-01-01_12-00-00.png")
+        )
+        try Data(repeating: 2, count: 40).write(
+            to: day.appendingPathComponent("user.png")
+        )
+        try Data(repeating: 3, count: 7).write(
+            to: root.appendingPathComponent("notes.txt")
+        )
+
+        let statistics = ScreenCaptureStorage.statistics(at: root)
+        #expect(statistics.bytes == 147)
+        #expect(statistics.count == 1)
+    }
+
+    @Test func cleanupReportsDeletedURLsForHistoryAndCardSync() async throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let calendar = Calendar.current
+        let now = calendar.startOfDay(for: Date()).addingTimeInterval(12 * 60 * 60)
+        let oldDate = try #require(calendar.date(byAdding: .day, value: -10, to: now))
+        let configuration = ScreenCaptureSaveConfiguration(
+            outputFolder: root.path,
+            imageFormat: .png,
+            quality: 1
+        )
+        let saved = try ScreenCaptureStorage.save(
+            image: SendableScreenCaptureImage(value: makeTestImage()),
+            displayIndex: nil,
+            date: oldDate,
+            configuration: configuration,
+            retention: .scheduled
+        )
+        let savedCanonicalURL = saved.url.standardizedFileURL
+            .resolvingSymlinksInPath().standardizedFileURL
+
+        let deleted = await ScreenCaptureStorage.cleanup(
+            folder: root.path,
+            maximumAgeInDays: 5,
+            now: now
+        )
+        let deletedCanonicalURLs = deleted.deletedURLs.map {
+            $0.standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL
+        }
+        #expect(deletedCanonicalURLs == [savedCanonicalURL])
+        #expect(!FileManager.default.fileExists(atPath: saved.url.path))
+    }
+
+    @Test func sameLogicalResolutionUsesDisplayIdentityAndPointPixelScale() {
+        let oneX = CaptureScreenInfo(
+            displayID: 2,
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            backingScaleFactor: 1,
+            pixelWidth: 1440,
+            pixelHeight: 900
+        )
+        let twoX = CaptureScreenInfo(
+            displayID: 1,
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            backingScaleFactor: 2,
+            pixelWidth: 2880,
+            pixelHeight: 1800
+        )
+
+        #expect(
+            ScreenCaptureDisplayPixelSizer.pixelSize(
+                forDisplayID: 1,
+                screens: [oneX, twoX]
+            ) == CGSize(width: 2880, height: 1800)
+        )
+        #expect(
+            ScreenCaptureDisplayPixelSizer.pixelSize(
+                forDisplayID: 2,
+                screens: [twoX, oneX]
+            ) == CGSize(width: 1440, height: 900)
+        )
+        #expect(
+            ScreenCaptureDisplayPixelSizer.pixelSize(
+                forDisplayID: 1,
+                screens: [oneX, twoX],
+                pointPixelScale: 1.5
+            ) == CGSize(width: 2160, height: 1350)
+        )
+        #expect(
+            ScreenCaptureDisplayPixelSizer.pixelSize(
+                forDisplayID: 99,
+                screens: [oneX, twoX]
+            ) == nil
+        )
+    }
+
+    @Test func pipelineReportsMissingDisplaysAndSavesOffTheMainThread() async throws {
+        let batch = try await ScreenCaptureImageCapturePipeline.captureAndSave(
+            displayIndices: 0..<3,
+            multiDisplay: true,
+            capture: { index in index == 1 ? nil : index },
+            save: { image, displayIndex in
+                PipelineSaveRecord(
+                    image: image,
+                    displayIndex: displayIndex,
+                    ranOnMainThread: Thread.isMainThread
+                )
+            }
+        )
+
+        #expect(batch.savedImages.map(\.image) == [0, 2])
+        #expect(batch.savedImages.map(\.displayIndex) == [0, 2])
+        #expect(batch.missingDisplayIndices == [1])
+        #expect(batch.savedImages.allSatisfy { !$0.ranOnMainThread })
+    }
+}
+
+private struct PipelineSaveRecord: Sendable {
+    let image: Int
+    let displayIndex: Int?
+    let ranOnMainThread: Bool
+}
+
+private final class ConcurrentWriteBarrier: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let participantCount: Int
+    private var arrived = 0
+
+    init(participantCount: Int) {
+        self.participantCount = participantCount
+    }
+
+    func arriveAndWait() {
+        condition.lock()
+        defer { condition.unlock() }
+        arrived += 1
+        if arrived >= participantCount {
+            condition.broadcast()
+            return
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while arrived < participantCount && condition.wait(until: deadline) {}
+    }
+}
+
+private final class ConcurrentResultBox<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Result<Value, any Error>] = []
+
+    func append(_ result: Result<Value, any Error>) {
+        lock.lock()
+        storage.append(result)
+        lock.unlock()
+    }
+
+    var values: [Result<Value, any Error>] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
     }
 }
 

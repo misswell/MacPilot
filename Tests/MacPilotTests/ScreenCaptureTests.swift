@@ -68,6 +68,619 @@ struct ScreenCaptureTests {
         #expect(FileManager.default.fileExists(atPath: alias.path))
     }
 
+    @Test @MainActor func retentionOnlyDeletesScheduledCapturesAndPreservesManualEditedAndExternalFiles() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "ScreenCaptureRetention-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let calendar = Calendar.current
+        let now = calendar.startOfDay(for: Date()).addingTimeInterval(12 * 60 * 60)
+        let oldDate = try #require(calendar.date(byAdding: .day, value: -10, to: now))
+        let boundaryDate = try #require(calendar.date(byAdding: .day, value: -5, to: now))
+        let configuration = ScreenCaptureSaveConfiguration(
+            outputFolder: root.path,
+            imageFormat: .png,
+            quality: 1
+        )
+        let image = SendableScreenCaptureImage(
+            value: try #require(makeTestImage(width: 8, height: 8, color: .red))
+        )
+
+        let manual = try ScreenCaptureStorage.save(
+            image: image,
+            displayIndex: nil,
+            date: oldDate,
+            configuration: configuration,
+            retention: .preserve
+        )
+        let scheduled = try ScreenCaptureStorage.save(
+            image: image,
+            displayIndex: nil,
+            date: oldDate,
+            configuration: configuration,
+            retention: .scheduled
+        )
+        let edited = try ScreenCaptureStorage.save(
+            image: image,
+            displayIndex: nil,
+            date: oldDate,
+            configuration: configuration,
+            retention: .scheduled
+        )
+        _ = try ScreenCaptureStorage.replace(
+            image: image,
+            at: edited.url,
+            configuration: configuration
+        )
+        let boundary = try ScreenCaptureStorage.save(
+            image: image,
+            displayIndex: nil,
+            date: boundaryDate,
+            configuration: configuration,
+            retention: .scheduled
+        )
+        let scheduledCanonicalURL = scheduled.url.standardizedFileURL
+            .resolvingSymlinksInPath().standardizedFileURL
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        let oldDay = root.appendingPathComponent(formatter.string(from: oldDate), isDirectory: true)
+        try FileManager.default.createDirectory(at: oldDay, withIntermediateDirectories: true)
+        let external = oldDay.appendingPathComponent("MacPilot_external.png")
+        try Data([1, 2, 3]).write(to: external)
+
+        let deleted = await ScreenCaptureStorage.cleanup(
+            folder: root.path,
+            maximumAgeInDays: 5,
+            now: now
+        )
+
+        #expect(!FileManager.default.fileExists(atPath: scheduled.url.path))
+        #expect(FileManager.default.fileExists(atPath: manual.url.path))
+        #expect(FileManager.default.fileExists(atPath: edited.url.path))
+        #expect(FileManager.default.fileExists(atPath: boundary.url.path))
+        #expect(FileManager.default.fileExists(atPath: external.path))
+        let deletedCanonicalURLs = deleted.deletedURLs.map {
+            $0.standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL
+        }
+        #expect(deletedCanonicalURLs == [scheduledCanonicalURL])
+    }
+
+    @Test @MainActor func legacyScheduledOwnershipMarkerIsNeverDeletedAndClearRemovesBothMarkers() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "ScreenCaptureLegacyOwnership-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+        let day = root.appendingPathComponent("2020-01-01", isDirectory: true)
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+
+        let legacyKey = "com.misswell.macpilot.scheduled-capture"
+        let legacy = day.appendingPathComponent("MacPilot_legacy.png")
+        try Data([1, 2]).write(to: legacy)
+        let legacyMarker = Data("legacy-owner".utf8)
+        legacyMarker.withUnsafeBytes {
+            _ = setxattr(legacy.path, legacyKey, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+        }
+
+        let owned = day.appendingPathComponent("MacPilot_owned.png")
+        try Data([3, 4]).write(to: owned)
+        ScheduledCaptureOwnership.mark(owned)
+
+        let cleared = day.appendingPathComponent("MacPilot_cleared.png")
+        try Data([5, 6]).write(to: cleared)
+        ScheduledCaptureOwnership.mark(cleared)
+        legacyMarker.withUnsafeBytes {
+            _ = setxattr(cleared.path, legacyKey, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+        }
+        ScheduledCaptureOwnership.clear(at: cleared)
+        #expect(!ScheduledCaptureOwnership.matches(cleared))
+        let legacyValueLength = legacyKey.withCString { name in
+            getxattr(cleared.path, name, nil, 0, 0, XATTR_NOFOLLOW)
+        }
+        #expect(legacyValueLength < 0)
+
+        let model = ScreenCaptureModel()
+        model.testUpdateSettings { $0.outputFolder = root.path }
+        await model.cleanupOldScreenshots()
+
+        #expect(FileManager.default.fileExists(atPath: legacy.path))
+        #expect(!FileManager.default.fileExists(atPath: owned.path))
+        #expect(FileManager.default.fileExists(atPath: cleared.path))
+    }
+
+    @Test @MainActor func cleanupMatchesHistoryAcrossPrivateVarAliases() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "ScreenCaptureCanonicalCleanup-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let defaults = UserDefaults.standard
+        let historyKey = "MacPilot.smartCapture.history.v1"
+        let previousHistory = defaults.object(forKey: historyKey)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            if let previousHistory {
+                defaults.set(previousHistory, forKey: historyKey)
+            } else {
+                defaults.removeObject(forKey: historyKey)
+            }
+        }
+        let calendar = Calendar.current
+        let now = calendar.startOfDay(for: Date()).addingTimeInterval(12 * 60 * 60)
+        let oldDate = try #require(calendar.date(byAdding: .day, value: -10, to: now))
+        let configuration = ScreenCaptureSaveConfiguration(
+            outputFolder: root.path,
+            imageFormat: .png,
+            quality: 1
+        )
+        let saved = try ScreenCaptureStorage.save(
+            image: SendableScreenCaptureImage(
+                value: try #require(makeTestImage(width: 12, height: 8, color: .green))
+            ),
+            displayIndex: nil,
+            date: oldDate,
+            configuration: configuration,
+            retention: .scheduled
+        )
+        SmartCaptureHistoryStore.save([
+            SmartCaptureHistoryItem(
+                url: saved.url,
+                date: oldDate,
+                width: 12,
+                height: 8,
+                byteCount: saved.size
+            )
+        ])
+
+        let model = ScreenCaptureModel()
+        defer { model.shutdown() }
+        model.testUpdateSettings {
+            $0.outputFolder = root.path
+            $0.maxRetentionDays = 5
+            $0.smartCaptureEnabled = false
+        }
+        model.activateFromConfiguration()
+        await model.cleanupOldScreenshots()
+
+        #expect(model.captureHistory.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: saved.url.path))
+    }
+
+    @Test @MainActor func reEnablingCaptureDoesNotRepeatOrphanTempCleanup() {
+        let model = ScreenCaptureModel()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "ScreenCaptureHousekeeping-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.testUpdateSettings { $0.smartCaptureEnabled = false }
+        model.testDefaultOutputFolderURL = { folder }
+        var cleanupCount = 0
+        model.testCleanupOrphanedTempCaptures = { cleanupCount += 1 }
+
+        model.activateFromConfiguration()
+        model.setEnabled(true)
+        model.setEnabled(false)
+        model.setEnabled(true)
+        model.setScreenshotEnabled(false)
+        model.setScreenshotEnabled(true)
+
+        #expect(cleanupCount == 1)
+        model.shutdown()
+    }
+
+    @Test func failedPermanentSaveKeepsRetryableTemporaryFile() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "ScreenCaptureFallback-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let blocker = root.appendingPathComponent("not-a-directory")
+        try Data([1]).write(to: blocker)
+        let fallbackURL = root.appendingPathComponent("fallback.png")
+        let image = SendableScreenCaptureImage(
+            value: try #require(makeTestImage(width: 10, height: 10, color: .blue))
+        )
+        let configuration = ScreenCaptureSaveConfiguration(
+            outputFolder: blocker.path,
+            imageFormat: .png,
+            quality: 1
+        )
+
+        let result = ScreenCaptureModel.persistCapture(
+            image: image,
+            configuration: configuration,
+            temporaryURL: fallbackURL,
+            fallbackURL: fallbackURL,
+            displayIndex: nil,
+            retention: .preserve
+        )
+        let outcome = try result.get()
+        #expect(outcome.isTemporary)
+        #expect(outcome.warning != nil)
+        #expect(outcome.url == fallbackURL)
+        #expect(FileManager.default.fileExists(atPath: fallbackURL.path))
+        #expect(!outcome.satisfiesDestination(for: .annotatedSave))
+        #expect(!outcome.satisfiesDestination(for: .explicitSave))
+        #expect(outcome.satisfiesDestination(for: .explicitCopy))
+        #expect(outcome.satisfiesDestination(for: .automatic))
+    }
+
+    @Test @MainActor func openAnnotationWithoutQuickAccessKeepsResultAndPresentsEditor() async throws {
+        let model = ScreenCaptureModel()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "ScreenCaptureAnnotation-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.testDefaultOutputFolderURL = { folder }
+        model.testUpdateSettings { settings in
+            settings.saveAfterCapture = false
+            settings.copyAfterCapture = false
+            settings.showQuickAccess = false
+            settings.pinAfterCapture = false
+            settings.postCaptureConfiguration.perModeActions[CaptureMode.area.rawValue] = PostCaptureActionSet(
+                saveToDisk: false,
+                copyToClipboard: false,
+                showQuickAccess: false,
+                pinToScreen: false,
+                openAnnotation: true
+            )
+        }
+        var presentedURL: URL?
+        model.testAnnotationPresenter = { _, url in
+            presentedURL = url
+            return true
+        }
+        var delivered: Bool?
+        model.handleCapturedImage(
+            try #require(makeTestImage(width: 10, height: 8, color: .green)),
+            request: CaptureRequest(mode: .area, trigger: .shortcut, intent: .automatic),
+            completion: { delivered = $0 }
+        )
+        await waitUntil { delivered != nil && presentedURL != nil }
+        defer {
+            if let presentedURL { try? FileManager.default.removeItem(at: presentedURL) }
+        }
+
+        #expect(delivered == true)
+        #expect(presentedURL.map { FileManager.default.fileExists(atPath: $0.path) } == true)
+    }
+
+    @Test @MainActor func clipboardChangedDuringEncodingKeepsNewTextAndOffersImageRecovery() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = ScreenCaptureModel()
+        model.clipboardPasteboard = board
+        model.testUpdateSettings { settings in
+            settings.postCaptureConfiguration.perModeActions[CaptureMode.area.rawValue] = PostCaptureActionSet(
+                saveToDisk: false, copyToClipboard: true, showQuickAccess: false,
+                pinToScreen: false, openAnnotation: false
+            )
+        }
+        let manager = QuickAccessManager.shared
+        let originalIDs = Set(manager.items.map(\.id))
+        var delivered: Bool?
+        model.handleCapturedImage(
+            try #require(makeTestImage(width: 8, height: 8, color: .orange)),
+            request: CaptureRequest(mode: .area, trigger: .shortcut, intent: .automatic),
+            completion: { delivered = $0 }
+        )
+        #expect(SmartCaptureClipboard.copyText("a later copy", to: board))
+        await waitUntil { delivered != nil }
+        #expect(delivered == false)
+        #expect(board.string(forType: .string) == "a later copy")
+        let recovered = try #require(manager.items.first { !originalIDs.contains($0.id) })
+        defer { manager.removeItem(id: recovered.id) }
+        #expect(FileManager.default.fileExists(atPath: recovered.url.path))
+    }
+
+    @Test @MainActor func clipboardFailureDoesNotSuppressOpenAnnotation() async throws {
+        let model = ScreenCaptureModel()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "ScreenCaptureAnnotationCopyFailure-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        model.clipboardPasteboard = pasteboard
+        model.testFailClipboardWrite = true
+        model.testDefaultOutputFolderURL = { folder }
+        model.testUpdateSettings { settings in
+            settings.saveAfterCapture = false
+            settings.copyAfterCapture = false
+            settings.showQuickAccess = false
+            settings.pinAfterCapture = false
+            settings.postCaptureConfiguration.perModeActions[CaptureMode.area.rawValue] = PostCaptureActionSet(
+                saveToDisk: false,
+                copyToClipboard: true,
+                showQuickAccess: false,
+                pinToScreen: false,
+                openAnnotation: true
+            )
+        }
+        var presentedURL: URL?
+        model.testAnnotationPresenter = { _, url in
+            presentedURL = url
+            return true
+        }
+        var delivered: Bool?
+        model.handleCapturedImage(
+            try #require(makeTestImage(width: 10, height: 8, color: .orange)),
+            request: CaptureRequest(mode: .area, trigger: .shortcut, intent: .automatic),
+            completion: { delivered = $0 }
+        )
+        await waitUntil { delivered != nil && presentedURL != nil }
+        defer {
+            if let presentedURL { try? FileManager.default.removeItem(at: presentedURL) }
+        }
+
+        #expect(delivered == false)
+        #expect(presentedURL != nil)
+        #expect(model.errorMessage == AppText.value("qaClipboardFailed", language: model.language))
+    }
+
+    @Test @MainActor func shortcutToggleKeepsControllerAndMediaEditorLoadsOnDemand() {
+        let model = ScreenCaptureModel()
+        defer { model.shutdown() }
+        let controller = SmartScreenshotController(
+            language: { .simplifiedChinese },
+            onCapture: { _, _, _ in },
+            onError: { _ in },
+            screenCaptureAccessProvider: { true }
+        )
+        model.testInstallSmartCaptureController(controller)
+
+        model.setSmartCaptureEnabled(false)
+        #expect(model.testSmartCaptureController === controller)
+
+        model.setScreenshotEnabled(false)
+        #expect(model.testSmartCaptureController == nil)
+
+        let onDemand = ScreenCaptureModel()
+        defer { onDemand.shutdown() }
+        onDemand.testUpdateSettings {
+            $0.screenshotEnabled = true
+            $0.smartCaptureEnabled = false
+        }
+        let mediaURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ScreenCaptureEditor-\(UUID().uuidString).mov")
+        var openedURL: URL?
+        onDemand.testOpenMediaEditor = { openedURL = $0 }
+        onDemand.editHistoryItem(SmartCaptureHistoryItem(
+            url: mediaURL,
+            width: 640,
+            height: 360,
+            byteCount: 1,
+            kind: .video
+        ))
+        #expect(openedURL == mediaURL)
+    }
+
+    @Test @MainActor func repeatCaptureReportsPermissionBeforeMissingArea() {
+        let model = ScreenCaptureModel()
+        let defaults = UserDefaults.standard
+        let key = "MacPilot.smartCapture.lastArea"
+        let previous = defaults.object(forKey: key)
+        defer {
+            if let previous {
+                defaults.set(previous, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+        }
+        defaults.removeObject(forKey: key)
+
+        model.testScreenPermission = { false }
+        model.repeatSmartCapture()
+        #expect(model.isPermissionError)
+        #expect(model.errorMessage == ScreenCaptureError.permissionRequired.errorDescription)
+
+        model.testScreenPermission = { true }
+        model.repeatSmartCapture()
+        #expect(!model.isPermissionError)
+        #expect(model.errorMessage == AppText.value("scNoLastArea", language: model.language))
+    }
+
+    @Test @MainActor func ocrTextDeliveryRejectsStalePasteboardGeneration() {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        #expect(ScreenCaptureModel.deliverOCRText(
+            "older OCR",
+            expectedChangeCount: pasteboard.changeCount,
+            to: pasteboard
+        ))
+        let generation = pasteboard.changeCount
+        #expect(ScreenCaptureModel.deliverOCRText(
+            "newer selection",
+            expectedChangeCount: generation,
+            to: pasteboard
+        ))
+        #expect(!ScreenCaptureModel.deliverOCRText(
+            "stale OCR",
+            expectedChangeCount: generation,
+            to: pasteboard
+        ))
+        #expect(pasteboard.string(forType: .string) == "newer selection")
+    }
+
+    @Test @MainActor func standaloneAnnotationDoneSavesNewVisibleCopyAndKeepsSource() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "ScreenCaptureStandaloneAnnotation-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        let defaults = UserDefaults.standard
+        let historyKey = "MacPilot.smartCapture.history.v1"
+        let previousHistory = defaults.object(forKey: historyKey)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            if let previousHistory {
+                defaults.set(previousHistory, forKey: historyKey)
+            } else {
+                defaults.removeObject(forKey: historyKey)
+            }
+        }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("source.png")
+        let sourceBytes = Data([1, 2, 3])
+        try sourceBytes.write(to: source)
+
+        let model = ScreenCaptureModel()
+        model.testUpdateSettings { settings in
+            settings.outputFolder = root.path
+            settings.imageFormat = .png
+            settings.saveAfterCapture = false
+        }
+        let image = try #require(makeTestImage(width: 12, height: 9, color: .blue))
+        var delivered: Bool?
+        model.completeIndependentAnnotation(image, mode: .area) { delivered = $0 }
+        await waitUntil { delivered != nil }
+
+        #expect(delivered == true)
+        #expect(try Data(contentsOf: source) == sourceBytes)
+        let saved = try #require(model.captureHistory.first)
+        #expect(saved.url.standardizedFileURL != source.standardizedFileURL)
+        #expect(FileManager.default.fileExists(atPath: saved.url.path))
+        try? FileManager.default.removeItem(at: saved.url)
+    }
+
+    @Test @MainActor func pinFailureIsReportedInsteadOfSilentSuccess() async throws {
+        let model = ScreenCaptureModel()
+        model.testUpdateSettings { settings in
+            settings.saveAfterCapture = false
+            settings.copyAfterCapture = false
+            settings.showQuickAccess = false
+            settings.pinAfterCapture = true
+        }
+        var pinnedURL: URL?
+        defer {
+            if let pinnedURL { try? FileManager.default.removeItem(at: pinnedURL) }
+        }
+        model.testPinScreenshot = { url in
+            pinnedURL = url
+            return false
+        }
+        var delivered: Bool?
+        let image = try #require(makeTestImage(width: 10, height: 8, color: .purple))
+        model.handleCapturedImage(
+            image,
+            request: CaptureRequest(mode: .area, trigger: .shortcut, intent: .automatic),
+            completion: { delivered = $0 }
+        )
+        await waitUntil { delivered != nil }
+
+        #expect(delivered == false)
+        #expect(pinnedURL != nil)
+        if let card = QuickAccessManager.shared.items.first(where: { $0.url == pinnedURL }) {
+            QuickAccessManager.shared.removeItem(id: card.id)
+        }
+        #expect(model.errorMessage == AppText.value("scPinFailed", language: model.language))
+    }
+
+    @Test @MainActor func selectingFolderStartsScheduledLoopAndRescheduleDoesNotCaptureImmediately() async throws {
+        let firstFolder = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "ScreenCaptureSchedule-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        let secondFolder = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "ScreenCaptureSchedule2-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        defer {
+            try? FileManager.default.removeItem(at: firstFolder)
+            try? FileManager.default.removeItem(at: secondFolder)
+        }
+        try FileManager.default.createDirectory(at: firstFolder, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: secondFolder, withIntermediateDirectories: true)
+        let fixedNow = try #require(
+            Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date())
+        )
+        let model = ScreenCaptureModel()
+        defer { model.shutdown() }
+        model.testUpdateSettings {
+            $0.smartCaptureEnabled = false
+            $0.busyStartHour = 9
+            $0.busyEndHour = 18
+            $0.busyIntervalMinutes = 10
+            $0.idleIntervalMinutes = 30
+        }
+        model.testDefaultOutputFolderURL = { firstFolder }
+        model.testScreenPermission = { true }
+        model.testNow = { fixedNow }
+        var captures = 0
+        model.testScheduledCapture = { captures += 1 }
+
+        model.activateFromConfiguration()
+        model.setEnabled(true)
+        #expect(!model.isLoopRunning)
+        #expect(captures == 0)
+
+        model.setOutputFolder(firstFolder)
+        await waitUntil { model.isLoopRunning && captures == 1 && model.nextCaptureDate != nil }
+        #expect(captures == 1)
+
+        model.setBusyIntervalMinutes(15)
+        await waitUntil {
+            model.nextCaptureDate == fixedNow.addingTimeInterval(15 * 60)
+        }
+        #expect(captures == 1)
+
+        model.setOutputFolder(secondFolder)
+        await Task.yield()
+        #expect(captures == 1)
+        #expect(model.isLoopRunning)
+    }
+
+    @Test @MainActor func unavailableChosenFolderNeverSilentlyChangesDestination() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selected = root.appendingPathComponent("Disconnected", isDirectory: true)
+        let model = ScreenCaptureModel()
+        model.testDefaultOutputFolderURL = { root.appendingPathComponent("Default") }
+        model.testUpdateSettings { $0.outputFolder = selected.path }
+        #expect(model.smartCaptureOutputFolder() == selected.path)
+        let card = QuickAccessSaveConfiguration(
+            outputDirectory: selected, format: .png, quality: 1, requiresExistingDirectory: true
+        )
+        #expect(throws: ScreenCaptureError.self) { try card.validateDestination() }
+        #expect(!FileManager.default.fileExists(atPath: root.path))
+        try FileManager.default.createDirectory(at: selected, withIntermediateDirectories: true)
+        try card.validateDestination()
+    }
+
+    @Test @MainActor func diskUsageUsesDefaultFolderAndSeparatesGeneratedCount() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "ScreenCaptureDefaultUsage-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let day = folder.appendingPathComponent("2026-01-01", isDirectory: true)
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 20).write(
+            to: day.appendingPathComponent("MacPilot_2026-01-01_12-00-00.png")
+        )
+        try Data(repeating: 2, count: 11).write(
+            to: day.appendingPathComponent("unrelated.png")
+        )
+        let model = ScreenCaptureModel()
+        model.testUpdateSettings { $0.outputFolder = "" }
+        model.testDefaultOutputFolderURL = { folder }
+
+        await model.refreshDiskUsage()
+        #expect(model.screenshotCount == 1)
+        #expect(model.totalDiskUsage == 31)
+    }
+
     @MainActor
     private func waitUntil(
         timeout: TimeInterval = 2.0,

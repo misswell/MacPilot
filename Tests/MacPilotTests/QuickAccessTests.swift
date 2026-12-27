@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
+import ImageIO
 import Testing
 @testable import MacPilot
 
@@ -462,5 +463,915 @@ struct QuickAccessTests {
     /// 轻提示是模型层回调直接画的窗口：跑测试时它必须闭嘴，否则每个落盘用例都会在用户屏幕上闪一下。
     @Test func toastDetectsTheTestHost() {
         #expect(SmartCaptureToast.isTestHost)
+    }
+}
+
+// MARK: - Quick Access reliability regressions (screenshot audit 71c73db)
+
+private func qaMakePasteboard() -> NSPasteboard {
+    let pasteboard = NSPasteboard(
+        name: NSPasteboard.Name("MacPilot.QuickAccessTests.\(UUID().uuidString)")
+    )
+    pasteboard.clearContents()
+    return pasteboard
+}
+
+private func qaImage(
+    width: Int,
+    height: Int,
+    color: CGColor = CGColor(gray: 0.5, alpha: 1)
+) -> CGImage {
+    let context = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    context.setFillColor(color)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    return context.makeImage()!
+}
+
+private func qaDecode(_ url: URL) -> CGImage? {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+    return CGImageSourceCreateImageAtIndex(source, 0, nil)
+}
+
+private func qaDecode(_ data: Data) -> CGImage? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    return CGImageSourceCreateImageAtIndex(source, 0, nil)
+}
+
+private func qaPixel(_ image: CGImage, x: Int, y: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
+    var bytes = [UInt8](repeating: 0, count: image.width * image.height * 4)
+    let context = CGContext(
+        data: &bytes,
+        width: image.width,
+        height: image.height,
+        bitsPerComponent: 8,
+        bytesPerRow: image.width * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    let offset = (y * image.width + x) * 4
+    return (bytes[offset], bytes[offset + 1], bytes[offset + 2])
+}
+
+private func qaWriteImage(_ image: CGImage, to url: URL) throws {
+    let destination = CGImageDestinationCreateWithURL(
+        url as CFURL,
+        "public.png" as CFString,
+        1,
+        nil
+    )!
+    CGImageDestinationAddImage(destination, image, nil)
+    guard CGImageDestinationFinalize(destination) else {
+        throw CocoaError(.fileWriteUnknown)
+    }
+}
+
+@MainActor
+private func qaWait(
+    timeout: TimeInterval = 5,
+    until condition: @escaping @MainActor () -> Bool
+) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+    return condition()
+}
+
+@MainActor
+struct QuickAccessTempCleanupLeaseTests {
+    private func makeDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacPilot-QA-cleanup-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    @Test func cleanupRemovesOnlyFilesNothingStillDependsOn() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = qaImage(width: 12, height: 10)
+        func write(_ name: String) throws -> URL {
+            let url = directory.appendingPathComponent(name)
+            try qaWriteImage(image, to: url)
+            return url
+        }
+
+        let orphan = try write("orphan.png")
+        let leasedByEditor = try write("leased-editor.png")
+        let leasedByDrag = try write("leased-drag.png")
+        let activeCardFile = try write("active-card.png")
+        let hiddenStaging = directory.appendingPathComponent(".in-flight.staging.png")
+        try qaWriteImage(image, to: hiddenStaging)
+
+        let leases = ClipboardArtifactLeaseManager.shared
+        leases.retain(url: leasedByEditor, consumer: "qa-test-annotation-editor")
+        leases.retain(url: leasedByDrag, consumer: "qa-test-pin-drag")
+        defer {
+            leases.release(url: leasedByEditor, consumer: "qa-test-annotation-editor")
+            leases.release(url: leasedByDrag, consumer: "qa-test-pin-drag")
+        }
+
+        let manager = QuickAccessManager.shared
+        let previousEnabled = manager.isEnabled
+        let previousAutoDismiss = manager.autoDismissEnabled
+        manager.dismissAll()
+        manager.isEnabled = true
+        manager.autoDismissEnabled = false
+        defer {
+            manager.dismissAll()
+            manager.autoDismissEnabled = previousAutoDismiss
+            manager.isEnabled = previousEnabled
+        }
+        _ = manager.addScreenshot(
+            url: activeCardFile,
+            thumbnail: NSImage(size: NSSize(width: 12, height: 10))
+        )
+
+        // A later launch sees every file as belonging to an earlier session.
+        let cleanup = TempCaptureManager(
+            tempCaptureDirectory: directory,
+            sessionStartedAt: Date().addingTimeInterval(3_600)
+        )
+        cleanup.cleanupOrphanedFiles()
+
+        #expect(!FileManager.default.fileExists(atPath: orphan.path))
+        #expect(FileManager.default.fileExists(atPath: leasedByEditor.path))
+        #expect(FileManager.default.fileExists(atPath: leasedByDrag.path))
+        #expect(FileManager.default.fileExists(atPath: activeCardFile.path))
+        #expect(FileManager.default.fileExists(atPath: hiddenStaging.path))
+    }
+
+    @Test func cleanupNeverDeletesFilesFromTheCurrentSession() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("current-session.png")
+        try qaWriteImage(qaImage(width: 8, height: 8), to: file)
+
+        let currentSession = TempCaptureManager(
+            tempCaptureDirectory: directory,
+            sessionStartedAt: Date().addingTimeInterval(-60)
+        )
+        currentSession.cleanupOrphanedFiles()
+        #expect(FileManager.default.fileExists(atPath: file.path))
+
+        let nextLaunch = TempCaptureManager(
+            tempCaptureDirectory: directory,
+            sessionStartedAt: Date().addingTimeInterval(3_600)
+        )
+        nextLaunch.cleanupOrphanedFiles()
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test func aFileHeldByAConsumerIsReclaimedOnceTheConsumerReleasesIt() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("pending-reclaim.png")
+        try qaWriteImage(qaImage(width: 8, height: 8), to: file)
+        let cleanup = TempCaptureManager(
+            tempCaptureDirectory: directory,
+            sessionStartedAt: Date().addingTimeInterval(-60)
+        )
+
+        let leases = ClipboardArtifactLeaseManager.shared
+        leases.retain(url: file, consumer: "qa-test-pending-consumer")
+        defer { leases.release(url: file, consumer: "qa-test-pending-consumer") }
+
+        cleanup.scheduleReclaimIfUnused(file)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+
+        leases.release(url: file, consumer: "qa-test-pending-consumer")
+        cleanup.reclaimPendingIfReleased()
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+}
+
+@MainActor
+struct QuickAccessSaveClipboardTests {
+    private func makeExportDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacPilot-QA-export-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    @Test func savingACardNeverOverwritesANewerTextClipboard() async throws {
+        let manager = QuickAccessManager.shared
+        let previousEnabled = manager.isEnabled
+        let previousAutoDismiss = manager.autoDismissEnabled
+        let previousProvider = manager.saveConfigurationProvider
+        let previousPasteboard = manager.clipboardPasteboard
+        let pasteboard = qaMakePasteboard()
+        let exportDirectory = try makeExportDirectory()
+        manager.clipboardPasteboard = pasteboard
+        manager.isEnabled = true
+        manager.autoDismissEnabled = false
+        manager.dismissAll()
+        defer {
+            manager.dismissAll()
+            manager.clipboardPasteboard = previousPasteboard
+            manager.saveConfigurationProvider = previousProvider
+            manager.autoDismissEnabled = previousAutoDismiss
+            manager.isEnabled = previousEnabled
+            pasteboard.releaseGlobally()
+            try? FileManager.default.removeItem(at: exportDirectory)
+        }
+        manager.saveConfigurationProvider = {
+            QuickAccessSaveConfiguration(
+                outputDirectory: exportDirectory,
+                format: .png,
+                quality: 1
+            )
+        }
+
+        let tempURL = try #require(
+            TempCaptureManager.shared.saveScreenshot(qaImage(width: 40, height: 30))
+        )
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let item = try #require(
+            manager.addScreenshot(url: tempURL, thumbnail: NSImage(size: NSSize(width: 40, height: 30)))
+        )
+
+        #expect(SmartCaptureClipboard.copyText("newer text", to: pasteboard))
+        let newerChangeCount = pasteboard.changeCount
+
+        var copyProviderCalled = false
+        let previousCopyProvider = PostCaptureActionHandler.shared.copyActionProvider
+        PostCaptureActionHandler.shared.copyActionProvider = { _, _ in copyProviderCalled = true }
+        defer { PostCaptureActionHandler.shared.copyActionProvider = previousCopyProvider }
+
+        manager.saveItem(id: item.id)
+        let saved = await qaWait {
+            manager.items.contains(where: { $0.id == item.id }) == false
+        }
+        #expect(saved)
+        #expect(pasteboard.string(forType: .string) == "newer text")
+        #expect(pasteboard.changeCount == newerChangeCount)
+        #expect(!copyProviderCalled, "saving a card must not also copy it")
+
+        let exported = try #require(
+            FileManager.default.contentsOfDirectory(at: exportDirectory, includingPropertiesForKeys: nil)
+                .first(where: { $0.pathExtension.lowercased() == "png" })
+        )
+        let decoded = try #require(qaDecode(exported))
+        #expect(decoded.width == 40 && decoded.height == 30)
+        CaptureHistoryStore.shared.removeByFilePath(exported.path)
+    }
+
+    @Test func savingACardKeepsAnOldClipboardImageReadableUntilThePasteboardMovesOn() async throws {
+        let manager = QuickAccessManager.shared
+        let previousEnabled = manager.isEnabled
+        let previousAutoDismiss = manager.autoDismissEnabled
+        let previousProvider = manager.saveConfigurationProvider
+        let previousPasteboard = manager.clipboardPasteboard
+        let pasteboard = qaMakePasteboard()
+        let exportDirectory = try makeExportDirectory()
+        manager.clipboardPasteboard = pasteboard
+        manager.isEnabled = true
+        manager.autoDismissEnabled = false
+        manager.dismissAll()
+        defer {
+            manager.dismissAll()
+            manager.clipboardPasteboard = previousPasteboard
+            manager.saveConfigurationProvider = previousProvider
+            manager.autoDismissEnabled = previousAutoDismiss
+            manager.isEnabled = previousEnabled
+            pasteboard.releaseGlobally()
+            try? FileManager.default.removeItem(at: exportDirectory)
+        }
+        manager.saveConfigurationProvider = {
+            QuickAccessSaveConfiguration(
+                outputDirectory: exportDirectory,
+                format: .png,
+                quality: 1
+            )
+        }
+
+        let tempURL = try #require(
+            TempCaptureManager.shared.saveScreenshot(qaImage(width: 44, height: 28))
+        )
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let item = try #require(
+            manager.addScreenshot(url: tempURL, thumbnail: NSImage(size: NSSize(width: 44, height: 28)))
+        )
+        #expect(
+            SmartCaptureClipboard.copy(
+                imageURL: tempURL,
+                artifactID: item.artifactID,
+                captureID: item.captureID,
+                to: pasteboard
+            )
+        )
+
+        manager.saveItem(id: item.id)
+        let saved = await qaWait {
+            manager.items.contains(where: { $0.id == item.id }) == false
+        }
+        #expect(saved)
+        #expect(FileManager.default.fileExists(atPath: tempURL.path), "same-generation clipboard still reads the temp path")
+
+        let pastedData = try #require(pasteboard.data(forType: .png))
+        let pasted = try #require(qaDecode(pastedData))
+        #expect(pasted.width == 44 && pasted.height == 28)
+
+        // Once the pasteboard moves on, the retired temp file can be reclaimed.
+        #expect(SmartCaptureClipboard.copyText("replacement", to: pasteboard))
+        ClipboardArtifactLeaseManager.shared.synchronize(changeCount: pasteboard.changeCount)
+        TempCaptureManager.shared.reclaimPendingIfReleased()
+        #expect(!FileManager.default.fileExists(atPath: tempURL.path))
+
+        let exported = try #require(
+            FileManager.default.contentsOfDirectory(at: exportDirectory, includingPropertiesForKeys: nil)
+                .first(where: { $0.pathExtension.lowercased() == "png" })
+        )
+        CaptureHistoryStore.shared.removeByFilePath(exported.path)
+    }
+
+    @Test func cardSaveUsesTheInjectedUnifiedDirectoryAndFormat() async throws {
+        let manager = QuickAccessManager.shared
+        let previousProvider = manager.saveConfigurationProvider
+        let previousAutoDismiss = manager.autoDismissEnabled
+        let exportDirectory = try makeExportDirectory()
+        manager.autoDismissEnabled = false
+        manager.dismissAll()
+        defer {
+            manager.dismissAll()
+            manager.saveConfigurationProvider = previousProvider
+            manager.autoDismissEnabled = previousAutoDismiss
+            try? FileManager.default.removeItem(at: exportDirectory)
+        }
+        manager.saveConfigurationProvider = {
+            QuickAccessSaveConfiguration(
+                outputDirectory: exportDirectory,
+                format: .heic,
+                quality: 0.8
+            )
+        }
+
+        let tempURL = try #require(
+            TempCaptureManager.shared.saveScreenshot(qaImage(width: 36, height: 24))
+        )
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let item = try #require(
+            manager.addScreenshot(url: tempURL, thumbnail: NSImage(size: NSSize(width: 36, height: 24)))
+        )
+        manager.saveItem(id: item.id)
+        let saved = await qaWait {
+            manager.items.contains(where: { $0.id == item.id }) == false
+        }
+        #expect(saved)
+
+        let exported = try #require(
+            FileManager.default.contentsOfDirectory(at: exportDirectory, includingPropertiesForKeys: nil).first
+        )
+        #expect(exported.pathExtension.lowercased() == "heic")
+        let decoded = try #require(qaDecode(exported))
+        #expect(decoded.width == 36 && decoded.height == 24)
+        CaptureHistoryStore.shared.removeByFilePath(exported.path)
+    }
+
+    @Test func keepLosslessCopyOverridesTheConfiguredFormat() throws {
+        let manager = QuickAccessManager.shared
+        let previousProvider = manager.saveConfigurationProvider
+        let previousLossless = manager.keepsLosslessCopy
+        defer {
+            manager.saveConfigurationProvider = previousProvider
+            manager.keepsLosslessCopy = previousLossless
+        }
+        let directory = try makeExportDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        manager.saveConfigurationProvider = {
+            QuickAccessSaveConfiguration(
+                outputDirectory: directory,
+                format: .heic,
+                quality: 0.7
+            )
+        }
+        manager.keepsLosslessCopy = true
+        let resolved = manager.resolvedSaveConfiguration()
+        #expect(resolved.format == .png)
+        #expect(resolved.outputDirectory.standardizedFileURL == directory.standardizedFileURL)
+
+        let defaults = QuickAccessSaveConfiguration.default
+        #expect(defaults.outputDirectory.lastPathComponent == "MacPilot Screenshots")
+        #expect(defaults.format == .heic)
+        #expect(defaults.quality == 0.7)
+    }
+}
+
+@MainActor
+struct QuickAccessAnnotationTransactionTests {
+    private func makeWritableDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacPilot-QA-annotate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private func withManager<T>(
+        pasteboard: NSPasteboard? = nil,
+        exportDirectory: URL? = nil,
+        _ body: () async throws -> T
+    ) async rethrows -> T {
+        let manager = QuickAccessManager.shared
+        let previousEnabled = manager.isEnabled
+        let previousAutoDismiss = manager.autoDismissEnabled
+        let previousProvider = manager.saveConfigurationProvider
+        let previousPasteboard = manager.clipboardPasteboard
+        let previousDelay = manager.testAnnotationWriteDelay
+        manager.isEnabled = true
+        manager.autoDismissEnabled = false
+        if let pasteboard { manager.clipboardPasteboard = pasteboard }
+        if let exportDirectory {
+            manager.saveConfigurationProvider = {
+                QuickAccessSaveConfiguration(
+                    outputDirectory: exportDirectory,
+                    format: .png,
+                    quality: 1
+                )
+            }
+        }
+        manager.dismissAll()
+        defer {
+            manager.testAnnotationWriteDelay = previousDelay
+            manager.dismissAll()
+            manager.clipboardPasteboard = previousPasteboard
+            manager.saveConfigurationProvider = previousProvider
+            manager.autoDismissEnabled = previousAutoDismiss
+            manager.isEnabled = previousEnabled
+        }
+        return try await body()
+    }
+
+    @Test func permanentCardCopyAndSaveAsPreserveOriginalAndRejectReplacedTarget() async throws {
+        let root = try makeWritableDirectory()
+        let board = qaMakePasteboard()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            board.releaseGlobally()
+        }
+        let url = root.appendingPathComponent("original.png")
+        try qaWriteImage(qaImage(width: 40, height: 30), to: url)
+        let original = try Data(contentsOf: url)
+        let annotated = qaImage(width: 60, height: 40)
+        try await withManager(pasteboard: board, exportDirectory: root) {
+            let manager = QuickAccessManager.shared
+            let item = try #require(manager.addScreenshot(url: url, thumbnail: NSImage(size: NSSize(width: 40, height: 30))))
+            #expect(!item.isTemporaryArtifact)
+            #expect(manager.presentAnnotationEditor(for: item, language: .english))
+            #expect(manager.testCopyAndCloseAnnotatedItem(id: item.id, image: annotated))
+            #expect(board.data(forType: .png) != nil)
+            #expect(manager.canTrashFromHistory(url))
+            #expect(try Data(contentsOf: url) == original)
+            #expect(manager.presentAnnotationEditor(for: item, language: .english))
+            try Data("external replacement".utf8).write(to: url, options: .atomic)
+            manager.lastOperationError = nil
+            #expect(manager.testCompleteAnnotatedItem(id: item.id, image: annotated))
+            let failed = await qaWait { manager.lastOperationError != nil }
+            #expect(failed)
+            #expect(manager.testAnnotationEditingItemID == item.id)
+            #expect(try Data(contentsOf: url) == Data("external replacement".utf8))
+            #expect(manager.testCompleteAnnotatedItem(id: item.id, image: annotated, saveCopy: true))
+            let finished = await qaWait { manager.testAnnotationEditingItemID == nil }
+            #expect(finished)
+            let edited = try #require(manager.items.first(where: { $0.id == item.id }))
+            defer { CaptureHistoryStore.shared.removeByFilePath(edited.url.path) }
+            #expect(edited.url != url)
+            #expect(qaDecode(edited.url)?.width == 60)
+            #expect(try Data(contentsOf: url) == Data("external replacement".utf8))
+            #expect(CaptureHistoryStore.shared.hasRecord(forFilePath: edited.url.path))
+        }
+    }
+
+    @Test func failedAnnotationWriteKeepsTheEditorDraftAndCanBeRetried() async throws {
+        let directory = try makeWritableDirectory()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let sourceURL = directory.appendingPathComponent("locked.png")
+        let original = qaImage(width: 40, height: 30)
+        try qaWriteImage(original, to: sourceURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+
+        try await withManager { () async throws in
+            let manager = QuickAccessManager.shared
+            manager.lastOperationError = nil
+            let item = try #require(
+                manager.addScreenshot(url: sourceURL, thumbnail: NSImage(size: NSSize(width: 40, height: 30)))
+            )
+            #expect(manager.presentAnnotationEditor(for: item, language: .english))
+            #expect(manager.testAnnotationEditingItemID == item.id)
+
+            #expect(manager.testCompleteAnnotatedItem(id: item.id, image: qaImage(width: 60, height: 40)))
+            let failed = await qaWait {
+                manager.lastOperationError == AppText.value("qaArtifactFailed", language: .english)
+            }
+            #expect(failed)
+            #expect(manager.testAnnotationEditingItemID == item.id, "a failed write must keep the draft open")
+            #expect(qaDecode(sourceURL)?.width == 40, "the original file stays untouched on failure")
+
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+            manager.lastOperationError = nil
+            #expect(manager.testCompleteAnnotatedItem(id: item.id, image: qaImage(width: 60, height: 40)))
+            let retried = await qaWait {
+                manager.testAnnotationEditingItemID == nil && qaDecode(sourceURL)?.width == 60
+            }
+            #expect(retried, "retrying from the preserved session writes the annotated file")
+            #expect(qaDecode(sourceURL)?.height == 40)
+        }
+    }
+
+    @Test func annotationWritebackSerializesDeleteReEditAndSave() async throws {
+        let tempURL = try #require(
+            TempCaptureManager.shared.saveScreenshot(qaImage(width: 40, height: 30))
+        )
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        try await withManager { () async throws in
+            let manager = QuickAccessManager.shared
+            let artifactID = UUID()
+            let captureID = UUID()
+            let item = try #require(
+                manager.addCaptureArtifactPlaceholder(
+                    artifactID: artifactID,
+                    captureID: captureID,
+                    url: tempURL,
+                    thumbnail: NSImage(size: NSSize(width: 40, height: 30)),
+                    pixelWidth: 40,
+                    pixelHeight: 30
+                )
+            )
+            manager.artifactDidBecomeReady(id: item.id, url: tempURL, isTemporary: true)
+            #expect(manager.presentAnnotationEditor(for: item, language: .english))
+
+            manager.testAnnotationWriteDelay = 0.4
+            #expect(manager.testCopyAndCloseAnnotatedItem(id: item.id, image: qaImage(width: 60, height: 40)))
+            #expect(manager.testAnnotationEditingItemID == nil)
+            let busyItem = try #require(manager.items.first(where: { $0.id == item.id }))
+            #expect(busyItem.artifactState == .promoting)
+            #expect(!manager.canTrashFromHistory(tempURL))
+
+            // While the writeback is in flight, destructive and re-edit actions wait.
+            manager.deleteItem(id: item.id)
+            #expect(manager.items.contains(where: { $0.id == item.id }))
+            #expect(FileManager.default.fileExists(atPath: tempURL.path))
+            #expect(!manager.presentAnnotationEditor(for: busyItem, language: .english))
+            manager.saveItem(id: item.id)
+            #expect(manager.items.first(where: { $0.id == item.id })?.artifactState == .promoting)
+
+            let finished = await qaWait {
+                manager.items.first(where: { $0.id == item.id })?.artifactState == .ready
+                    && qaDecode(tempURL)?.width == 60
+            }
+            #expect(finished)
+            let updated = try #require(manager.items.first(where: { $0.id == item.id }))
+            #expect(updated.artifactID == artifactID)
+            #expect(updated.captureID == captureID)
+            #expect(updated.isTemporaryArtifact, "annotation must not turn a temp card into a permanent one")
+            #expect(updated.pixelWidth == 60 && updated.pixelHeight == 40)
+            #expect(manager.canTrashFromHistory(tempURL))
+        }
+    }
+
+    @Test func annotationUpdatesThumbnailHistoryMetricsAndSurvivesSaveAndRestart() async throws {
+        for copyAndClose in [false, true] {
+            let pasteboard = qaMakePasteboard()
+            let exportDirectory = try makeWritableDirectory()
+            let tempURL = try #require(
+                TempCaptureManager.shared.saveScreenshot(qaImage(width: 40, height: 30))
+            )
+            defer {
+                try? FileManager.default.removeItem(at: tempURL)
+                try? FileManager.default.removeItem(at: exportDirectory)
+                pasteboard.releaseGlobally()
+            }
+
+            try await withManager(pasteboard: pasteboard, exportDirectory: exportDirectory) {
+                let manager = QuickAccessManager.shared
+                let artifactID = UUID()
+                let captureID = UUID()
+                let item = try #require(
+                    manager.addCaptureArtifactPlaceholder(
+                        artifactID: artifactID,
+                        captureID: captureID,
+                        url: tempURL,
+                        thumbnail: NSImage(size: NSSize(width: 40, height: 30)),
+                        pixelWidth: 40,
+                        pixelHeight: 30
+                    )
+                )
+                manager.artifactDidBecomeReady(id: item.id, url: tempURL, isTemporary: true)
+                CaptureHistoryStore.shared.recordSavedCapture(
+                    url: tempURL,
+                    width: 40,
+                    height: 30,
+                    byteCount: 1,
+                    previousPath: nil,
+                    isVideo: false
+                )
+
+                #expect(manager.presentAnnotationEditor(for: item, language: .english))
+                let annotated = qaImage(width: 60, height: 40)
+                if copyAndClose {
+                    #expect(manager.testCopyAndCloseAnnotatedItem(id: item.id, image: annotated))
+                } else {
+                    #expect(manager.testCompleteAnnotatedItem(id: item.id, image: annotated))
+                }
+                let annotatedWritten = await qaWait {
+                    manager.testAnnotationEditingItemID == nil
+                        && manager.items.first(where: { $0.id == item.id })?.artifactState == .ready
+                        && qaDecode(tempURL)?.width == 60
+                }
+                #expect(annotatedWritten)
+
+                let edited = try #require(manager.items.first(where: { $0.id == item.id }))
+                #expect(edited.artifactID == artifactID)
+                #expect(edited.captureID == captureID)
+                #expect(edited.isTemporaryArtifact)
+                #expect(edited.pixelWidth == 60 && edited.pixelHeight == 40)
+                let bytesOnDisk = try Data(contentsOf: tempURL).count
+                let record = try #require(
+                    SmartCaptureHistoryStore.load().first(where: { $0.path == tempURL.path })
+                )
+                #expect(record.width == 60 && record.height == 40)
+                #expect(record.byteCount == Int64(bytesOnDisk))
+
+                manager.saveItem(id: item.id)
+                let saved = await qaWait {
+                    manager.items.contains(where: { $0.id == item.id }) == false
+                }
+                #expect(saved)
+                let exported = try #require(
+                    FileManager.default.contentsOfDirectory(at: exportDirectory, includingPropertiesForKeys: nil)
+                        .first(where: { $0.pathExtension.lowercased() == "png" })
+                )
+                let savedImage = try #require(qaDecode(exported))
+                #expect(savedImage.width == 60 && savedImage.height == 40)
+                #expect(!FileManager.default.fileExists(atPath: tempURL.path))
+
+                // Restart readback: the one history record points at the permanent file.
+                let reloaded = SmartCaptureHistoryStore.load()
+                let exportedIdentity = try #require(CaptureHistoryFileIdentity(exported))
+                #expect(reloaded.contains(where: {
+                    $0.url.resolvingSymlinksInPath() == exported.resolvingSymlinksInPath()
+                        && $0.fileIdentity == exportedIdentity
+                }))
+                #expect(!reloaded.contains(where: { $0.path == tempURL.path }))
+                TempCaptureManager.shared.cleanupOrphanedFiles()
+                #expect(FileManager.default.fileExists(atPath: exported.path))
+                CaptureHistoryStore.shared.removeByFilePath(exported.path)
+            }
+        }
+    }
+
+    @Test func canTrashFromHistoryAllowsMissingCardsAndRejectsEditingOrWritingCards() async throws {
+        let tempURL = try #require(
+            TempCaptureManager.shared.saveScreenshot(qaImage(width: 20, height: 20))
+        )
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        try await withManager {
+            let manager = QuickAccessManager.shared
+            #expect(manager.canTrashFromHistory(tempURL))
+            let item = try #require(
+                manager.addScreenshot(url: tempURL, thumbnail: NSImage(size: NSSize(width: 20, height: 20)))
+            )
+            #expect(manager.presentAnnotationEditor(for: item, language: .english))
+            #expect(!manager.canTrashFromHistory(tempURL))
+            manager.testCancelAnnotationEditing()
+            #expect(manager.canTrashFromHistory(tempURL))
+        }
+    }
+}
+
+@MainActor
+struct QuickAccessPinDragExportTests {
+    private func makeDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacPilot-QA-pin-drag-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    @Test func annotatedPinExportFailureNeverFallsBackToTheOriginalFile() throws {
+        let directory = try makeDirectory()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let sourceURL = directory.appendingPathComponent("source.png")
+        let red = qaImage(width: 40, height: 30, color: CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        try qaWriteImage(red, to: sourceURL)
+
+        let redImage = NSImage(cgImage: red, size: NSSize(width: 40, height: 30))
+        let state = QuickAccessPinWindowState(
+            id: UUID(),
+            url: sourceURL,
+            image: redImage,
+            thumbnail: redImage,
+            baseSize: CGSize(width: 40, height: 30),
+            maxSize: CGSize(width: 400, height: 300)
+        )
+        #expect(!state.requiresImageExport)
+
+        let green = qaImage(width: 40, height: 30, color: CGColor(red: 0, green: 1, blue: 0, alpha: 1))
+        state.updateImage(NSImage(cgImage: green, size: NSSize(width: 40, height: 30)))
+        #expect(state.requiresImageExport)
+
+        let unwritable = directory.appendingPathComponent("unwritable", isDirectory: true)
+        try FileManager.default.createDirectory(at: unwritable, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: unwritable.path)
+
+        let failed = QuickAccessPinDragExporter.prepareDragFile(
+            image: state.image!,
+            fileURL: sourceURL,
+            requiresExport: state.requiresImageExport,
+            directory: unwritable
+        )
+        #expect(failed == nil, "a failed export must abort the drag instead of handing out the unannotated original")
+    }
+
+    @Test func annotatedPinExportWritesTheCurrentPixels() throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sourceURL = directory.appendingPathComponent("source.png")
+        let red = qaImage(width: 40, height: 30, color: CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        try qaWriteImage(red, to: sourceURL)
+        let redImage = NSImage(cgImage: red, size: NSSize(width: 40, height: 30))
+        let state = QuickAccessPinWindowState(
+            id: UUID(),
+            url: sourceURL,
+            image: redImage,
+            thumbnail: redImage,
+            baseSize: CGSize(width: 40, height: 30),
+            maxSize: CGSize(width: 400, height: 300)
+        )
+        let green = qaImage(width: 40, height: 30, color: CGColor(red: 0, green: 1, blue: 0, alpha: 1))
+        state.updateImage(NSImage(cgImage: green, size: NSSize(width: 40, height: 30)))
+
+        let exportDirectory = directory.appendingPathComponent("PinDrags", isDirectory: true)
+        let exported = try #require(
+            QuickAccessPinDragExporter.prepareDragFile(
+                image: state.image!,
+                fileURL: sourceURL,
+                requiresExport: state.requiresImageExport,
+                directory: exportDirectory
+            )
+        )
+        #expect(exported.standardizedFileURL != sourceURL.standardizedFileURL)
+        let exportedImage = try #require(qaDecode(exported))
+        let pixel = qaPixel(exportedImage, x: 20, y: 15)
+        #expect(pixel.g > 200 && pixel.r < 40, "drag-out must carry the annotated pixels")
+        let sourcePixel = qaPixel(try #require(qaDecode(sourceURL)), x: 20, y: 15)
+        #expect(sourcePixel.r > 200 && sourcePixel.g < 40, "the original file stays untouched")
+    }
+
+    @Test func inMemoryPinRequiresExportBecauseItsReservedURLIsNotWritten() throws {
+        let reservedURL = TempCaptureManager.shared.makeScreenshotURL()
+        let image = qaImage(width: 30, height: 20)
+        let state = QuickAccessPinWindowState(
+            id: UUID(),
+            url: reservedURL,
+            image: NSImage(cgImage: image, size: NSSize(width: 30, height: 20)),
+            thumbnail: NSImage(cgImage: image, size: NSSize(width: 30, height: 20)),
+            baseSize: CGSize(width: 30, height: 20),
+            maxSize: CGSize(width: 300, height: 200)
+        )
+        #expect(state.requiresImageExport)
+    }
+}
+
+@MainActor
+struct QuickAccessCopyAndLanguageTests {
+    @Test func pinRecognizedTextRespectsTheClipboardGeneration() throws {
+        let pasteboard = qaMakePasteboard()
+        defer { pasteboard.releaseGlobally() }
+        #expect(SmartCaptureClipboard.copyText("user copied", to: pasteboard))
+        let staleGeneration = pasteboard.changeCount - 1
+
+        var copiedText: String?
+        var fallbackText: String?
+        let delivered = QuickAccessPinTextCopy.deliver(
+            "recognized later",
+            expectedChangeCount: staleGeneration,
+            to: pasteboard,
+            onCopied: { copiedText = $0 },
+            onFallback: { fallbackText = $0 }
+        )
+        #expect(!delivered)
+        #expect(copiedText == nil)
+        #expect(fallbackText == "recognized later")
+        #expect(pasteboard.string(forType: .string) == "user copied")
+
+        let freshGeneration = pasteboard.changeCount
+        #expect(QuickAccessPinTextCopy.deliver(
+            "recognized now",
+            expectedChangeCount: freshGeneration,
+            to: pasteboard,
+            onCopied: { copiedText = $0 },
+            onFallback: { fallbackText = $0 }
+        ))
+        #expect(copiedText == "recognized now")
+        #expect(pasteboard.string(forType: .string) == "recognized now")
+    }
+
+    @Test func cloudLinkCopyFailureKeepsTheCardAndOffersTheTextFallback() throws {
+        let manager = QuickAccessManager.shared
+        let previousEnabled = manager.isEnabled
+        let previousAutoDismiss = manager.autoDismissEnabled
+        let previousPasteboard = manager.clipboardPasteboard
+        let previousCopyHandler = manager.testTextCopyHandler
+        let previousFallback = manager.testShowCopyFallback
+        let previousLanguage = manager.language
+        let pasteboard = qaMakePasteboard()
+        defer {
+            manager.dismissAll()
+            manager.testTextCopyHandler = previousCopyHandler
+            manager.testShowCopyFallback = previousFallback
+            manager.clipboardPasteboard = previousPasteboard
+            manager.autoDismissEnabled = previousAutoDismiss
+            manager.isEnabled = previousEnabled
+            manager.language = previousLanguage
+            pasteboard.releaseGlobally()
+        }
+        manager.isEnabled = true
+        manager.autoDismissEnabled = false
+        manager.clipboardPasteboard = pasteboard
+        manager.language = .english
+        manager.dismissAll()
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacPilot-QA-cloud-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let item = try #require(
+            manager.addScreenshot(url: url, thumbnail: NSImage(size: NSSize(width: 10, height: 10)))
+        )
+        let cloudURL = URL(string: "https://example.com/i/abc.png")!
+        manager.setCloudURL(id: item.id, url: cloudURL, key: "abc")
+
+        var fallback: String?
+        manager.testTextCopyHandler = { _, _, _ in false }
+        manager.testShowCopyFallback = { text, _ in fallback = text }
+        manager.copyToClipboard(id: item.id)
+
+        #expect(manager.items.contains(where: { $0.id == item.id }))
+        #expect(fallback == cloudURL.absoluteString)
+        #expect(manager.lastOperationError == AppText.value("qaClipboardFailed", language: .english))
+    }
+
+    @Test func quickAccessMessagesFollowTheInjectedAppLanguage() throws {
+        let manager = QuickAccessManager.shared
+        let previousLanguage = manager.language
+        let previousEnabled = manager.isEnabled
+        let previousAutoDismiss = manager.autoDismissEnabled
+        defer {
+            manager.dismissAll()
+            manager.language = previousLanguage
+            manager.autoDismissEnabled = previousAutoDismiss
+            manager.isEnabled = previousEnabled
+        }
+        manager.isEnabled = true
+        manager.autoDismissEnabled = false
+        manager.dismissAll()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MacPilot-QA-language-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let item = try #require(
+            manager.addScreenshot(url: url, thumbnail: NSImage(size: NSSize(width: 10, height: 10)))
+        )
+
+        manager.language = .english
+        manager.copyToClipboard(id: item.id)
+        #expect(manager.lastOperationError == AppText.value("qaClipboardFailed", language: .english))
+
+        manager.language = .simplifiedChinese
+        manager.copyToClipboard(id: item.id)
+        #expect(manager.lastOperationError == AppText.value("qaClipboardFailed", language: .simplifiedChinese))
+    }
+
+    @Test func quickAccessCopyKeysExistInBothLanguages() {
+        let keys = [
+            "qaActionSave", "qaActionOpen", "qaActionMoveToTrash", "qaActionEditVideo",
+            "qaActionPinToScreen", "qaActionUnpin", "qaActionRetry", "qaKeepLosslessCopy",
+            "qaPinLock", "qaPinUnlock", "qaPinZoom", "qaPinZoomIn", "qaPinZoomOut",
+            "qaPinZoomFit", "qaPinDragToApp", "qaPinExportFailed", "qaAnnotationSaving",
+            "qaAnnotationSaveFailed",
+        ]
+        for key in keys {
+            let chinese = AppText.value(key, language: .simplifiedChinese)
+            let english = AppText.value(key, language: .english)
+            #expect(chinese != key, "missing Chinese copy for \(key)")
+            #expect(english != key, "missing English copy for \(key)")
+            #expect(chinese != english, "Chinese and English copy should differ for \(key)")
+        }
     }
 }

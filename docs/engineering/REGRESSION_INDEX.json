@@ -146,13 +146,26 @@
             "Sources/MacPilot/ScreenshotExtras.swift",
             "Sources/MacPilot/SmartScreenshot.swift",
             "Sources/MacPilot/ScreenCaptureReliability/**",
-            "Sources/MacPilot/SnapzyQuickAccess/**"
+            "Sources/MacPilot/SnapzyQuickAccess/**",
+            "Sources/MacPilot/ImageHosting.swift",
+            "Sources/MacPilot/SmartAnnotationPrivacy.swift",
+            "Sources/MacPilot/SnapzyCapture/ScrollingCapture*.swift",
+            "Tests/MacPilotTests/ScreenCapture*Tests.swift",
+            "Tests/MacPilotTests/Screenshot*Tests.swift",
+            "Tests/MacPilotTests/SnapzyCapture*Tests.swift",
+            "Tests/MacPilotTests/QuickAccess*Tests.swift",
+            "Tests/MacPilotTests/ImageHostingTests.swift",
+            "Tests/MacPilotTests/ScrollingCaptureTests.swift",
+            "Tests/MacPilotTests/RecentRegressionTests.swift",
+            "Tests/MacPilotTests/AnnotationInteractionParityTests.swift"
           ],
           "invariants": [
             "一次截图只编码一次，Quick Access、剪贴板、自动保存和贴图引用同一个产物。",
             "文件依赖操作只在 CaptureArtifactState.ready 后开放；写入前不得复制、保存、拖拽或标注。",
             "保存/删除是可失败事务：失败保留卡片与文件，不得先移除卡片再执行文件操作。",
-            "临时文件只有在剪贴板 lease 与命名 consumer 都不再引用时才可回收。"
+            "临时文件只有在剪贴板 lease 与命名 consumer 都不再引用时才可回收。",
+            "显式保存的原件不因定时保留期或移除历史记录而删除，文件身份改变时禁止沿旧路径清理。",
+            "OCR 和上传链接写回前再次核对剪贴板代次，失败不得提示复制成功或覆盖更新的内容。"
           ],
           "test_filters": [
             "CaptureArtifactStoreTests",
@@ -168,7 +181,19 @@
             "QuickAccessTests",
             "SnapzyPopupCaptureOrderingTests",
             "ConfigurationSchemaContractTests",
-            "AnnotationInteractionParityTests"
+            "AnnotationInteractionParityTests",
+            "CaptureImageWorkGateTests",
+            "ScrollingCaptureTests",
+            "QuickAccessPinPerformanceTests",
+            "QuickAccessTempCleanupLeaseTests",
+            "QuickAccessSaveClipboardTests",
+            "QuickAccessAnnotationTransactionTests",
+            "QuickAccessPinDragExportTests",
+            "QuickAccessCopyAndLanguageTests",
+            "ScreenCaptureStorageReliabilityTests",
+            "RecentRegressionTests",
+            "CaptureEnhancementsTests",
+            "ImageHostingTests"
           ],
           "extra_test_commands": [],
           "manual_checks": [

@@ -12,6 +12,8 @@ struct QuickAccessPinDragHandleView: NSViewRepresentable {
   let fileURL: URL
   let image: NSImage
   let thumbnail: NSImage
+  let requiresImageExport: Bool
+  let language: AppLanguage
   let onDragStateChanged: (Bool) -> Void
 
   func makeNSView(context: Context) -> QuickAccessPinDragHandleNSView {
@@ -19,6 +21,8 @@ struct QuickAccessPinDragHandleView: NSViewRepresentable {
       fileURL: fileURL,
       image: image,
       thumbnail: thumbnail,
+      requiresImageExport: requiresImageExport,
+      language: language,
       onDragStateChanged: onDragStateChanged
     )
   }
@@ -27,6 +31,8 @@ struct QuickAccessPinDragHandleView: NSViewRepresentable {
     nsView.fileURL = fileURL
     nsView.image = image
     nsView.thumbnail = thumbnail
+    nsView.requiresImageExport = requiresImageExport
+    nsView.language = language
     nsView.onDragStateChanged = onDragStateChanged
   }
 }
@@ -35,6 +41,8 @@ final class QuickAccessPinDragHandleNSView: NSView, NSDraggingSource {
   var fileURL: URL
   var image: NSImage
   var thumbnail: NSImage
+  var requiresImageExport: Bool
+  var language: AppLanguage
   var onDragStateChanged: (Bool) -> Void
 
   private var sourceAccess: SandboxFileAccessManager.ScopedAccess?
@@ -44,10 +52,19 @@ final class QuickAccessPinDragHandleNSView: NSView, NSDraggingSource {
   private var activeDragFileURL: URL?
   private var shouldRetainActiveDragFile = false
 
-  init(fileURL: URL, image: NSImage, thumbnail: NSImage, onDragStateChanged: @escaping (Bool) -> Void) {
+  init(
+    fileURL: URL,
+    image: NSImage,
+    thumbnail: NSImage,
+    requiresImageExport: Bool,
+    language: AppLanguage,
+    onDragStateChanged: @escaping (Bool) -> Void
+  ) {
     self.fileURL = fileURL
     self.image = image
     self.thumbnail = thumbnail
+    self.requiresImageExport = requiresImageExport
+    self.language = language
     self.onDragStateChanged = onDragStateChanged
     super.init(frame: .zero)
   }
@@ -108,8 +125,23 @@ final class QuickAccessPinDragHandleNSView: NSView, NSDraggingSource {
   }
 
   private func beginFileDrag(with event: NSEvent) {
-    let dragFileURL = makeCurrentImageDragFileURL() ?? fileURL
-    activeDragFileURL = dragFileURL == fileURL ? nil : dragFileURL
+    let dragDirectory = TempCaptureManager.shared.tempCaptureDirectory
+      .appendingPathComponent("PinDrags", isDirectory: true)
+    guard let dragFileURL = QuickAccessPinDragExporter.prepareDragFile(
+      image: image,
+      fileURL: fileURL,
+      requiresExport: requiresImageExport,
+      directory: dragDirectory
+    ) else {
+      // Never hand out the pre-annotation original when the current pixels
+      // could not be encoded.
+      QuickAccessPinWindowManager.shared.showPinExportFailed(language: language)
+      return
+    }
+    activeDragFileURL = dragFileURL.standardizedFileURL == fileURL.standardizedFileURL ? nil : dragFileURL
+    if let activeDragFileURL {
+      QuickAccessPinWindowManager.shared.retainDragFile(activeDragFileURL)
+    }
     shouldRetainActiveDragFile = false
     sourceAccess = SandboxFileAccessManager.shared.beginAccessingURL(dragFileURL)
     isDragging = true
@@ -166,46 +198,12 @@ final class QuickAccessPinDragHandleNSView: NSView, NSDraggingSource {
     savedWindowFrame = nil
   }
 
-  private func makeCurrentImageDragFileURL() -> URL? {
-    let fileManager = FileManager.default
-    let directory = TempCaptureManager.shared.tempCaptureDirectory
-      .appendingPathComponent("PinDrags", isDirectory: true)
-    let fileExtension = preferredFileExtension()
-    let baseName = "\(fileURL.deletingPathExtension().lastPathComponent)-pinned"
-    let outputURL = CaptureOutputNaming.makeUniqueFileURL(
-      in: directory,
-      baseName: baseName,
-      fileExtension: fileExtension
-    )
-
-    do {
-      try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-      guard let data = AnnotateExporter.imageData(from: image, for: fileExtension) else {
-        return nil
-      }
-      try data.write(to: outputURL, options: .atomic)
-      return outputURL
-    } catch {
-      DiagnosticLogger.shared.logError(
-        .fileAccess,
-        error,
-        "Pinned screenshot drag file preparation failed",
-        context: ["fileName": fileURL.lastPathComponent]
-      )
-      return nil
-    }
-  }
-
-  private func preferredFileExtension() -> String {
-    let ext = fileURL.pathExtension.lowercased()
-    return ext.isEmpty ? "png" : ext
-  }
-
   private func cleanupActiveDragFileIfNeeded() {
     guard let activeDragFileURL else { return }
     if !shouldRetainActiveDragFile {
       try? FileManager.default.removeItem(at: activeDragFileURL)
     }
+    QuickAccessPinWindowManager.shared.releaseDragFile(activeDragFileURL)
     self.activeDragFileURL = nil
     shouldRetainActiveDragFile = false
   }

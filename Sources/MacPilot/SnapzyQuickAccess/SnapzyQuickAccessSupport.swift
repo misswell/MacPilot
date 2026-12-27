@@ -14,6 +14,7 @@
 import AppKit
 import Carbon.HIToolbox
 import Combine
+import Darwin
 import Foundation
 import ImageIO
 import os.log
@@ -374,6 +375,70 @@ protocol SandboxFileAccessing {
 
 extension SandboxFileAccessManager: SandboxFileAccessing {}
 
+// MARK: - QuickAccessSaveConfiguration
+
+/// Where and how a Quick Access card is promoted into a permanent file.
+/// `ScreenCaptureModel` supplies the user's screenshot folder/format through
+/// `QuickAccessManager.saveConfigurationProvider`; the fallback mirrors the
+/// capture defaults so a card never silently lands in a different folder.
+struct QuickAccessSaveConfiguration: Equatable, Sendable {
+    var outputDirectory: URL
+    var format: ScreenCaptureImageFormat
+    var quality: Double
+    var requiresExistingDirectory = false
+
+    func validateDestination() throws {
+        guard requiresExistingDirectory else { return }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: outputDirectory.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { throw ScreenCaptureError.outputFolderUnavailable }
+    }
+
+    static var `default`: QuickAccessSaveConfiguration {
+        let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Pictures")
+        return QuickAccessSaveConfiguration(
+            outputDirectory: pictures.appendingPathComponent("MacPilot Screenshots", isDirectory: true),
+            format: .heic,
+            quality: 0.7
+        )
+    }
+}
+
+/// Shared size policy for hosting the embedded annotation editor in a compact
+/// card or pin window. The editor switches to its compact toolbar below 560 pt
+/// and needs at least 320 pt to keep every control reachable; the host expands
+/// to that width and reserves vertical room for the toolbar, clamped to the
+/// visible display so a small screen never gets an off-screen panel.
+@MainActor
+enum QuickAccessAnnotationEditorLayout {
+    static let minimumWidth = SmartAnnotationEditor.embeddedToolbarMinimumWidth
+    static let minimumCanvasHeight: CGFloat = 120
+
+    static var minimumHeight: CGFloat {
+        SmartAnnotationEditor.embeddedToolbarExtent + minimumCanvasHeight
+    }
+
+    static func editorSize(for contentSize: CGSize, visibleFrame: CGRect) -> CGSize {
+        let maxWidth = max(1, visibleFrame.width)
+        let maxHeight = max(1, visibleFrame.height)
+        let width = min(max(contentSize.width, minimumWidth), maxWidth)
+        let height = min(max(contentSize.height, minimumHeight), maxHeight)
+        return CGSize(width: width, height: height)
+    }
+
+    static func centeredFrame(size: CGSize, in visibleFrame: CGRect) -> CGRect {
+        let origin = CGPoint(
+            x: visibleFrame.midX - size.width / 2,
+            y: visibleFrame.midY - size.height / 2
+        )
+        return QuickAccessPinWindowSizing.constrainedFrame(
+            CGRect(origin: origin, size: size),
+            visibleFrame: visibleFrame
+        )
+    }
+}
+
 // MARK: - PreferencesKeys additions
 
 extension PreferencesKeys {
@@ -432,7 +497,14 @@ final class CaptureHistoryStore {
     }
 
     func removeByFilePath(_ path: String) {
-        SmartCaptureHistoryStore.remove(path: path, defaults: defaults)
+        let target = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+        let items = SmartCaptureHistoryStore.entries(defaults: defaults)
+        let remaining = items.filter {
+            URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().standardizedFileURL != target
+        }
+        guard remaining.count != items.count else { return }
+        SmartCaptureHistoryStore.save(remaining, defaults: defaults)
+        NotificationCenter.default.post(name: SmartCaptureHistoryStore.externalChangeNotification, object: nil)
     }
 
     func recordSavedCapture(
@@ -452,6 +524,32 @@ final class CaptureHistoryStore {
             previousPath: previousPath,
             defaults: defaults
         )
+    }
+
+    /// Keep the existing record (id, date, kind) while syncing the metrics of
+    /// an in-place annotated write back to the history list.
+    func updateMetrics(url: URL, width: Int, height: Int, byteCount: Int64) {
+        let targetURL = url.resolvingSymlinksInPath().standardizedFileURL
+        var items = SmartCaptureHistoryStore.entries(defaults: defaults)
+        guard let index = items.firstIndex(where: {
+            URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().standardizedFileURL == targetURL
+        }) else {
+            return
+        }
+        let existing = items[index]
+        items[index] = SmartCaptureHistoryItem(
+            id: existing.id,
+            url: existing.url,
+            date: existing.date,
+            width: width,
+            height: height,
+            byteCount: byteCount,
+            kind: existing.kind,
+            duration: existing.duration,
+            fileIdentity: CaptureHistoryFileIdentity(existing.url) ?? CaptureHistoryFileIdentity(url)
+        )
+        SmartCaptureHistoryStore.save(items, defaults: defaults)
+        NotificationCenter.default.post(name: SmartCaptureHistoryStore.externalChangeNotification, object: nil)
     }
 
 }
@@ -509,7 +607,11 @@ final class PostCaptureActionHandler {
 
 enum SoundManager {
     static func play(_ name: String) {
-        QuickAccessSound.complete.play()
+        if name == "Pop" {
+            QuickAccessSound.copy.play()
+        } else {
+            QuickAccessSound.complete.play()
+        }
     }
 }
 
@@ -585,18 +687,29 @@ final class TempCaptureManager {
     private let defaults = UserDefaults.standard
     private let fileAccess = SandboxFileAccessManager.shared
 
+    /// Files created in this run are never swept by the launch/feature-enable
+    /// housekeeping pass; only leftovers from earlier sessions are candidates.
+    let sessionStartedAt: Date
+    private var pendingReclaimURLs: Set<URL> = []
+
     /// Temp directory for unsaved captures (Application Support/MacPilot/Captures/).
     /// Uses Application Support instead of /tmp/ so macOS won't purge files
     /// during drag-and-drop — same pattern as CleanShot X and Snapzy.
-    let tempCaptureDirectory: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let capturesDir = base
-            .appendingPathComponent("MacPilot", isDirectory: true)
-            .appendingPathComponent("Captures", isDirectory: true)
-        try? FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
-        return capturesDir
-    }()
+    let tempCaptureDirectory: URL
+
+    init(tempCaptureDirectory: URL? = nil, sessionStartedAt: Date = Date()) {
+        if let tempCaptureDirectory {
+            self.tempCaptureDirectory = tempCaptureDirectory
+        } else {
+            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            self.tempCaptureDirectory = base
+                .appendingPathComponent("MacPilot", isDirectory: true)
+                .appendingPathComponent("Captures", isDirectory: true)
+        }
+        self.sessionStartedAt = sessionStartedAt
+        try? FileManager.default.createDirectory(at: self.tempCaptureDirectory, withIntermediateDirectories: true)
+    }
 
     /// Write a captured image to the temp directory as a PNG file.
     @discardableResult
@@ -662,30 +775,93 @@ final class TempCaptureManager {
 
     /// Delete a temp file
     func deleteTempFile(at url: URL) {
-        guard isTempFile(url) else { return }
+        guard isTempFile(url), Self.isRegularFileNotSymlink(url) else { return }
         try? FileManager.default.removeItem(at: url)
+        pendingReclaimURLs.remove(url.standardizedFileURL)
     }
 
     /// Throwing variant for explicit delete, so a failure reaches the card.
     func deleteTempFileIfPresent(at url: URL) throws {
-        guard isTempFile(url), FileManager.default.fileExists(atPath: url.path) else { return }
+        guard isTempFile(url) else { return }
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            throw TempCaptureDeleteError.notRegularFile
+        }
         try FileManager.default.removeItem(at: url)
+        pendingReclaimURLs.remove(url.standardizedFileURL)
     }
 
-    /// Cleanup all orphaned temp files (call on app launch).
+    /// Never remove a directory, symlink or replaced special file that happens
+    /// to live at a temp capture path.
+    nonisolated static func isRegularFileNotSymlink(_ url: URL) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return false }
+        return (info.st_mode & S_IFMT) == S_IFREG
+    }
+
+    /// Whether anything still depends on this temp file: the pasteboard lease,
+    /// a named consumer (open card, editor, pin window, drag), or a live card.
+    func isOccupied(_ url: URL) -> Bool {
+        let key = url.standardizedFileURL
+        if !ClipboardArtifactLeaseManager.shared.canReclaim(url: key) { return true }
+        if QuickAccessManager.shared.isHoldingFile(key) { return true }
+        if QuickAccessPinWindowManager.shared.isHoldingFile(key) { return true }
+        return false
+    }
+
+    /// Reclaim a dismissed/retired temp file now when nobody references it,
+    /// otherwise remember it and retry once its lease is released.
+    func scheduleReclaimIfUnused(_ url: URL) {
+        let key = url.standardizedFileURL
+        guard isTempFile(key) else { return }
+        if isOccupied(key) {
+            pendingReclaimURLs.insert(key)
+            return
+        }
+        pendingReclaimURLs.remove(key)
+        guard Self.isRegularFileNotSymlink(key) else { return }
+        try? FileManager.default.removeItem(at: key)
+    }
+
+    /// Called after pasteboard/consumer releases to finish deferred reclamation.
+    func reclaimPendingIfReleased() {
+        for url in Array(pendingReclaimURLs) {
+            guard !isOccupied(url) else { continue }
+            guard Self.isRegularFileNotSymlink(url) else {
+                pendingReclaimURLs.remove(url)
+                continue
+            }
+            try? FileManager.default.removeItem(at: url)
+            pendingReclaimURLs.remove(url)
+        }
+    }
+
+    /// Cleanup only genuinely orphaned temp files (call on app launch / after
+    /// housekeeping). Files created in this session and anything still leased
+    /// by the pasteboard, an open card, an editor, a pin window or a drag stay.
     func cleanupOrphanedFiles() {
+        ClipboardArtifactLeaseManager.shared.synchronizeWithGeneralPasteboard()
+        reclaimPendingIfReleased()
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: tempCaptureDirectory,
-            includingPropertiesForKeys: [.isRegularFileKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .creationDateKey],
             options: [.skipsHiddenFiles]
         ) else { return }
         for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey]),
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .creationDateKey]),
                   values.isRegularFile == true else { continue }
+            if let createdAt = values.creationDate, createdAt >= sessionStartedAt { continue }
+            guard !isOccupied(fileURL) else { continue }
+            guard Self.isRegularFileNotSymlink(fileURL) else { continue }
             try? fm.removeItem(at: fileURL)
         }
     }
+}
+
+enum TempCaptureDeleteError: Error {
+    case notRegularFile
 }
 
 // MARK: - CaptureOutputNaming (Snapzy naming helper, kept small)
@@ -713,6 +889,95 @@ enum Size {
 }
 
 // MARK: - AnnotateExporter (PNG/JPEG encoding used by the pinned drag handle)
+
+/// Confirmed text delivery for pins (copy action and delayed OCR). A stale
+/// pasteboard generation or refused write never claims success; callers show
+/// the selectable fallback so the user can retry or copy by hand.
+@MainActor
+enum QuickAccessPinTextCopy {
+    @discardableResult
+    static func deliver(
+        _ text: String,
+        expectedChangeCount: Int? = nil,
+        to pasteboard: NSPasteboard = .general,
+        onCopied: (String) -> Void = { _ in },
+        onFallback: (String) -> Void
+    ) -> Bool {
+        guard !text.isEmpty else { return false }
+        let copied = SmartCaptureClipboard.copyText(
+            text,
+            expectedChangeCount: expectedChangeCount,
+            to: pasteboard
+        )
+        if copied {
+            onCopied(text)
+        } else {
+            onFallback(text)
+        }
+        return copied
+    }
+}
+
+/// Writes the pin's current pixels for drag-out. A pin that was annotated or
+/// created in memory has no trustworthy file at `fileURL`: encoding must
+/// succeed, otherwise the drag is aborted instead of handing out the old file.
+@MainActor
+enum QuickAccessPinDragExporter {
+    static func prepareDragFile(
+        image: NSImage,
+        fileURL: URL,
+        requiresExport: Bool,
+        directory: URL? = nil
+    ) -> URL? {
+        let fileManager = FileManager.default
+        if !requiresExport, fileManager.fileExists(atPath: fileURL.path) {
+            return fileURL
+        }
+        let targetDirectory = directory
+            ?? TempCaptureManager.shared.tempCaptureDirectory
+                .appendingPathComponent("PinDrags", isDirectory: true)
+        var rect = CGRect(origin: .zero, size: image.size)
+        guard let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else {
+            DiagnosticLogger.shared.log(
+                .error,
+                .fileAccess,
+                "Pinned screenshot drag export could not decode the current image",
+                context: ["fileName": fileURL.lastPathComponent]
+            )
+            return nil
+        }
+        let ext = fileURL.pathExtension.lowercased()
+        let format: ScreenCaptureImageFormat
+        switch ext {
+        case "jpg", "jpeg": format = .jpeg
+        case "heic": format = .heic
+        default: format = .png
+        }
+        let baseName = fileURL.deletingPathExtension().lastPathComponent + "-pinned"
+        do {
+            let artifact = try CaptureArtifactStore.shared.write(
+                CaptureArtifactStore.WriteRequest(
+                    captureID: UUID(),
+                    image: SendableScreenCaptureImage(value: cgImage),
+                    directory: targetDirectory,
+                    baseName: baseName,
+                    format: format,
+                    quality: 1,
+                    isTemporary: true
+                )
+            )
+            return artifact.url
+        } catch {
+            DiagnosticLogger.shared.logError(
+                .fileAccess,
+                error,
+                "Pinned screenshot drag file preparation failed",
+                context: ["fileName": fileURL.lastPathComponent]
+            )
+            return nil
+        }
+    }
+}
 
 enum AnnotateExporter {
     nonisolated static func imageData(from image: NSImage, for fileExtension: String) -> Data? {

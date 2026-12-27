@@ -12,6 +12,12 @@
 import AppKit
 import SwiftUI
 
+private struct QuickAccessPinAnnotationSnapshot: @unchecked Sendable {
+  let image: CGImage
+  let annotations: [SmartAnnotation]
+  let styles: [SmartAnnotationStyle]
+}
+
 @MainActor
 final class QuickAccessPinWindowManager {
   static let shared = QuickAccessPinWindowManager()
@@ -30,7 +36,9 @@ final class QuickAccessPinWindowManager {
   }
 
   private var controllers: [UUID: QuickAccessPinWindowController] = [:]
+  private var activeDragFiles: Set<URL> = []
   private var lastEscapeAt: Date?
+  private var lastEscapeEventTimestamp: TimeInterval?
 
   private init() {}
 
@@ -141,16 +149,88 @@ final class QuickAccessPinWindowManager {
     }
   }
 
+  /// A pin (or an in-flight drag file) still depends on this path; orphan temp
+  /// cleanup must leave it alone until the pin closes or the drag finishes.
+  func isHoldingFile(_ url: URL) -> Bool {
+    let key = url.standardizedFileURL
+    if activeDragFiles.contains(key) { return true }
+    return controllers.values.contains { $0.holdsFile(key) }
+  }
+
+  func retainDragFile(_ url: URL) {
+    activeDragFiles.insert(url.standardizedFileURL)
+  }
+
+  func releaseDragFile(_ url: URL) {
+    activeDragFiles.remove(url.standardizedFileURL)
+    TempCaptureManager.shared.reclaimPendingIfReleased()
+  }
+
+  func showPinExportFailed(language: AppLanguage) {
+    let error = NSError(
+      domain: "MacPilot.PinDrag",
+      code: -1,
+      userInfo: [NSLocalizedDescriptionKey: AppText.value("qaPinExportFailed", language: language)]
+    )
+    guard !SmartCaptureToast.isTestHost else { return }
+    SmartCaptureToast.shared.showFailure(error: error, language: language)
+  }
+
   /// Records an ESC press on a pin and reports whether it completed the
   /// double-press window that dismisses every pin.
   func registerEscapePress() -> Bool {
-    let now = Date()
+    registerEscapePress(now: Date())
+  }
+
+  func registerEscapePress(now: Date) -> Bool {
     guard QuickAccessPinEscapeRouting.shouldDismissPins(lastEscapeAt: lastEscapeAt, now: now) else {
       lastEscapeAt = now
       return false
     }
     lastEscapeAt = nil
     return true
+  }
+
+  /// Single entry point for every pin's Esc monitor. The same physical key
+  /// event reaches several monitors; the timestamp guard lets it advance the
+  /// shared double-press state once, and the router picks one topmost exposed,
+  /// unlocked pin as the sole target.
+  @discardableResult
+  func routeEscape(eventTimestamp: TimeInterval, sourceWindow: NSWindow? = nil) -> Bool {
+    if let lastEscapeEventTimestamp, abs(eventTimestamp - lastEscapeEventTimestamp) < 0.001 {
+      return true
+    }
+    guard let target = escapeTarget(preferring: sourceWindow) else { return false }
+    lastEscapeEventTimestamp = eventTimestamp
+    if registerEscapePress() {
+      dismissAllFromUser()
+    } else {
+      target.requestUserClose()
+    }
+    return true
+  }
+
+  private func escapeTarget(preferring sourceWindow: NSWindow?) -> QuickAccessPinWindowController? {
+    let candidates = controllers.values.filter { $0.isVisible && !$0.isLocked }
+    guard !candidates.isEmpty else { return nil }
+    let surfaces = QuickAccessPinHoverCoverage.liveSurfaces()
+    let exposed = candidates.filter { !$0.isCovered(by: surfaces) }
+    guard !exposed.isEmpty else { return nil }
+    if let sourceWindow,
+       let source = exposed.first(where: { $0.window === sourceWindow }),
+       sourceWindow.isKeyWindow {
+      return source
+    }
+    if let key = exposed.first(where: { $0.isKeyWindow }) {
+      return key
+    }
+    let ordered = NSApp.orderedWindows
+    return exposed.sorted { lhs, rhs in
+      let leftIndex = ordered.firstIndex(of: lhs.window) ?? Int.max
+      let rightIndex = ordered.firstIndex(of: rhs.window) ?? Int.max
+      if leftIndex != rightIndex { return leftIndex < rightIndex }
+      return lhs.window.windowNumber > rhs.window.windowNumber
+    }.first
   }
 }
 
@@ -171,10 +251,13 @@ private final class QuickAccessPinWindowController: NSObject {
 
   let id: UUID
   private let state: QuickAccessPinWindowState
-  private let window: QuickAccessPinWindow
+  fileprivate let window: QuickAccessPinWindow
   private let language: AppLanguage
 
   private var annotationHostView: NSView?
+  private var savedFrameBeforeAnnotation: NSRect?
+  private var annotationSessionID: UUID?
+  private var annotationRenderSessionID: UUID?
   private var targetZoomFactor: CGFloat = 1
   private var zoomTimer: Timer?
   private var lastZoomFrameTime: TimeInterval?
@@ -193,7 +276,8 @@ private final class QuickAccessPinWindowController: NSObject {
       image: image,
       thumbnail: item.thumbnail,
       baseSize: sizes.base,
-      maxSize: sizes.max
+      maxSize: sizes.max,
+      language: language
     )
     state = pinState
 
@@ -228,7 +312,8 @@ private final class QuickAccessPinWindowController: NSObject {
       image: image,
       thumbnail: image,
       baseSize: sizes.base,
-      maxSize: sizes.max
+      maxSize: sizes.max,
+      language: language
     )
     state = pinState
 
@@ -244,7 +329,7 @@ private final class QuickAccessPinWindowController: NSObject {
     self.language = language
 
     let size = QuickAccessPinTextMetrics.baseSize(for: text)
-    let pinState = QuickAccessPinWindowState(id: id, text: text, baseSize: size)
+    let pinState = QuickAccessPinWindowState(id: id, text: text, baseSize: size, language: language)
     state = pinState
 
     let pointer = NSEvent.mouseLocation
@@ -280,6 +365,7 @@ private final class QuickAccessPinWindowController: NSObject {
   func update(item: QuickAccessItem, imageOverride: NSImage? = nil) {
     stopZoomAnimationLoop()
     let image = imageOverride ?? Self.loadImage(for: item)
+    let needsExport = imageOverride != nil || !FileManager.default.fileExists(atPath: item.url.path)
     let screen = window.screen ?? ScreenUtility.activeScreen()
     let sizes = QuickAccessPinWindowSizing.sizes(for: image.size, on: screen)
     let newSize = state.update(
@@ -287,7 +373,8 @@ private final class QuickAccessPinWindowController: NSObject {
       image: image,
       thumbnail: item.thumbnail,
       baseSize: sizes.base,
-      maxSize: sizes.max
+      maxSize: sizes.max,
+      requiresImageExport: needsExport
     )
     targetZoomFactor = state.zoomFactor
     resize(to: newSize, animated: false)
@@ -311,12 +398,28 @@ private final class QuickAccessPinWindowController: NSObject {
     window.resumeMouseMonitors()
   }
 
+  var isVisible: Bool { window.isVisible }
+  var isLocked: Bool { state.isLocked }
+  var isKeyWindow: Bool { window.isKeyWindow }
+
+  func holdsFile(_ url: URL) -> Bool {
+    guard let stateURL = state.url?.standardizedFileURL else { return false }
+    return stateURL == url
+  }
+
+  func isCovered(by surfaces: [QuickAccessPinHoverCoverage.Surface]) -> Bool {
+    guard let number = CGWindowID.identifiable(window.windowNumber) else { return false }
+    let center = CGPoint(x: window.frame.midX, y: window.frame.midY)
+    return !QuickAccessPinHoverCoverage.isPinExposed(
+      at: center,
+      pinWindowNumber: number,
+      surfaces: surfaces
+    )
+  }
+
   // MARK: - Window wiring
 
   private func configureWindowCallbacks() {
-    window.onEscapeRequested = { [weak self] in
-      self?.handleEscapeRequested()
-    }
     window.onZoomStepRequested = { [weak self] step in
       self?.handleZoomStep(step)
     }
@@ -355,33 +458,36 @@ private final class QuickAccessPinWindowController: NSObject {
     onUserClose?(id)
   }
 
-  private func handleEscapeRequested() {
-    if QuickAccessPinWindowManager.shared.registerEscapePress() {
-      QuickAccessPinWindowManager.shared.dismissAllFromUser()
-    } else {
-      handleUserClose()
-    }
-  }
-
   // MARK: - Pin actions (shared by the context menu and double-click)
 
   private func copyToPasteboard() {
     if let text = state.text {
-      NSPasteboard.general.clearContents()
-      NSPasteboard.general.setString(text, forType: .string)
+      _ = QuickAccessPinTextCopy.deliver(
+        text,
+        to: .general,
+        onFallback: { fallback in
+          SmartCaptureClipboard.showCopyFallback(fallback, language: language)
+        }
+      )
       return
     }
     guard let image = state.image else { return }
     if let cgImage = Self.cgImage(from: image) {
-      SmartCaptureClipboard.copy(image: cgImage)
+      if !SmartCaptureClipboard.copy(image: cgImage) {
+        showAnnotationClipboardFailure()
+      }
     } else {
-      NSPasteboard.general.clearContents()
-      NSPasteboard.general.writeObjects([image])
+      let pasteboard = NSPasteboard.general
+      pasteboard.clearContents()
+      if !pasteboard.writeObjects([image]) {
+        showAnnotationClipboardFailure()
+      }
     }
   }
 
   private func recognizeText() {
     guard let image = state.image, let cgImage = Self.cgImage(from: image) else { return }
+    let generation = NSPasteboard.general.changeCount
     Task { [weak self] in
       guard let self else { return }
       let text: String
@@ -395,15 +501,24 @@ private final class QuickAccessPinWindowController: NSObject {
         SmartCaptureToast.shared.showOCRNoText(language: self.language)
         return
       }
-      NSPasteboard.general.clearContents()
-      NSPasteboard.general.setString(text, forType: .string)
-      SmartCaptureToast.shared.showOCRCopied(text: text, language: self.language)
+      _ = QuickAccessPinTextCopy.deliver(
+        text,
+        expectedChangeCount: generation,
+        to: .general,
+        onCopied: { _ in
+          SmartCaptureToast.shared.showOCRCopied(text: text, language: self.language)
+        },
+        onFallback: { fallback in
+          SmartCaptureClipboard.showCopyFallback(fallback, language: self.language)
+        }
+      )
     }
   }
 
   private func uploadImage() {
     guard let image = state.image, let cgImage = Self.cgImage(from: image) else { return }
     let language = self.language
+    guard ImageHostingUploadCoordinator.confirm(image: cgImage, language: language) else { return }
     guard ImageHostingUploadHUD.shared.begin(language: language) else {
       showMessage(
         title: AppText.value("scImageHostingUploadFailed", language: language),
@@ -418,7 +533,6 @@ private final class QuickAccessPinWindowController: NSObject {
           image: cgImage,
           onProgress: progressHandler
         )
-        ImageHostingClipboard.copy(urls: [result.publicURL])
         ImageHostingUploadHUD.shared.succeed(url: result.publicURL, language: language)
       } catch {
         ImageHostingUploadHUD.shared.fail(error: error, language: language)
@@ -429,7 +543,23 @@ private final class QuickAccessPinWindowController: NSObject {
   /// Annotate the pinned image in place: the pin window plays host to the
   /// annotation editor and swaps back to the pin surface when the edit ends.
   private func openAnnotation() {
-    guard let image = state.image, let cgImage = Self.cgImage(from: image) else { return }
+    guard annotationHostView == nil,
+          annotationRenderSessionID == nil,
+          let image = state.image,
+          let cgImage = Self.cgImage(from: image) else { return }
+    let screen = window.screen ?? ScreenUtility.activeScreen()
+    savedFrameBeforeAnnotation = window.frame
+    let editorSize = QuickAccessAnnotationEditorLayout.editorSize(
+      for: window.frame.size,
+      visibleFrame: screen.visibleFrame
+    )
+    let editorFrame = QuickAccessAnnotationEditorLayout.centeredFrame(
+      size: editorSize,
+      in: screen.visibleFrame
+    )
+    window.setFrame(editorFrame, display: true, animate: false)
+    let sessionID = UUID()
+    annotationSessionID = sessionID
     let model = SmartAnnotationModel(initialTool: .rectangle)
     let editor = NSHostingView(rootView: SmartAnnotationEditor(
       image: cgImage,
@@ -441,23 +571,45 @@ private final class QuickAccessPinWindowController: NSObject {
       },
       onComplete: { [weak self] in
         guard let self,
-              let annotated = SmartAnnotationRenderer.render(
-                image: cgImage,
-                annotations: model.annotations,
-                styles: model.styledAnnotations.map(\.style)
-              ) else { return }
-        self.state.updateImage(NSImage(
-          cgImage: annotated,
-          size: NSSize(width: annotated.width, height: annotated.height)
-        ))
-        self.restorePinContent()
+              self.annotationSessionID == sessionID,
+              self.annotationHostView != nil,
+              self.annotationRenderSessionID == nil,
+              !model.blocksExportForPendingPrivacy else { return }
+        self.annotationRenderSessionID = sessionID
+        let snapshot = QuickAccessPinAnnotationSnapshot(
+          image: cgImage,
+          annotations: model.annotations,
+          styles: model.styledAnnotations.map(\.style)
+        )
+        Task { [weak self] in
+          let annotated = await Task.detached(priority: .userInitiated) {
+            SmartAnnotationRenderer.render(
+              image: snapshot.image,
+              annotations: snapshot.annotations,
+              styles: snapshot.styles
+            )
+          }.value
+          guard let self else { return }
+          if self.annotationRenderSessionID == sessionID {
+            self.annotationRenderSessionID = nil
+          }
+          guard self.annotationSessionID == sessionID,
+                self.annotationHostView != nil,
+                let annotated else { return }
+          self.state.updateImage(NSImage(
+            cgImage: annotated,
+            size: NSSize(width: annotated.width, height: annotated.height)
+          ))
+          self.restorePinContent()
+        }
       },
       onCopyAndClose: { [weak self] in
-        self?.copyAndCloseAnnotation(image: cgImage, model: model)
+        self?.copyAndCloseAnnotation(image: cgImage, model: model, sessionID: sessionID)
       }
     ))
     annotationHostView = editor
     window.contentView = editor
+    editor.frame = NSRect(origin: .zero, size: editorFrame.size)
     window.makeKeyAndOrderFront(nil)
     window.updateMousePassthrough()
   }
@@ -465,24 +617,49 @@ private final class QuickAccessPinWindowController: NSObject {
   /// Copy the final render and leave the annotation editor only after the
   /// clipboard accepted it. The pin keeps the annotated image, so a successful
   /// Copy & Close never shows the pre-annotation picture afterwards.
-  private func copyAndCloseAnnotation(image: CGImage, model: SmartAnnotationModel) {
-    guard let annotated = SmartAnnotationRenderer.render(
+  private func copyAndCloseAnnotation(
+    image: CGImage,
+    model: SmartAnnotationModel,
+    sessionID: UUID
+  ) {
+    guard annotationHostView != nil,
+          annotationSessionID == sessionID,
+          annotationRenderSessionID == nil,
+          !model.blocksExportForPendingPrivacy else { return }
+    annotationRenderSessionID = sessionID
+    let snapshot = QuickAccessPinAnnotationSnapshot(
       image: image,
       annotations: model.annotations,
       styles: model.styledAnnotations.map(\.style)
-    ) else {
-      showAnnotationClipboardFailure()
-      return
+    )
+    Task { [weak self] in
+      let annotated = await Task.detached(priority: .userInitiated) {
+        SmartAnnotationRenderer.render(
+          image: snapshot.image,
+          annotations: snapshot.annotations,
+          styles: snapshot.styles
+        )
+      }.value
+      guard let self else { return }
+      if self.annotationRenderSessionID == sessionID {
+        self.annotationRenderSessionID = nil
+      }
+      guard self.annotationSessionID == sessionID,
+            self.annotationHostView != nil else { return }
+      guard let annotated else {
+        self.showAnnotationClipboardFailure()
+        return
+      }
+      guard SmartCaptureClipboard.copy(image: annotated) else {
+        self.showAnnotationClipboardFailure()
+        return
+      }
+      self.state.updateImage(NSImage(
+        cgImage: annotated,
+        size: NSSize(width: annotated.width, height: annotated.height)
+      ))
+      self.restorePinContent()
     }
-    guard SmartCaptureClipboard.copy(image: annotated) else {
-      showAnnotationClipboardFailure()
-      return
-    }
-    state.updateImage(NSImage(
-      cgImage: annotated,
-      size: NSSize(width: annotated.width, height: annotated.height)
-    ))
-    restorePinContent()
   }
 
   private func showAnnotationClipboardFailure() {
@@ -496,7 +673,13 @@ private final class QuickAccessPinWindowController: NSObject {
 
   private func restorePinContent() {
     annotationHostView = nil
-    window.contentView = hostingView(size: state.displaySize)
+    annotationSessionID = nil
+    annotationRenderSessionID = nil
+    if let savedFrameBeforeAnnotation {
+      window.setFrame(savedFrameBeforeAnnotation, display: true, animate: false)
+      self.savedFrameBeforeAnnotation = nil
+    }
+    window.contentView = hostingView(size: window.frame.size)
     window.makeKeyAndOrderFront(nil)
     window.updateMousePassthrough()
   }

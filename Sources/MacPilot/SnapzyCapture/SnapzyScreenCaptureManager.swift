@@ -15,6 +15,7 @@
 import AppKit
 import CoreGraphics
 import CoreMedia
+import Darwin
 import Foundation
 @preconcurrency import ScreenCaptureKit
 
@@ -76,16 +77,34 @@ final class SnapzyScreenCaptureManager {
         excludeDesktopIcons: Bool = false,
         excludeDesktopWidgets: Bool = false,
         excludeOwnApplication: Bool = false,
-        prefetchedContentTask: ShareableContentPrefetchTask? = nil
+        prefetchedContentTask: ShareableContentPrefetchTask? = nil,
+        language: AppLanguage = .system
     ) async throws -> [CGDirectDisplayID: FrozenDisplaySnapshot] {
         guard CGPreflightScreenCaptureAccess() else {
-            throw ScreenCaptureError.permissionRequired
+            throw ScreenCaptureError.captureFailed(
+                L10n.localized(
+                    "scCapturePermissionRequired",
+                    language: language,
+                    chinese: "需要屏幕录制权限才能截图。",
+                    english: "Screen Recording permission is required to take a screenshot."
+                )
+            )
         }
 
-        let content = try await loadShareableContent(prefetchedContentTask: prefetchedContentTask)
-        let screens = NSScreen.screens.filter { screen in
+        let content = try await loadShareableContent(
+            prefetchedContentTask: prefetchedContentTask,
+            language: language
+        )
+        let allScreens = NSScreen.screens
+        let availableDisplayIDs = Set(allScreens.compactMap(\.snapzyDisplayID))
+        let requestedDisplayIDs = displayIDs ?? availableDisplayIDs
+        let disconnected = requestedDisplayIDs.subtracting(availableDisplayIDs)
+        guard disconnected.isEmpty else {
+            throw SnapzyDisplaySnapshotError.displayDisconnected(disconnected.sorted(), language: language)
+        }
+        let screens = allScreens.filter { screen in
             guard let displayID = screen.snapzyDisplayID else { return false }
-            return displayIDs?.contains(displayID) ?? true
+            return requestedDisplayIDs.contains(displayID)
         }
         guard !screens.isEmpty else { throw ScreenCaptureError.noDisplayFound }
 
@@ -94,10 +113,13 @@ final class SnapzyScreenCaptureManager {
         // a large Mach-message footprint on macOS 26+.  Serialize the displays
         // so only one full-size capture is in flight at a time.
         var result: [CGDirectDisplayID: FrozenDisplaySnapshot] = [:]
+        var temporarilyUnavailable = Set<CGDirectDisplayID>()
         for screen in screens {
-            guard let displayID = screen.snapzyDisplayID,
-                  let display = content.displays.first(where: { $0.displayID == Int(displayID) })
-            else { continue }
+            guard let displayID = screen.snapzyDisplayID else { continue }
+            guard let display = content.displays.first(where: { $0.displayID == Int(displayID) }) else {
+                temporarilyUnavailable.insert(displayID)
+                continue
+            }
 
             let filter = makeFilter(
                 display: display,
@@ -129,6 +151,18 @@ final class SnapzyScreenCaptureManager {
                 image: image
             )
         }
+        guard temporarilyUnavailable.isEmpty else {
+            throw SnapzyDisplaySnapshotError.displaysTemporarilyUnavailable(
+                temporarilyUnavailable.sorted(),
+                language: language
+            )
+        }
+        try SnapzyDisplaySnapshotCoverage.validate(
+            requested: requestedDisplayIDs,
+            captured: Set(result.keys),
+            availableDisplayIDs: availableDisplayIDs,
+            language: language
+        )
         guard !result.isEmpty else { throw ScreenCaptureError.noDisplayFound }
         return result
     }
@@ -141,7 +175,8 @@ final class SnapzyScreenCaptureManager {
         rect: CGRect,
         showCursor: Bool = false,
         excludeOwnApplication: Bool = false,
-        prefetchedContentTask: ShareableContentPrefetchTask? = nil
+        prefetchedContentTask: ShareableContentPrefetchTask? = nil,
+        language: AppLanguage = .system
     ) async throws -> CGImage? {
         let intersectingIDs = Set(
             NSScreen.screens.compactMap { screen -> CGDirectDisplayID? in
@@ -159,7 +194,8 @@ final class SnapzyScreenCaptureManager {
             excludeDesktopIcons: false,
             excludeDesktopWidgets: false,
             excludeOwnApplication: excludeOwnApplication,
-            prefetchedContentTask: prefetchedContentTask
+            prefetchedContentTask: prefetchedContentTask,
+            language: language
         )
         let primaryDisplayID = snapshots.keys.first {
             snapshots[$0]?.screenFrame.intersects(rect) == true
@@ -174,11 +210,120 @@ final class SnapzyScreenCaptureManager {
         defer { session.invalidate() }
         let crop: FrozenAreaCropResult
         if intersectingIDs.count > 1 {
-            crop = try session.cropCompositeImage(for: selection)
+            crop = try session.cropCompositeImage(for: selection, language: language)
         } else {
-            crop = try session.cropImage(for: selection)
+            crop = try session.cropImage(for: selection, language: language)
         }
         return crop.image
+    }
+
+    /// Captures one selected application window by its window number so an
+    /// occluding window can never leak into the delivered pixels. If neither
+    /// ScreenCaptureKit nor the window-number Core Graphics path can produce
+    /// the window image, this throws instead of falling back to the frozen
+    /// desktop rectangle.
+    func captureWindowImage(
+        for target: WindowCaptureTarget,
+        retainedPopover: ImmediateMenuBarPopoverCapture? = nil,
+        prefetchedContentTask: ShareableContentPrefetchTask? = nil,
+        language: AppLanguage = .system
+    ) async throws -> FrozenAreaCropResult {
+        if let retainedPopover, retainedPopover.target.windowID == target.windowID {
+            return FrozenAreaCropResult(
+                image: retainedPopover.image,
+                scaleFactor: retainedPopover.scaleFactor,
+                screenRect: target.frame
+            )
+        }
+        guard CGPreflightScreenCaptureAccess() else {
+            throw SnapzyWindowCaptureError.permissionRequired(language: language)
+        }
+
+        let content: SCShareableContent
+        do {
+            content = try await ShareableContentLoader.load(
+                prefetchedContentTask: prefetchedContentTask
+            ).value
+        } catch let error as ShareableContentLoadError {
+            switch error {
+            case .permissionRequired:
+                throw SnapzyWindowCaptureError.permissionRequired(language: language)
+            case .unavailable:
+                throw SnapzyWindowCaptureError.unavailable(language: language)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw SnapzyWindowCaptureError.unavailable(language: language)
+        }
+
+        if let window = content.windows.first(where: { $0.windowID == target.windowID }),
+           WindowCaptureSelectionPolicy.matchesTargetWindow(
+               ownerPID: window.owningApplication?.processID,
+               isOnScreen: window.isOnScreen,
+               expectedOwnerPID: target.ownerPID
+           ) {
+            let filter = SCContentFilter(desktopIndependentWindow: window)
+            let scaleFactor = windowOutputScale(for: window, filter: filter)
+            let screen = NSScreen.screens.first(where: { $0.frame.intersects(target.frame) })
+                ?? NSScreen.screens.first(where: { $0.displayID == target.displayID })
+            let configuration = SnapzyCaptureConfiguration.display(
+                width: max(1, Int((window.frame.width * scaleFactor).rounded())),
+                height: max(1, Int((window.frame.height * scaleFactor).rounded())),
+                showsCursor: false,
+                colorSpaceName: screen.flatMap { preferredCaptureColorSpaceName(for: $0) }
+            )
+            configuration.scalesToFit = true
+            do {
+                let image = try await Self.captureImageCompat(
+                    contentFilter: filter,
+                    configuration: configuration
+                )
+                guard image.width > 0, image.height > 0 else {
+                    throw SnapzyWindowCaptureError.unavailable(language: language)
+                }
+                guard Self.isWindowStillPresent(
+                    windowID: target.windowID,
+                    expectedOwnerPID: target.ownerPID
+                ) else {
+                    throw SnapzyWindowCaptureError.changed(language: language)
+                }
+                let imageScale = Self.imageScaleFactor(
+                    for: image,
+                    screenFrame: target.frame,
+                    fallback: scaleFactor
+                )
+                return FrozenAreaCropResult(
+                    image: image,
+                    scaleFactor: imageScale,
+                    screenRect: target.frame
+                )
+            } catch let error as SnapzyWindowCaptureError {
+                throw error
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Try the window-number Core Graphics path below; never crop
+                // the frozen desktop rectangle as a fallback.
+            }
+        }
+
+        guard let image = Self.captureWindowViaCoreGraphics(windowID: target.windowID),
+              Self.isWindowStillPresent(windowID: target.windowID, expectedOwnerPID: target.ownerPID)
+        else {
+            throw SnapzyWindowCaptureError.unavailable(language: language)
+        }
+        let fallbackScale = NSScreen.screens.first(where: { $0.displayID == target.displayID })?.backingScaleFactor ?? 1
+        let imageScale = Self.imageScaleFactor(
+            for: image,
+            screenFrame: target.frame,
+            fallback: fallbackScale
+        )
+        return FrozenAreaCropResult(
+            image: image,
+            scaleFactor: imageScale,
+            screenRect: target.frame
+        )
     }
 
     // MARK: - Snapzy capture-core helpers
@@ -206,16 +351,37 @@ final class SnapzyScreenCaptureManager {
     }
 
     private func loadShareableContent(
-        prefetchedContentTask: ShareableContentPrefetchTask?
+        prefetchedContentTask: ShareableContentPrefetchTask?,
+        language: AppLanguage
     ) async throws -> SCShareableContent {
-        if let prefetchedContentTask {
-            do {
-                let box = try await prefetchedContentTask.task.value
-                return box.value
+        do {
+            return try await ShareableContentLoader.load(prefetchedContentTask: prefetchedContentTask).value
+        } catch let error as ShareableContentLoadError {
+            switch error {
+            case .permissionRequired:
+                throw ScreenCaptureError.captureFailed(
+                    L10n.localized(
+                        "scCapturePermissionRequired",
+                        language: language,
+                        chinese: "需要屏幕录制权限才能截图。",
+                        english: "Screen Recording permission is required to take a screenshot."
+                    )
+                )
+            case .unavailable:
+                throw ScreenCaptureError.captureFailed(
+                    L10n.localized(
+                        "scCaptureContentUnavailable",
+                        language: language,
+                        chinese: "无法读取屏幕内容，请重试。",
+                        english: "Couldn't read the screen content. Try again."
+                    )
+                )
             }
-            catch { /* Fall through to a fresh query. */ }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw error
         }
-        return try await SCShareableContent.current
     }
 
     private func makeFilter(
@@ -247,6 +413,58 @@ final class SnapzyScreenCaptureManager {
         let widthScale = CGFloat(display.width) / max(screen.frame.width, 1)
         let heightScale = CGFloat(display.height) / max(screen.frame.height, 1)
         return max(widthScale, heightScale, screen.backingScaleFactor, 1)
+    }
+
+    private func windowOutputScale(for window: SCWindow, filter: SCContentFilter) -> CGFloat {
+        let midpoint = CGPoint(x: window.frame.midX, y: window.frame.midY)
+        let screen = NSScreen.screens.first { $0.frame.contains(midpoint) } ?? NSScreen.main
+        var pointPixelScale: CGFloat?
+        if #available(macOS 14.0, *) {
+            pointPixelScale = CGFloat(filter.pointPixelScale)
+        }
+        return CaptureDisplayResolver.outputScale(
+            screenBackingScale: screen?.backingScaleFactor ?? 2,
+            pointPixelScale: pointPixelScale
+        )
+    }
+
+    private nonisolated static func isWindowStillPresent(
+        windowID: CGWindowID,
+        expectedOwnerPID: Int32?
+    ) -> Bool {
+        guard let infoList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]],
+        let info = infoList.first(where: { entry in
+            guard let number = entry[kCGWindowNumber as String] as? NSNumber else { return false }
+            return CGWindowID(number.uint32Value) == windowID
+        })
+        else { return false }
+        let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+        let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+        return alpha > 0 && WindowCaptureSelectionPolicy.matchesTargetWindow(
+            ownerPID: ownerPID,
+            isOnScreen: true,
+            expectedOwnerPID: expectedOwnerPID
+        )
+    }
+
+    private nonisolated static func captureWindowViaCoreGraphics(windowID: CGWindowID) -> CGImage? {
+        typealias CaptureFunction = @convention(c) (
+            CGRect, UInt32, UInt32, UInt32
+        ) -> CGImage?
+        guard let handle = dlopen(
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+            RTLD_LAZY
+        ), let symbol = dlsym(handle, "CGWindowListCreateImage") else { return nil }
+        let capture = unsafeBitCast(symbol, to: CaptureFunction.self)
+        return capture(
+            .null,
+            CGWindowListOption.optionIncludingWindow.rawValue,
+            windowID,
+            CGWindowImageOption([.bestResolution, .boundsIgnoreFraming]).rawValue
+        )
     }
 
     private func makeDisplayConfiguration(

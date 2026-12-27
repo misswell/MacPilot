@@ -106,6 +106,19 @@ final class AreaSelectionMagnifier {
   /// Hex value of the pixel under the cursor as of the last `update(at:...)` call.
   private(set) var lastHexColor: String?
 
+  /// Clipboard surface for sampled colors. Production uses the system
+  /// pasteboard; tests inject an isolated one.
+  var clipboardPasteboard: NSPasteboard = .general
+  /// B07: when the clipboard write fails, offer the real sampled value in a
+  /// selectable fallback instead of pretending it was copied.
+  var copyFallbackHandler: ((String) -> Void)?
+  /// Optional explicit language; falls back to the selection window's active
+  /// language so the fallback panel matches the rest of the overlay.
+  var language: AppLanguage?
+  #if DEBUG
+  var forceCopyFailureForTesting = false
+  #endif
+
   // Disables default layer animations
   private let disabledActions: [String: CAAction] = [
     kCAOnOrderIn: NSNull(),
@@ -131,11 +144,11 @@ final class AreaSelectionMagnifier {
   }
 
   private var copyHintPrefixText: String {
-    L10n.ScreenCapture.magnifierCopyColorHintPrefix
+    L10n.ScreenCapture.magnifierCopyColorHintPrefixText(language: language ?? .system)
   }
 
   private var copyHintText: String {
-    L10n.ScreenCapture.magnifierCopyColorHintSuffix
+    L10n.ScreenCapture.magnifierCopyColorHintSuffixText(language: language ?? .system)
   }
 
   func setupLayersIfNeeded(in rootLayer: CALayer, contentsScale: CGFloat) {
@@ -570,17 +583,29 @@ final class AreaSelectionMagnifier {
 
   /// Copies the currently sampled pixel's hex value to the clipboard, flashing a brief
   /// confirmation in place of the copy hint. Returns false if the magnifier isn't active.
+  @MainActor
   @discardableResult
   func copyColorToClipboard() -> Bool {
-    guard showsColorPanel, zoom > 1.0, let hex = lastHexColor,
-          let hintPrefixText = hintPrefixTextLayer,
+    guard showsColorPanel, zoom > 1.0, let hex = lastHexColor else { return false }
+
+    #if DEBUG
+    let forcedFailure = forceCopyFailureForTesting
+    #else
+    let forcedFailure = false
+    #endif
+    guard !forcedFailure, SmartCaptureClipboard.copyText(hex, to: clipboardPasteboard) else {
+      if let copyFallbackHandler {
+        copyFallbackHandler(hex)
+      } else {
+        SmartCaptureClipboard.showCopyFallback(hex, language: language ?? .system)
+      }
+      return false
+    }
+
+    guard let hintPrefixText = hintPrefixTextLayer,
           let keyCapBackground = hintKeyCapBackgroundLayer,
           let keyCapText = hintKeyCapTextLayer,
-          let hintText = hintTextLayer else { return false }
-
-    let pasteboard = NSPasteboard.general
-    pasteboard.clearContents()
-    pasteboard.setString(hex, forType: .string)
+          let hintText = hintTextLayer else { return true }
 
     copiedFeedbackWorkItem?.cancel()
 
@@ -591,7 +616,7 @@ final class AreaSelectionMagnifier {
     hintPrefixText.isHidden = true
     keyCapBackground.isHidden = true
     keyCapText.isHidden = true
-    hintText.string = L10n.ScreenCapture.magnifierColorCopiedFeedback
+    hintText.string = L10n.ScreenCapture.magnifierColorCopiedFeedbackText(language: language ?? .system)
     hintText.frame = CGRect(
       x: panelHorizontalPadding, y: hintText.frame.minY,
       width: magnifierSize - panelHorizontalPadding * 2, height: hintText.frame.height

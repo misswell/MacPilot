@@ -196,6 +196,9 @@ struct RecentRegressionTests {
             defer: false
         )
         window.contentView = host
+        // Keep the AppKit responder chain and SwiftUI layout active without
+        // flashing the annotation test fixture over another application.
+        window.alphaValue = 0
         window.makeKeyAndOrderFront(nil)
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         return window

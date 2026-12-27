@@ -1,5 +1,13 @@
 # 问题与修复速记
 
+## 2026-12-27 截图三阶段回归（待实机验收）
+
+- 部分截断图片仍可被系统解码，PNG 检查又会误链本机单架构压缩库 → 校验文件结构、PNG 块校验值及完整解码，使用本地查表同时支持两种架构 → `CaptureArtifactStoreTests.truncatedImageFailsFullDecodeValidation`、`Scripts/preflight-ci.sh --skip-ios`。
+
+- 手动图过期、同名写入互相覆盖、移除历史误删原件 → 区分保留策略，串行提交同名文件，核对文件身份，移除记录与移到废纸篓分开 → `ScreenCaptureTests`、`CaptureArtifactStoreTests`、`ScreenCaptureClipboardRegressionTests`。
+- 标注或卡片交付失败后画面消失、迟到的结果覆盖剪贴板 → 输出成功才关闭，保留可重试的编辑结果，核对会话与剪贴板代次 → `SnapzyCaptureTests`、`QuickAccessAnnotationTransactionTests`、`ImageHostingTests`。
+- 选区刷新、窗口遮挡、输入中的文字和导出不一致 → 统一画面来源、提交时机与按键上下文，补齐捕获和工具状态验证 → [三阶段验收](acceptance/screenshot-workflow-2026-12-27.md)。
+
 ## 2026-12-26 代码审查的 18 项修复（待 Beta 发布）
 
 - P1 ① 清理截图时误删日期目录 → 只删带当前文件归属标记且无租约的过期截图，保留旧文件和链接 → `ScreenCaptureTests`。

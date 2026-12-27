@@ -184,6 +184,33 @@ final class QuickAccessPanelController {
     panel.updatePassthroughRegion(itemCount: visibleItemCount, scale: overlayScale)
   }
 
+  /// Expand a compact card panel so the embedded annotation toolbar fits and
+  /// the action column stays reachable. The card layout is recomputed from the
+  /// manager's settings when the editor closes.
+  func enterAnnotationEditorLayout() {
+    guard let panel else { return }
+    let screen = panel.screen ?? screenAnchor.screen
+    let size = QuickAccessAnnotationEditorLayout.editorSize(
+      for: panel.frame.size,
+      visibleFrame: screen.visibleFrame
+    )
+    let frame = QuickAccessAnnotationEditorLayout.centeredFrame(
+      size: size,
+      in: screen.visibleFrame
+    )
+    panel.setFrame(frame, display: true, animate: false)
+    panel.contentView?.frame = NSRect(origin: .zero, size: frame.size)
+  }
+
+  func restoreCardLayout(size: CGSize) {
+    guard let panel else { return }
+    let origin = position.calculateOrigin(for: size, on: screenAnchor.screen, padding: padding)
+    let frame = NSRect(origin: origin, size: size)
+    panel.setFrame(frame, display: true, animate: false)
+    panel.contentView?.frame = NSRect(origin: .zero, size: size)
+    panel.updatePassthroughRegion(itemCount: visibleItemCount, scale: overlayScale)
+  }
+
   /// Hide panel with slide-out animation
   func hide() {
     guard let panel = panel else {

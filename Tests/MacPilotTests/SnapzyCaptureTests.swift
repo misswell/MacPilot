@@ -1,4 +1,5 @@
 import CoreGraphics
+import Carbon.HIToolbox
 import Foundation
 import AppKit
 import SwiftUI
@@ -243,6 +244,7 @@ struct SnapzyCaptureTests {
         var manualBegan: [CGPoint] = []
         var manualChanged: [CGPoint] = []
         var manualEnded: [CGPoint] = []
+        var selectedWindows: [WindowCaptureTarget] = []
         var displayActivationRequests = 0
 
         func overlayView(
@@ -267,7 +269,9 @@ struct SnapzyCaptureTests {
         }
 
         func overlayView(_ view: AreaSelectionOverlayView, didSelectRect rect: CGRect) {}
-        func overlayView(_ view: AreaSelectionOverlayView, didSelectWindow target: WindowCaptureTarget) {}
+        func overlayView(_ view: AreaSelectionOverlayView, didSelectWindow target: WindowCaptureTarget) {
+            selectedWindows.append(target)
+        }
         func overlayView(_ view: AreaSelectionOverlayView, didRequestAction action: AreaSelectionAction) {}
         func overlayView(_ view: AreaSelectionOverlayView, didChangeSelectionRect rect: CGRect) {}
         func overlayViewDidCancel(_ view: AreaSelectionOverlayView) {}
@@ -1935,5 +1939,858 @@ struct SnapzyCaptureTests {
             scaleFactor: 2
         )
         #expect(untouched == source)
+    }
+
+    private func pixelComponents(
+        in image: CGImage,
+        x: Int,
+        y: Int
+    ) -> (red: CGFloat, green: CGFloat, blue: CGFloat, alpha: CGFloat) {
+        let rep = NSBitmapImageRep(cgImage: image)
+        guard let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else {
+            return (0, 0, 0, 0)
+        }
+        return (color.redComponent, color.greenComponent, color.blueComponent, color.alphaComponent)
+    }
+
+    private func windowCandidate(
+        id: CGWindowID,
+        frame: CGRect,
+        displayID: CGDirectDisplayID,
+        ownerPID: Int32? = 100
+    ) -> WindowSelectionCandidate {
+        WindowSelectionCandidate(
+            target: WindowCaptureTarget(
+                windowID: id,
+                frame: frame,
+                displayID: displayID,
+                title: "Window \(id)",
+                bundleIdentifier: "com.example.window\(id)",
+                ownerPID: ownerPID
+            ),
+            ownerName: "Example",
+            windowLayer: 0
+        )
+    }
+
+    private func keyEvent(
+        windowNumber: Int,
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags = [],
+        characters: String,
+        type: NSEvent.EventType = .keyDown
+    ) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(
+            with: type,
+            location: .zero,
+            modifierFlags: modifiers,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: windowNumber,
+            context: nil,
+            characters: characters,
+            charactersIgnoringModifiers: characters,
+            isARepeat: false,
+            keyCode: keyCode
+        ))
+    }
+
+    @Test func shadowFollowsTheAlphaSilhouetteAndKeepsTransparentInterior() throws {
+        let transparent = image(
+            width: 40,
+            height: 30,
+            color: CGColor(red: 0, green: 0, blue: 0, alpha: 0)
+        )
+        let transparentShadow = try #require(
+            SmartCaptureOutputStyling.apply(
+                to: transparent,
+                style: SmartCaptureOutputStyle(roundedCorners: false, cornerRadius: 0, shadow: true),
+                scaleFactor: 2
+            )
+        )
+        #expect(transparentShadow.width == transparent.width + 72)
+        #expect(transparentShadow.height == transparent.height + 72)
+        #expect(pixelComponents(in: transparentShadow, x: transparentShadow.width / 2, y: transparentShadow.height / 2).alpha == 0)
+
+        let light = image(
+            width: 40,
+            height: 30,
+            color: CGColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1)
+        )
+        let styled = SmartCaptureOutputStyling.apply(
+            to: light,
+            style: SmartCaptureOutputStyle(roundedCorners: true, cornerRadius: 6, shadow: true),
+            scaleFactor: 2
+        )
+        let center = pixelComponents(in: styled, x: styled.width / 2, y: styled.height / 2)
+        #expect(center.alpha > 0.99)
+        #expect(center.red > 0.85)
+        let corners = [
+            (36, 36), (styled.width - 37, 36),
+            (36, styled.height - 37), (styled.width - 37, styled.height - 37),
+        ]
+        for (x, y) in corners {
+            #expect(
+                pixelComponents(in: styled, x: x, y: y).alpha < 0.95,
+                "a rounded transparent corner must not be filled with opaque black"
+            )
+        }
+    }
+
+    @Test func crossDisplayRefreshIsAtomicAndRejectsPartialFrames() throws {
+        let oldLeft = FrozenDisplaySnapshot(
+            displayID: 1,
+            screenFrame: CGRect(x: 0, y: 0, width: 100, height: 100),
+            scaleFactor: 1,
+            colorSpaceName: nil,
+            image: image(width: 100, height: 100, color: CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+        )
+        let oldRight = FrozenDisplaySnapshot(
+            displayID: 2,
+            screenFrame: CGRect(x: 100, y: 0, width: 100, height: 100),
+            scaleFactor: 1,
+            colorSpaceName: nil,
+            image: image(width: 100, height: 100, color: CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+        )
+        let newLeft = FrozenDisplaySnapshot(
+            displayID: 1,
+            screenFrame: oldLeft.screenFrame,
+            scaleFactor: 1,
+            colorSpaceName: nil,
+            image: image(width: 100, height: 100, color: CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        )
+        let newRight = FrozenDisplaySnapshot(
+            displayID: 2,
+            screenFrame: oldRight.screenFrame,
+            scaleFactor: 1,
+            colorSpaceName: nil,
+            image: image(width: 100, height: 100, color: CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        )
+        let session = FrozenAreaCaptureSession.fromSnapshots([oldLeft, oldRight])
+
+        #expect(!session.replaceSnapshots([newLeft]))
+        let retainedLeft = try #require(session.backdrop(for: 1)?.image)
+        let retainedRight = try #require(session.backdrop(for: 2)?.image)
+        #expect(pixelComponents(in: retainedLeft, x: 50, y: 50).blue > 0.9)
+        #expect(pixelComponents(in: retainedRight, x: 50, y: 50).blue > 0.9)
+
+        #expect(session.replaceSnapshots([newLeft, newRight]))
+        let refreshedLeft = try #require(session.backdrop(for: 1)?.image)
+        let refreshedRight = try #require(session.backdrop(for: 2)?.image)
+        #expect(pixelComponents(in: refreshedLeft, x: 50, y: 50).red > 0.9)
+        #expect(pixelComponents(in: refreshedRight, x: 50, y: 50).red > 0.9)
+    }
+
+    @Test func displayCoverageDistinguishesDisconnectedFromTemporarilyUnavailableDisplays() {
+        do {
+            try SnapzyDisplaySnapshotCoverage.validate(
+                requested: [1, 2],
+                captured: [1],
+                availableDisplayIDs: [1, 2],
+                language: .english
+            )
+            Issue.record("a missing captured display must fail")
+        } catch let error as SnapzyDisplaySnapshotError {
+            #expect(error == .displaysTemporarilyUnavailable([2], language: .english))
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
+
+        do {
+            try SnapzyDisplaySnapshotCoverage.validate(
+                requested: [1, 2],
+                captured: [1],
+                availableDisplayIDs: [1],
+                language: .simplifiedChinese
+            )
+            Issue.record("a disconnected display must fail")
+        } catch let error as SnapzyDisplaySnapshotError {
+            #expect(error == .displayDisconnected([2], language: .simplifiedChinese))
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
+
+        #expect(throws: Never.self) {
+            try SnapzyDisplaySnapshotCoverage.validate(
+                requested: [1, 2],
+                captured: [1, 2],
+                availableDisplayIDs: [1, 2],
+                language: .english
+            )
+        }
+    }
+
+    @Test func shareableContentRetryIsBoundedAndStopsOnPermissionOrCancellation() async throws {
+        actor Attempts {
+            var prefetched = 0
+            var fresh = 0
+            func bumpPrefetched() { prefetched += 1 }
+            func bumpFresh() { fresh += 1 }
+        }
+        struct SampleError: Error, Sendable {}
+
+        #expect(ShareableContentRetryPolicy.maximumAttempts == 2)
+
+        let successAttempts = Attempts()
+        let value: Int = try await ShareableContentRetryPolicy.load(
+            prefetched: {
+                await successAttempts.bumpPrefetched()
+                throw SampleError()
+            },
+            freshQuery: {
+                await successAttempts.bumpFresh()
+                return 42
+            },
+            preflightPermission: { true },
+            waitBeforeRetry: {}
+        )
+        #expect(value == 42)
+        #expect(await successAttempts.prefetched == 1)
+        #expect(await successAttempts.fresh == 1)
+
+        let failingAttempts = Attempts()
+        do {
+            _ = try await ShareableContentRetryPolicy.load(
+                prefetched: {
+                    await failingAttempts.bumpPrefetched()
+                    throw SampleError()
+                },
+                freshQuery: {
+                    await failingAttempts.bumpFresh()
+                    throw SampleError()
+                },
+                preflightPermission: { true },
+                waitBeforeRetry: {}
+            ) as Int
+            Issue.record("persistent failures must surface")
+        } catch let error as ShareableContentLoadError {
+            #expect(error == .unavailable)
+        }
+        #expect(await failingAttempts.prefetched == 1)
+        #expect(await failingAttempts.fresh == 1, "only one bounded fresh retry is allowed")
+
+        let permissionAttempts = Attempts()
+        do {
+            _ = try await ShareableContentRetryPolicy.load(
+                prefetched: {
+                    await permissionAttempts.bumpPrefetched()
+                    throw SampleError()
+                },
+                freshQuery: {
+                    await permissionAttempts.bumpFresh()
+                    return 7
+                },
+                preflightPermission: { false },
+                waitBeforeRetry: {}
+            ) as Int
+            Issue.record("missing permission must surface separately")
+        } catch let error as ShareableContentLoadError {
+            #expect(error == .permissionRequired)
+        }
+        #expect(await permissionAttempts.fresh == 0)
+
+        let cancelAttempts = Attempts()
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        let task = Task { () -> Int in
+            try await ShareableContentRetryPolicy.load(
+                prefetched: {
+                    continuation.yield()
+                    try await Task.sleep(for: .seconds(30))
+                    return 1
+                },
+                freshQuery: {
+                    await cancelAttempts.bumpFresh()
+                    return 2
+                },
+                preflightPermission: { true },
+                waitBeforeRetry: {}
+            )
+        }
+        var iterator = stream.makeAsyncIterator()
+        _ = await iterator.next()
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("cancellation must abort the query")
+        } catch is CancellationError {
+        } catch {
+            Issue.record("unexpected cancellation error: \(error)")
+        }
+        #expect(await cancelAttempts.fresh == 0)
+    }
+
+    @Test @MainActor func loadingWindowClickRemembersTheOriginalPointAndDeliversOnce() throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main, let displayID = screen.displayID else { return }
+        let window = AreaSelectionWindow(screen: screen, pooled: true)
+        defer { window.close() }
+        let overlay = window.overlayView
+        let recorder = OverlaySelectionRecorder()
+        overlay.delegate = recorder
+        overlay.setLivePassthroughInputEnabled(true)
+        overlay.setInteractionMode(.applicationWindow)
+        overlay.setWindowSelectionSnapshot(nil, state: .loading)
+
+        let pointA = CGPoint(x: screen.frame.minX + 120, y: screen.frame.minY + 120)
+        let pointB = CGPoint(x: screen.frame.minX + 420, y: screen.frame.minY + 320)
+        let frameA = CGRect(x: pointA.x - 20, y: pointA.y - 20, width: 180, height: 140)
+        let frameB = CGRect(x: pointB.x - 20, y: pointB.y - 20, width: 180, height: 140)
+        let candidateA = windowCandidate(id: 11, frame: frameA, displayID: displayID)
+        let candidateB = windowCandidate(id: 22, frame: frameB, displayID: displayID)
+
+        overlay.handleLivePassthroughMouseDown(atScreenPoint: pointA)
+        overlay.handleLivePassthroughMouseDragged(atScreenPoint: pointB)
+        overlay.handleLivePassthroughMouseUp(atScreenPoint: pointB)
+        overlay.setWindowSelectionSnapshot(
+            WindowSelectionSnapshot(orderedCandidates: [candidateA, candidateB]),
+            state: .ready
+        )
+        #expect(recorder.selectedWindows == [candidateA.target])
+        #expect(recorder.manualBegan.isEmpty)
+
+        overlay.setWindowSelectionSnapshot(
+            WindowSelectionSnapshot(orderedCandidates: [candidateA, candidateB]),
+            state: .ready
+        )
+        #expect(recorder.selectedWindows.count == 1)
+    }
+
+    @Test @MainActor func loadingWindowMissOrFailureEntersManualSelectionAtTheOriginalClick() throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main, let displayID = screen.displayID else { return }
+        let window = AreaSelectionWindow(screen: screen, pooled: true)
+        defer { window.close() }
+        let overlay = window.overlayView
+        let recorder = OverlaySelectionRecorder()
+        overlay.delegate = recorder
+        overlay.setLivePassthroughInputEnabled(true)
+        overlay.setInteractionMode(.applicationWindow)
+
+        let click = CGPoint(x: screen.frame.minX + 180, y: screen.frame.minY + 160)
+        let expectedLocal = overlay.convert(window.convertPoint(fromScreen: click), from: nil)
+
+        overlay.setWindowSelectionSnapshot(nil, state: .loading)
+        overlay.handleLivePassthroughMouseDown(atScreenPoint: click)
+        overlay.handleLivePassthroughMouseUp(atScreenPoint: click)
+        overlay.setWindowSelectionSnapshot(WindowSelectionSnapshot(orderedCandidates: []), state: .ready)
+        #expect(recorder.selectedWindows.isEmpty)
+        #expect(recorder.manualBegan == [expectedLocal])
+
+        recorder.manualBegan.removeAll()
+        overlay.setInteractionMode(.applicationWindow)
+        overlay.setWindowSelectionSnapshot(nil, state: .loading)
+        overlay.handleLivePassthroughMouseDown(atScreenPoint: click)
+        overlay.handleLivePassthroughMouseUp(atScreenPoint: click)
+        overlay.setWindowSelectionSnapshot(nil, state: .failed)
+        #expect(recorder.selectedWindows.isEmpty)
+        #expect(recorder.manualBegan == [expectedLocal])
+
+        recorder.manualBegan.removeAll()
+        overlay.setInteractionMode(.applicationWindow)
+        overlay.setWindowSelectionSnapshot(nil, state: .loading)
+        overlay.handleLivePassthroughMouseDown(atScreenPoint: click)
+        overlay.setWindowSelectionSnapshot(nil, state: .failed)
+        let drag = CGPoint(x: click.x + 120, y: click.y + 80)
+        overlay.handleLivePassthroughMouseDragged(atScreenPoint: drag)
+        overlay.handleLivePassthroughMouseUp(atScreenPoint: drag)
+        #expect(recorder.manualBegan == [expectedLocal])
+        #expect(recorder.manualChanged.count == 1)
+        #expect(recorder.manualEnded.count == 1)
+
+        _ = displayID
+    }
+
+    @Test @MainActor func returnKeyStagesOneApplicationWindowClickWhileLoading() throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main, let displayID = screen.displayID else { return }
+        let window = AreaSelectionWindow(screen: screen, pooled: true)
+        defer { window.close() }
+        let overlay = window.overlayView
+        let recorder = OverlaySelectionRecorder()
+        overlay.delegate = recorder
+        overlay.setLivePassthroughInputEnabled(true)
+        overlay.setInteractionMode(.applicationWindow)
+        overlay.setWindowSelectionSnapshot(nil, state: .loading)
+
+        let pointer = CGPoint(x: screen.frame.minX + 240, y: screen.frame.minY + 220)
+        overlay.handleLivePassthroughMouseMoved(atScreenPoint: pointer)
+        let candidate = windowCandidate(
+            id: 33,
+            frame: CGRect(x: pointer.x - 30, y: pointer.y - 30, width: 180, height: 140),
+            displayID: displayID
+        )
+        overlay.keyDown(with: try keyEvent(windowNumber: window.windowNumber, keyCode: UInt16(kVK_Return), characters: "\r"))
+        overlay.setWindowSelectionSnapshot(
+            WindowSelectionSnapshot(orderedCandidates: [candidate]),
+            state: .ready
+        )
+        #expect(recorder.selectedWindows == [candidate.target])
+        #expect(recorder.manualBegan.isEmpty)
+    }
+
+    @Test @MainActor func activeRefreshReplacesVisibleBackdropWhileLateFirstFrameStaysDeferred() throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main, let displayID = screen.displayID else { return }
+        let window = AreaSelectionWindow(screen: screen, pooled: true)
+        defer { window.close() }
+        let overlay = window.overlayView
+        let selection = CGRect(
+            x: screen.frame.minX + 120,
+            y: screen.frame.minY + 120,
+            width: 180,
+            height: 120
+        )
+        overlay.showSelectionResult(screenRect: selection, showsActions: true, actionHandler: { _ in })
+        let late = AreaSelectionBackdrop(
+            displayID: displayID,
+            image: image(width: 4, height: 4),
+            scaleFactor: 1
+        )
+        overlay.applyBackdrop(late)
+        #expect(overlay.testSnapshotLayer.contents == nil)
+
+        let refreshed = AreaSelectionBackdrop(
+            displayID: displayID,
+            image: image(width: 8, height: 8, color: CGColor(red: 1, green: 0, blue: 0, alpha: 1)),
+            scaleFactor: 2
+        )
+        overlay.applyRefreshedBackdrop(refreshed)
+        #expect(overlay.testSnapshotLayer.contents != nil)
+        #expect(overlay.testCurrentBackdropImage?.width == 8)
+        overlay.hideSelectionResult()
+        #expect(overlay.testCurrentBackdropImage?.width == 8, "the stale late frame must not overwrite the refreshed frame")
+
+        overlay.showSelectionResult(screenRect: selection, showsActions: true, actionHandler: { _ in })
+        window.setReceivesKeyboardInput(true)
+        window.setPanelHiddenForRefresh(true)
+        window.setPanelHiddenForRefresh(false)
+        #expect(window.testPresentationEvents.contains("orderFrontRegardless"))
+        #expect(window.testPresentationEvents.contains("makeKey"))
+    }
+
+    @Test @MainActor func firstFrameRecalculatesFinalizedPixelSizeWithoutSwappingTheBackdrop() throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main, let displayID = screen.displayID else { return }
+        let window = AreaSelectionWindow(screen: screen, pooled: true)
+        defer { window.close() }
+        let overlay = window.overlayView
+        let selection = CGRect(
+            x: screen.frame.minX + 120,
+            y: screen.frame.minY + 120,
+            width: 180,
+            height: 120
+        )
+        overlay.showSelectionResult(screenRect: selection, showsActions: true, actionHandler: { _ in })
+        #expect(overlay.testSelectionDimensionText?.contains("pt") == true)
+        overlay.applyBackdrop(AreaSelectionBackdrop(
+            displayID: displayID,
+            image: image(width: 8, height: 8),
+            scaleFactor: 2
+        ))
+        #expect(overlay.testSnapshotLayer.contents == nil)
+        overlay.updateFinalizedPixelSize(CGSize(width: 360, height: 240))
+        #expect(overlay.testSelectionDimensionText?.contains("360 × 240 px") == true)
+        #expect(overlay.testSnapshotLayer.contents == nil)
+    }
+
+    @Test @MainActor func draggingToolbarCannotCoverTheSideActionRail() throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main else { return }
+        let window = AreaSelectionWindow(screen: screen, pooled: true)
+        defer { window.close() }
+        let selection = CGRect(
+            x: screen.frame.minX + screen.frame.width * 0.42,
+            y: screen.frame.minY + screen.frame.height * 0.35,
+            width: screen.frame.width * 0.24,
+            height: screen.frame.height * 0.2
+        )
+        window.overlayView.showSelectionResult(
+            screenRect: selection,
+            showsActions: true,
+            actionHandler: { _ in }
+        )
+        let cards = window.overlayView.subviews.compactMap { $0 as? AreaSelectionActionBar }
+        let deck = try #require(cards.first {
+            $0.chipButtons.contains { $0.toolTip == AppText.value("scAnnotationRectangle", language: .system) }
+        })
+        let rail = try #require(cards.first {
+            $0.chipButtons.contains { $0.toolTip == AppText.value("scPin", language: .system) }
+        })
+        let dragTitle = AppText.value("scToolDragBar", language: .system)
+        func allSubviews(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap(allSubviews)
+        }
+        let handle = try #require(allSubviews(deck).first { $0.toolTip == dragTitle })
+        let start = handle.convert(handle.bounds, to: window.contentView).origin
+        let destination = NSPoint(
+            x: start.x + rail.frame.midX - deck.frame.midX,
+            y: start.y + rail.frame.midY - deck.frame.midY
+        )
+        func event(_ type: NSEvent.EventType, at point: NSPoint) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(
+                with: type,
+                location: point,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: type == .leftMouseUp ? 0 : 1
+            ))
+        }
+        handle.mouseDown(with: try event(.leftMouseDown, at: start))
+        handle.mouseDragged(with: try event(.leftMouseDragged, at: destination))
+        handle.mouseUp(with: try event(.leftMouseUp, at: destination))
+
+        #expect(!deck.frame.intersects(rail.frame), "dragging the tool deck must leave the action rail clickable")
+        #expect(deck.frame.minX >= AreaSelectionBarLayout.edgeMargin - 0.5)
+        #expect(deck.frame.minY >= AreaSelectionBarLayout.edgeMargin - 0.5)
+        #expect(deck.frame.maxX <= window.overlayView.bounds.width - AreaSelectionBarLayout.edgeMargin + 0.5)
+        #expect(deck.frame.maxY <= window.overlayView.bounds.height - AreaSelectionBarLayout.edgeMargin + 0.5)
+    }
+
+    @Test @MainActor func plainCRoutesColorCopyOnlyWhenMagnifierIsActiveAndNoTextIsEdited() throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main, let displayID = screen.displayID else { return }
+        let window = AreaSelectionWindow(screen: screen, pooled: true)
+        defer { window.close() }
+        let overlay = window.overlayView
+        overlay.setInteractionMode(.manualRegion)
+        var copyCalls = 0
+        overlay.testCopyColorEffect = {
+            copyCalls += 1
+            return true
+        }
+        let plainC = try keyEvent(windowNumber: window.windowNumber, keyCode: 8, characters: "c")
+        #expect(!overlay.copyMagnifierColorIfActive(for: plainC))
+        #expect(copyCalls == 0)
+
+        overlay.applyBackdrop(AreaSelectionBackdrop(
+            displayID: displayID,
+            image: image(width: 4, height: 4, color: CGColor(red: 1, green: 0, blue: 0, alpha: 1)),
+            scaleFactor: 1
+        ))
+        overlay.testMagnifierShowsColorPanel = true
+        overlay.testMagnifierZoom = 4
+        overlay.testTreatsMouseAsOver = true
+        overlay.testUpdateMagnifier(at: CGPoint(x: 10, y: 10))
+        #expect(overlay.testMagnifierLastHexColor != nil)
+        #expect(overlay.copyMagnifierColorIfActive(for: plainC))
+        #expect(copyCalls == 1)
+        let commandC = try keyEvent(windowNumber: window.windowNumber, keyCode: 8, modifiers: .command, characters: "c")
+        #expect(!overlay.copyMagnifierColorIfActive(for: commandC))
+        #expect(copyCalls == 1)
+        overlay.keyDown(with: plainC)
+        #expect(copyCalls == 2)
+
+        let textView = NSTextView(frame: .zero)
+        overlay.addSubview(textView)
+        if window.makeFirstResponder(textView) {
+            #expect(!overlay.copyMagnifierColorIfActive(for: plainC))
+        }
+        #expect(!L10n.ScreenCapture.magnifierCopyColorHintSuffixText(language: .english).contains("⌘C"))
+        #expect(!L10n.ScreenCapture.magnifierCopyColorHintSuffixText(language: .simplifiedChinese).contains("⌘C"))
+    }
+
+    @Test func selectionHintsFollowTheRequestedLanguageAndNeverExposeKeys() {
+        let zhLoading = L10n.ScreenCapture.windowSelectionLoadingHintText(language: .simplifiedChinese)
+        let enLoading = L10n.ScreenCapture.windowSelectionLoadingHintText(language: .english)
+        #expect(zhLoading != enLoading)
+        #expect(!zhLoading.contains("scWindow"))
+        #expect(!enLoading.contains("scWindow"))
+
+        let zhMode = L10n.ScreenCapture.applicationModeHint("⌃⌘A", language: .simplifiedChinese)
+        let enMode = L10n.ScreenCapture.applicationModeHint("⌃⌘A", language: .english)
+        #expect(zhMode != enMode)
+        #expect(zhMode.contains("⌃⌘A"))
+        #expect(enMode.contains("⌃⌘A"))
+        #expect(!enMode.contains("(shortcut)"))
+        #expect(L10n.ScreenCapture.manualModeHint("⌥⌘4", language: .english).contains("⌥⌘4"))
+    }
+
+    @Test func frozenCropErrorsFollowTheRequestedLanguage() throws {
+        let snapshot = FrozenDisplaySnapshot(
+            displayID: 1,
+            screenFrame: CGRect(x: 0, y: 0, width: 100, height: 100),
+            scaleFactor: 1,
+            colorSpaceName: nil,
+            image: image(width: 100, height: 100)
+        )
+        let session = FrozenAreaCaptureSession.fromSnapshot(snapshot)
+        let outside = AreaSelectionResult(
+            target: .rect(CGRect(x: 200, y: 200, width: 20, height: 20)),
+            displayID: 1,
+            mode: .screenshot
+        )
+        func message(_ language: AppLanguage) -> String {
+            do {
+                _ = try session.cropImage(for: outside, language: language)
+                return ""
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        let zh = message(.simplifiedChinese)
+        let en = message(.english)
+        #expect(zh != en)
+        #expect(zh.contains("显示器"))
+        #expect(en.lowercased().contains("display"))
+    }
+
+    @Test func windowCaptureNeverFallsBackToAnUnconfirmedDesktopRect() {
+        #expect(
+            WindowCaptureImagePath.resolve(targetKind: .normal, hasShareableWindow: false)
+                == .unavailable
+        )
+        #expect(
+            WindowCaptureImagePath.resolve(targetKind: .normal, hasShareableWindow: true)
+                == .screenCaptureKit
+        )
+        #expect(
+            WindowCaptureImagePath.resolve(
+                targetKind: .menuBarPopover,
+                hasShareableWindow: false,
+                hasRetainedMenuBarPopover: true
+            ) == .retainedMenuBarPopover
+        )
+        #expect(
+            WindowCaptureImagePath.resolve(
+                targetKind: .menuBarPopover,
+                hasShareableWindow: false,
+                hasRetainedMenuBarPopover: false
+            ) == .coreGraphicsWindow
+        )
+        #expect(WindowCaptureSelectionPolicy.matchesTargetWindow(ownerPID: 100, isOnScreen: true, expectedOwnerPID: 100))
+        #expect(!WindowCaptureSelectionPolicy.matchesTargetWindow(ownerPID: 200, isOnScreen: true, expectedOwnerPID: 100))
+        #expect(!WindowCaptureSelectionPolicy.matchesTargetWindow(ownerPID: 100, isOnScreen: false, expectedOwnerPID: 100))
+        #expect(!WindowCaptureSelectionPolicy.matchesTargetWindow(ownerPID: nil, isOnScreen: true, expectedOwnerPID: 100))
+        #expect(WindowCaptureSelectionPolicy.matchesTargetWindow(ownerPID: 100, isOnScreen: true, expectedOwnerPID: nil))
+    }
+
+    @Test @MainActor func diagnosticLoggerForwardsMessages() {
+        #if DEBUG
+        var lines: [String] = []
+        DiagnosticLogger.testSink = { lines.append($0) }
+        defer { DiagnosticLogger.testSink = nil }
+        DiagnosticLogger.shared.log(.debug, .capture, "hello", context: ["k": "v"])
+        DiagnosticLogger.shared.logError(.capture, NSError(domain: "test", code: 1), "failed")
+        #expect(lines.count == 2)
+        #expect(lines[0].contains("hello"))
+        #expect(lines[0].contains("k=v"))
+        #expect(lines[1].contains("failed"))
+        #endif
+    }
+
+    @Test @MainActor func holdingQuestionMarkShowsStageHelpAndTextInputWins() throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main else { return }
+        let window = AreaSelectionWindow(screen: screen, pooled: true)
+        defer { window.close() }
+        let overlay = window.overlayView
+        overlay.setInteractionMode(.manualRegion)
+        let questionDown = try keyEvent(
+            windowNumber: window.windowNumber,
+            keyCode: 44,
+            modifiers: .shift,
+            characters: "?",
+            type: .keyDown
+        )
+        let questionUp = try keyEvent(
+            windowNumber: window.windowNumber,
+            keyCode: 44,
+            modifiers: .shift,
+            characters: "?",
+            type: .keyUp
+        )
+
+        overlay.keyDown(with: questionDown)
+        let selectionHelp = overlay.testModeHintText
+        #expect(selectionHelp == L10n.ScreenCapture.selectionHelpHintText(language: overlay.language))
+        overlay.keyUp(with: questionUp)
+        #expect(overlay.testModeHintText == nil, "releasing ? must hide the help hint")
+
+        overlay.selectionMode = .scrollingCapture
+        overlay.keyDown(with: questionDown)
+        #expect(overlay.testModeHintText == L10n.ScreenCapture.scrollingHelpHintText(language: overlay.language))
+        #expect(overlay.testModeHintText != selectionHelp)
+        overlay.keyUp(with: questionUp)
+
+        overlay.selectionMode = .screenshot
+        let selection = CGRect(
+            x: screen.frame.minX + 100,
+            y: screen.frame.minY + 100,
+            width: 180,
+            height: 120
+        )
+        overlay.showSelectionResult(screenRect: selection, showsActions: true, actionHandler: { _ in })
+        overlay.keyDown(with: questionDown)
+        #expect(overlay.testModeHintText == L10n.ScreenCapture.resultHelpHintText(language: overlay.language))
+        overlay.keyUp(with: questionUp)
+
+        overlay.showEmbeddedAnnotationEditor(NSView(frame: .zero), screenRect: selection, showsToolbar: false)
+        overlay.keyDown(with: questionDown)
+        #expect(overlay.testModeHintText == L10n.ScreenCapture.annotationHelpHintText(language: overlay.language))
+        overlay.keyUp(with: questionUp)
+
+        overlay.showSelectionResult(screenRect: selection, showsActions: true, actionHandler: { _ in })
+        overlay.isTextEditingProvider = { true }
+        overlay.keyDown(with: questionDown)
+        #expect(overlay.testModeHintText == nil, "text editing must keep ? for the editor")
+        overlay.isTextEditingProvider = nil
+
+        let textView = NSTextView(frame: .zero)
+        overlay.addSubview(textView)
+        if window.makeFirstResponder(textView) {
+            overlay.keyDown(with: questionDown)
+            #expect(overlay.testModeHintText == nil)
+        }
+    }
+
+    @Test func helpHintsDistinguishStagesAndLanguages() {
+        let zhHints = [
+            L10n.ScreenCapture.selectionHelpHintText(language: .simplifiedChinese),
+            L10n.ScreenCapture.applicationHelpHintText(language: .simplifiedChinese),
+            L10n.ScreenCapture.scrollingHelpHintText(language: .simplifiedChinese),
+            L10n.ScreenCapture.annotationHelpHintText(language: .simplifiedChinese),
+            L10n.ScreenCapture.resultHelpHintText(language: .simplifiedChinese),
+            L10n.ScreenCapture.recordingHelpHintText(language: .simplifiedChinese),
+        ]
+        let enHints = [
+            L10n.ScreenCapture.selectionHelpHintText(language: .english),
+            L10n.ScreenCapture.applicationHelpHintText(language: .english),
+            L10n.ScreenCapture.scrollingHelpHintText(language: .english),
+            L10n.ScreenCapture.annotationHelpHintText(language: .english),
+            L10n.ScreenCapture.resultHelpHintText(language: .english),
+            L10n.ScreenCapture.recordingHelpHintText(language: .english),
+        ]
+        #expect(Set(zhHints).count == zhHints.count)
+        #expect(Set(enHints).count == enHints.count)
+        for (zh, en) in zip(zhHints, enHints) {
+            #expect(zh != en)
+            #expect(!zh.contains("scHelp"))
+            #expect(!en.contains("scHelp"))
+            #expect(zh.contains("Esc"))
+            #expect(en.contains("Esc"))
+        }
+    }
+
+    @Test func pixelNudgeUsesOnePhysicalPixelAndKeepsShrinkExpandSemantics() {
+        let rect = CGRect(x: 100, y: 100, width: 200, height: 120)
+        #expect(SelectionNudgePolicy.adjustedRect(rect, direction: .left, modifiers: [], scaleFactor: 2)
+            == CGRect(x: 99, y: 100, width: 200, height: 120))
+        #expect(SelectionNudgePolicy.adjustedRect(rect, direction: .left, modifiers: [.pixelFine], scaleFactor: 2)
+            == CGRect(x: 99.5, y: 100, width: 200, height: 120))
+        #expect(SelectionNudgePolicy.adjustedRect(rect, direction: .left, modifiers: [.pixelFine, .shrink], scaleFactor: 2)
+            == CGRect(x: 100, y: 100, width: 199.5, height: 120))
+        #expect(SelectionNudgePolicy.adjustedRect(rect, direction: .right, modifiers: [.pixelFine, .expand], scaleFactor: 2)
+            == CGRect(x: 99.5, y: 100, width: 200.5, height: 120))
+        #expect(SelectionNudgePolicy.adjustedRect(rect, direction: .up, modifiers: [.pixelFine, .expand], scaleFactor: 2)
+            == CGRect(x: 100, y: 99.5, width: 200, height: 120.5))
+
+        let minimum = CGRect(x: 0, y: 0, width: 4, height: 4)
+        #expect(SelectionNudgePolicy.adjustedRect(minimum, direction: .left, modifiers: [.shrink], scaleFactor: 2) == nil)
+        #expect(SelectionNudgePolicy.adjustedRect(minimum, direction: .left, modifiers: [.expand], scaleFactor: 2)
+            == CGRect(x: 0, y: 0, width: 5, height: 4))
+        #expect(SelectionNudgeDirection(keyCode: 123) == .left)
+        #expect(SelectionNudgeDirection(keyCode: 126) == .up)
+        #expect(SelectionNudgeDirection(keyCode: 0) == nil)
+        let flags = SelectionNudgeModifiers(eventFlags: [.option, .shift])
+        #expect(flags.contains(.pixelFine))
+        #expect(flags.contains(.shrink))
+        #expect(!flags.contains(.expand))
+    }
+
+    @Test @MainActor func compactEmbeddedEditorFitsNarrowOverlayAndCrossDisplayKeepsUnifiedFrame() throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main else { return }
+        let window = AreaSelectionWindow(screen: screen, pooled: true)
+        defer { window.close() }
+        let overlay = window.overlayView
+
+        overlay.updateBounds(CGRect(x: 0, y: 0, width: 320, height: 400))
+        let narrowSelection = CGRect(
+            x: screen.frame.minX + 40,
+            y: screen.frame.minY + 40,
+            width: 200,
+            height: 120
+        )
+        overlay.showSelectionResult(screenRect: narrowSelection, showsActions: true, actionHandler: { _ in })
+        let compactEditor = NSView(frame: .zero)
+        overlay.showEmbeddedAnnotationEditor(compactEditor, screenRect: narrowSelection, showsToolbar: true)
+        #expect(compactEditor.frame.width == 320)
+        #expect(compactEditor.frame.minX >= 0)
+        #expect(compactEditor.frame.maxX <= overlay.bounds.width + 0.5)
+
+        overlay.updateBounds(CGRect(origin: .zero, size: screen.frame.size))
+        let crossDisplaySelection = CGRect(
+            x: screen.frame.minX - 120,
+            y: screen.frame.minY + 100,
+            width: 300,
+            height: 150
+        )
+        overlay.showSelectionResult(screenRect: crossDisplaySelection, showsActions: true, actionHandler: { _ in })
+        let inlineEditor = NSView(frame: .zero)
+        overlay.showEmbeddedAnnotationEditor(inlineEditor, screenRect: crossDisplaySelection, showsToolbar: false)
+        #expect(inlineEditor.frame.minX == -120)
+        #expect(inlineEditor.frame.width == 300)
+        #expect(inlineEditor.frame.height == 150)
+    }
+
+    @Test @MainActor func windowAndInlineEditorLanguageFollowSettings() throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main else { return }
+        let window = AreaSelectionWindow(screen: screen, pooled: true)
+        defer {
+            window.setLanguage(.system)
+            window.close()
+        }
+        let overlay = window.overlayView
+
+        window.setLanguage(.simplifiedChinese)
+        #expect(overlay.language == .simplifiedChinese)
+        #expect(overlay.testMagnifierLanguage == .simplifiedChinese)
+        overlay.setAllowsApplicationWindowSelection(true)
+        overlay.setInteractionMode(.applicationWindow)
+        overlay.setWindowSelectionSnapshot(nil, state: .loading)
+        #expect(overlay.testModeHintText == L10n.ScreenCapture.windowSelectionLoadingHintText(language: .simplifiedChinese))
+
+        window.setLanguage(.english)
+        #expect(overlay.language == .english)
+        #expect(overlay.testMagnifierLanguage == .english)
+        #expect(overlay.testModeHintText == L10n.ScreenCapture.windowSelectionLoadingHintText(language: .english))
+
+        let selection = CGRect(
+            x: screen.frame.minX + 120,
+            y: screen.frame.minY + 120,
+            width: 180,
+            height: 120
+        )
+        overlay.showSelectionResult(screenRect: selection, showsActions: true, actionHandler: { _ in })
+        let englishDeck = try #require(overlay.subviews.compactMap { $0 as? AreaSelectionActionBar }.first {
+            $0.chipButtons.contains { $0.toolTip == AppText.value("scAnnotationRectangle", language: .english) }
+        })
+        window.setLanguage(.simplifiedChinese)
+        let chineseDeck = try #require(overlay.subviews.compactMap { $0 as? AreaSelectionActionBar }.first {
+            $0.chipButtons.contains { $0.toolTip == AppText.value("scAnnotationRectangle", language: .simplifiedChinese) }
+        })
+        #expect(chineseDeck !== englishDeck)
+
+        let editor = NSHostingView(rootView: SmartAnnotationEditor(
+            image: image(width: 100, height: 80),
+            language: .english,
+            model: SmartAnnotationModel(initialTool: .rectangle),
+            embedded: true,
+            showsToolbar: false,
+            embeddedCanvasSize: selection.size,
+            onCancel: {},
+            onComplete: {}
+        ))
+        overlay.showEmbeddedAnnotationEditor(editor, screenRect: selection, showsToolbar: false)
+        #expect(overlay.language == .english)
+        #expect(overlay.testMagnifierLanguage == .english)
+        #expect(editor.rootView.language == .english)
+        window.setLanguage(.simplifiedChinese)
+        #expect(overlay.language == .simplifiedChinese)
+        #expect(editor.rootView.language == .simplifiedChinese)
     }
 }

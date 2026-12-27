@@ -91,10 +91,16 @@ final class QuickAccessActionShortcutStore: ObservableObject {
   /// passive `NSEvent` fallback would let the keystroke reach the frontmost app too.
   var activeBindings: [(action: QuickAccessActionKind, shortcut: ShortcutConfig)] {
     guard isEnabled else { return [] }
+    var registered: [ShortcutConfig] = []
     return QuickAccessActionKind.defaultOrder.compactMap { action in
       guard isEnabled(for: action),
             let shortcut = shortcuts[action],
-            !Self.containsFunctionModifier(shortcut) else { return nil }
+            Self.hasRequiredModifier(shortcut),
+            !Self.containsFunctionModifier(shortcut),
+            shortcut.keyCode != UInt32(kVK_Escape),
+            shortcut != SmartCaptureShortcutBinding.displayRecovery.cardShortcut,
+            !registered.contains(shortcut) else { return nil }
+      registered.append(shortcut)
       return (action, shortcut)
     }
   }

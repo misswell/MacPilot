@@ -57,6 +57,19 @@ nonisolated enum WindowCaptureSelectionPolicy {
       || excludedOwnerNames.contains(where: { ownerName.contains($0) })
   }
 
+  /// A window number can be reused after its owner closes. Window capture is
+  /// only allowed when the window is still on screen and (when known) still
+  /// belongs to the process the user selected.
+  static func matchesTargetWindow(
+    ownerPID: Int32?,
+    isOnScreen: Bool,
+    expectedOwnerPID: Int32?
+  ) -> Bool {
+    guard isOnScreen else { return false }
+    guard let expectedOwnerPID else { return true }
+    return ownerPID == expectedOwnerPID
+  }
+
   /// A retained crop is only a visual substitute after the source WindowServer window
   /// disappeared. Keeping it hidden while the original is still present avoids a double image.
   static func shouldShowRetainedMenuBarPopover(isWindowStillOnScreen: Bool) -> Bool {
@@ -139,7 +152,10 @@ nonisolated enum WindowCaptureImagePath: Equatable, Sendable {
   case screenCaptureKit
   case retainedMenuBarPopover
   case coreGraphicsWindow
-  case areaFallback
+  /// The selected window could not be captured by its own window number.
+  /// Callers must report this instead of cropping the frozen desktop, which
+  /// would silently include occluding windows.
+  case unavailable
 
   static func resolve(
     targetKind: WindowCaptureTargetKind,
@@ -155,6 +171,83 @@ nonisolated enum WindowCaptureImagePath: Equatable, Sendable {
     if targetKind == .menuBarPopover {
       return .coreGraphicsWindow
     }
-    return .areaFallback
+    return .unavailable
+  }
+}
+
+/// Pure keyboard-nudge policy for the committed selection frame. Plain arrows
+/// keep the historical one-point step; `⌥` switches to one physical pixel so
+/// Retina users can adjust without crossing multiple output pixels at once.
+nonisolated struct SelectionNudgeModifiers: OptionSet, Sendable {
+  let rawValue: Int
+
+  static let shrink = SelectionNudgeModifiers(rawValue: 1 << 0)
+  static let expand = SelectionNudgeModifiers(rawValue: 1 << 1)
+  static let pixelFine = SelectionNudgeModifiers(rawValue: 1 << 2)
+}
+
+nonisolated enum SelectionNudgeDirection: Equatable, Sendable {
+  case left
+  case right
+  case up
+  case down
+
+  init?(keyCode: UInt16) {
+    switch keyCode {
+    case 123: self = .left
+    case 124: self = .right
+    case 125: self = .down
+    case 126: self = .up
+    default: return nil
+    }
+  }
+}
+
+nonisolated enum SelectionNudgePolicy {
+  static let minimumSelectionSize: CGFloat = 4
+
+  static func adjustedRect(
+    _ rect: CGRect,
+    direction: SelectionNudgeDirection,
+    modifiers: SelectionNudgeModifiers,
+    scaleFactor: CGFloat
+  ) -> CGRect? {
+    let scale = scaleFactor.isFinite && scaleFactor > 0 ? scaleFactor : 1
+    let step: CGFloat = modifiers.contains(.pixelFine) ? 1 / scale : 1
+    let isShrinking = modifiers.contains(.shrink)
+    let isExpanding = modifiers.contains(.expand)
+    var result = rect
+
+    if isShrinking || isExpanding {
+      let amount = isShrinking ? -step : step
+      switch direction {
+      case .left:
+        result.size.width += amount
+      case .right:
+        result.origin.x -= amount
+        result.size.width += amount
+      case .down:
+        result.size.height += amount
+      case .up:
+        result.origin.y -= amount
+        result.size.height += amount
+      }
+    } else {
+      switch direction {
+      case .left:
+        result.origin.x -= step
+      case .right:
+        result.origin.x += step
+      case .down:
+        result.origin.y -= step
+      case .up:
+        result.origin.y += step
+      }
+    }
+
+    guard result.width >= minimumSelectionSize, result.height >= minimumSelectionSize else {
+      return nil
+    }
+    return result
   }
 }

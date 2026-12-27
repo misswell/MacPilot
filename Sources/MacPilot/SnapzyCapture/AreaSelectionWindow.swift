@@ -43,16 +43,19 @@ final class AreaSelectionWindow: NSPanel {
 
     override func orderFrontRegardless() {
       testPresentationEvents.append("orderFrontRegardless")
+      guard !SmartCaptureToast.isTestHost else { return }
       super.orderFrontRegardless()
     }
 
     override func makeKeyAndOrderFront(_ sender: Any?) {
       testPresentationEvents.append("makeKeyAndOrderFront")
+      guard !SmartCaptureToast.isTestHost else { return }
       super.makeKeyAndOrderFront(sender)
     }
 
     override func makeKey() {
       testPresentationEvents.append("makeKey")
+      guard !SmartCaptureToast.isTestHost else { return }
       super.makeKey()
     }
   #endif
@@ -99,6 +102,7 @@ final class AreaSelectionWindow: NSPanel {
     overlayView.delegate = self
     overlayView.keyEventHandler = { [weak self] event in
       guard let self else { return false }
+      if overlayView.copyMagnifierColorIfActive(for: event) { return true }
       return selectionDelegate?.areaSelectionWindow(self, didReceiveKeyEvent: event) ?? false
     }
 
@@ -130,10 +134,16 @@ final class AreaSelectionWindow: NSPanel {
   /// 刷新截图 command so a fresh capture does not include the overlay itself.
   func setPanelHiddenForRefresh(_ hidden: Bool) {
     if hidden {
+      overlayView.clearHelpHint()
       orderOut(nil)
     } else {
       orderFrontRegardless()
+      activateKeyboardInputIfNeeded()
     }
+  }
+
+  func setLanguage(_ language: AppLanguage) {
+    overlayView.setLanguage(language)
   }
 
   /// Switch between window-event input (default) and live-passthrough input.
@@ -274,9 +284,15 @@ protocol AreaSelectionOverlayViewDelegate: AnyObject {
 final class AreaSelectionOverlayView: NSView {
   weak var delegate: AreaSelectionOverlayViewDelegate?
   var keyEventHandler: ((NSEvent) -> Bool)?
+  /// Extra text-editing signal for hosts whose inline editor owns text input
+  /// without making the overlay's window first responder an `NSTextView`.
+  var isTextEditingProvider: (() -> Bool)?
+  private(set) var language: AppLanguage = .system
+  var screenCapturePermissionProvider: () -> Bool = { CGPreflightScreenCaptureAccess() }
   var selectionMode: SelectionMode = .screenshot {
     didSet {
       needsDisplay = true
+      updateModeHint()
     }
   }
 
@@ -307,7 +323,17 @@ final class AreaSelectionOverlayView: NSView {
   private var embeddedAnnotationView: NSView?
   private var windowSelectionSnapshot: WindowSelectionSnapshot?
   private var windowSelectionLoadState: WindowSelectionLoadState = .ready
-  private var pendingWindowSelectionClick: CGPoint?
+  private var pendingWindowSelectionClick: PendingWindowSelectionClick?
+  private var isPrimaryMouseDown = false
+  private var hasPointerPosition = false
+  private var didDeliverWindowSelection = false
+  private var isShowingHelpHint = false
+  private var helpHintKeyCode: UInt16?
+  private var selectionActionHandler: ((AreaSelectionAction) -> Void)?
+  private var recordingSelectionConfiguration: RecordingSelectionBarConfiguration?
+  private var recordingActionHandler: ((AreaSelectionAction) -> Void)?
+  private var annotationSessionModel: SmartAnnotationModel?
+  private var annotationSessionCommit: ((AreaSelectionAction) -> Void)?
   /// Exact pixel size of the crop this selection will produce, supplied by the
   /// frozen session. The point size must never be presented as pixels: on a
   /// Retina or mixed-DPI selection they differ.
@@ -418,6 +444,11 @@ final class AreaSelectionOverlayView: NSView {
   private enum FinalizedSelectionDrag {
     case move(startPoint: CGPoint, originalRect: CGRect)
     case resize(handle: SelectionHandle, startPoint: CGPoint, originalRect: CGRect)
+  }
+
+  private struct PendingWindowSelectionClick {
+    let localPoint: CGPoint
+    let screenPoint: CGPoint
   }
 
   // Appearance constants
@@ -683,7 +714,7 @@ final class AreaSelectionOverlayView: NSView {
 
   override func mouseExited(with _: NSEvent) {
     guard !isLivePassthroughInput else { return }
-    NSCursor.arrow.set()
+    cursorSetEffect(.arrow)
     hideSizeIndicator()
     hideMagnifier()
   }
@@ -723,7 +754,10 @@ final class AreaSelectionOverlayView: NSView {
   /// Effect seam for the real-cursor set in `applyActiveCursor()` — production applies
   /// the cursor to the system, tests record it. Mirrors the injectable-effect pattern
   /// of `LivePassthroughCursorHider` / `BackgroundCursorControl`.
-  var cursorSetEffect: (NSCursor) -> Void = { $0.set() }
+  var cursorSetEffect: (NSCursor) -> Void = { cursor in
+    guard !SmartCaptureToast.isTestHost else { return }
+    cursor.set()
+  }
 
   /// Apply the mode's cursor image to the *real* system cursor — but never during live
   /// passthrough. There the real cursor is hidden and the crosshair is drawn by
@@ -752,6 +786,11 @@ final class AreaSelectionOverlayView: NSView {
     isSelecting = false
     hasVisibleSelectionRect = false
     pendingSelectionStartPoint = nil
+    pendingWindowSelectionClick = nil
+    isPrimaryMouseDown = false
+    didDeliverWindowSelection = false
+    isShowingHelpHint = false
+    helpHintKeyCode = nil
     pendingBackdrop = nil
     finalizedSelectionRect = nil
     finalizedPixelSize = nil
@@ -885,6 +924,7 @@ final class AreaSelectionOverlayView: NSView {
     finalizedPixelSize = pixelSize
     actionBarDragOffset = .zero
     pendingSelectionStartPoint = nil
+    pendingWindowSelectionClick = nil
     hideMagnifier()
     hideSizeIndicator()
     crosshairIndicatorLayer.isHidden = true
@@ -893,29 +933,12 @@ final class AreaSelectionOverlayView: NSView {
     updateFinalizedSelectionVisuals()
 
     if showsActions {
-      let actionBar = AreaSelectionActionBar(mode: .tools, onAction: actionHandler)
-      actionBar.layoutDidChange = { [weak self] in
-        self?.positionSelectionActionBars()
-      }
-      actionBar.onMoveToolbar = { [weak self] delta in
-        self?.moveSelectionActionBar(by: delta)
-      }
-      actionBar.layer?.zPosition = 100
-      selectionActionBar = actionBar
-      addSubview(actionBar)
-
-      let actionRail = AreaSelectionActionBar(mode: .actions, onAction: actionHandler)
-      actionRail.layoutDidChange = { [weak self] in
-        self?.positionSelectionActionBars()
-      }
-      actionRail.layer?.zPosition = 100
-      selectionActionRail = actionRail
-      addSubview(actionRail)
-      positionSelectionActionBars()
+      installSelectionActionBars(actionHandler: actionHandler)
     } else {
       removeSelectionActionBars()
     }
     refreshActiveCursor()
+    updateModeHint()
   }
 
   /// Switches the overlay into the recording-ready state. The frozen display,
@@ -946,21 +969,7 @@ final class AreaSelectionOverlayView: NSView {
     updateFinalizedSelectionVisuals()
 
     removeSelectionActionBars()
-    let actionBar = NSHostingView(
-      rootView: RecordingSelectionActionBarView(
-        configuration: configuration,
-        onAction: actionHandler
-      )
-    )
-    actionBar.frame = CGRect(
-      origin: .zero,
-      size: RecordingSelectionActionBarView.preferredSize
-    )
-    actionBar.wantsLayer = true
-    actionBar.layer?.zPosition = 100
-    recordingSelectionActionBar = actionBar
-    addSubview(actionBar)
-    positionSelectionActionBars()
+    installRecordingSelectionBar(configuration: configuration, actionHandler: actionHandler)
     refreshActiveCursor()
   }
 
@@ -973,6 +982,15 @@ final class AreaSelectionOverlayView: NSView {
     finalizedPixelSize = pixelSize
     updateFinalizedSelectionVisuals()
     positionSelectionActionBars()
+  }
+
+  /// Recomputes only the dimension badge once the frozen snapshot (or a
+  /// refreshed snapshot) can predict the committed pixel size. The backdrop
+  /// itself is left untouched so the result frame never flashes.
+  func updateFinalizedPixelSize(_ pixelSize: CGSize?) {
+    guard isShowingSelectionActions else { return }
+    finalizedPixelSize = pixelSize
+    updateFinalizedSelectionVisuals()
   }
 
   /// Activates the explicit "调整选区" command.  Resize handles already use
@@ -1021,6 +1039,9 @@ final class AreaSelectionOverlayView: NSView {
     }
 
     removeEmbeddedAnnotationEditor()
+    if let hostingView = editorView as? NSHostingView<SmartAnnotationEditor> {
+      setLanguage(hostingView.rootView.language)
+    }
     if !showsToolbar {
       // Set after the removal above, which clears the flag as a side effect.
       isAnnotationSessionActive = true
@@ -1043,18 +1064,27 @@ final class AreaSelectionOverlayView: NSView {
 
     if showsToolbar {
       let fittingSize = editorView.fittingSize
-      let editorWidth = max(
+      let desiredWidth = max(
         selectionFrame.width,
         max(0, fittingSize.width),
         SmartAnnotationEditor.embeddedToolbarMinimumWidth
       )
+      // Compact hosts (320pt cards/pins) cannot fit a fixed minimum width
+      // plus side margins; keep the editor inside the overlay so its toolbar
+      // remains clickable instead of extending past the window edge.
+      let availableWidth = bounds.width > 0 ? bounds.width : desiredWidth
+      let editorWidth = min(desiredWidth, max(availableWidth, selectionFrame.width))
       let editorHeight = max(
         selectionFrame.height + SmartAnnotationEditor.embeddedToolbarExtent,
         max(0, fittingSize.height)
       )
+      let horizontalMargin: CGFloat = bounds.width >= editorWidth + 16 ? 8 : 0
       let editorX = max(
-        8,
-        min(bounds.width - editorWidth - 8, selectionFrame.midX - editorWidth / 2)
+        horizontalMargin,
+        min(
+          bounds.width - editorWidth - horizontalMargin,
+          selectionFrame.midX - editorWidth / 2
+        )
       )
       if let hostingView = editorView as? NSHostingView<SmartAnnotationEditor> {
         var rootView = hostingView.rootView
@@ -1078,16 +1108,21 @@ final class AreaSelectionOverlayView: NSView {
         height: editorHeight
       )
     } else {
-      // Chrome-less: the editor never moves relative to the frame.
+      // Chrome-less: keep the editor in the selection's unified global
+      // coordinate space. On a cross-display selection the window clips this
+      // frame to its own bounds, so the visible slice still matches the full
+      // canvas instead of being squeezed into the per-display intersection.
+      let fullLocalSelectionFrame = convertToLocalRect(screenRect)
       if let hostingView = editorView as? NSHostingView<SmartAnnotationEditor> {
         var rootView = hostingView.rootView
         rootView.embeddedCanvasHorizontalOffset = 0
         hostingView.rootView = rootView
       }
-      editorView.frame = selectionFrame
+      editorView.frame = fullLocalSelectionFrame
       editorView.layoutSubtreeIfNeeded()
     }
     refreshActiveCursor()
+    updateModeHint()
   }
 
   /// Hands the live annotation model to the tool deck and the side action
@@ -1096,7 +1131,13 @@ final class AreaSelectionOverlayView: NSView {
     model: SmartAnnotationModel,
     commit: @escaping (AreaSelectionAction) -> Void
   ) {
-    let binding = AreaSelectionActionBar.AnnotationBinding(model: model, commit: commit)
+    annotationSessionModel = model
+    annotationSessionCommit = commit
+    let binding = AreaSelectionActionBar.AnnotationBinding(
+      model: model,
+      language: language,
+      commit: commit
+    )
     selectionActionBar?.bindAnnotationSession(binding)
     selectionActionRail?.bindAnnotationSession(binding)
     bringSelectionActionBarsToFront()
@@ -1145,6 +1186,7 @@ final class AreaSelectionOverlayView: NSView {
     installPendingBackdropIfPossible()
     refreshInteractionState()
     refreshActiveCursor()
+    updateModeHint()
   }
 
   private func installPendingBackdropIfPossible() {
@@ -1157,21 +1199,92 @@ final class AreaSelectionOverlayView: NSView {
   }
 
   private func removeSelectionActionBars() {
+    removeSelectionActionBarViews()
+    recordingSelectionActionBar?.removeFromSuperview()
+    recordingSelectionActionBar = nil
+    selectionActionHandler = nil
+    recordingSelectionConfiguration = nil
+    recordingActionHandler = nil
+    actionBarDragOffset = .zero
+  }
+
+  private func removeSelectionActionBarViews() {
     selectionActionBar?.bindAnnotationSession(nil)
     selectionActionBar?.removeFromSuperview()
     selectionActionRail?.bindAnnotationSession(nil)
     selectionActionRail?.removeFromSuperview()
-    recordingSelectionActionBar?.removeFromSuperview()
     selectionActionBar = nil
     selectionActionRail = nil
-    recordingSelectionActionBar = nil
-    actionBarDragOffset = .zero
+  }
+
+  private func installSelectionActionBars(actionHandler: @escaping (AreaSelectionAction) -> Void) {
+    removeSelectionActionBarViews()
+    selectionActionHandler = actionHandler
+
+    let actionBar = AreaSelectionActionBar(mode: .tools, language: language, onAction: actionHandler)
+    actionBar.layoutDidChange = { [weak self] in
+      self?.positionSelectionActionBars()
+    }
+    actionBar.onMoveToolbar = { [weak self] delta in
+      self?.moveSelectionActionBar(by: delta)
+    }
+    actionBar.layer?.zPosition = 100
+    selectionActionBar = actionBar
+    addSubview(actionBar)
+
+    let actionRail = AreaSelectionActionBar(
+      mode: .actions, language: language, scrolling: selectionMode == .scrollingCapture,
+      onAction: actionHandler
+    )
+    actionRail.layoutDidChange = { [weak self] in
+      self?.positionSelectionActionBars()
+    }
+    actionRail.layer?.zPosition = 100
+    selectionActionRail = actionRail
+    addSubview(actionRail)
+
+    if let model = annotationSessionModel, let commit = annotationSessionCommit {
+      let binding = AreaSelectionActionBar.AnnotationBinding(
+        model: model,
+        language: language,
+        commit: commit
+      )
+      actionBar.bindAnnotationSession(binding)
+      actionRail.bindAnnotationSession(binding)
+    }
+    positionSelectionActionBars()
+  }
+
+  private func installRecordingSelectionBar(
+    configuration: RecordingSelectionBarConfiguration,
+    actionHandler: @escaping (AreaSelectionAction) -> Void
+  ) {
+    recordingSelectionConfiguration = configuration
+    recordingActionHandler = actionHandler
+    recordingSelectionActionBar?.removeFromSuperview()
+    let actionBar = NSHostingView(
+      rootView: RecordingSelectionActionBarView(
+        configuration: configuration,
+        onAction: actionHandler
+      )
+    )
+    actionBar.frame = CGRect(
+      origin: .zero,
+      size: RecordingSelectionActionBarView.preferredSize
+    )
+    actionBar.wantsLayer = true
+    actionBar.layer?.zPosition = 100
+    recordingSelectionActionBar = actionBar
+    addSubview(actionBar)
+    positionSelectionActionBars()
   }
 
   private func removeEmbeddedAnnotationEditor() {
     embeddedAnnotationView?.removeFromSuperview()
     embeddedAnnotationView = nil
     isAnnotationSessionActive = false
+    annotationSessionModel = nil
+    annotationSessionCommit = nil
   }
 
   private func updateFinalizedSelectionVisuals() {
@@ -1319,9 +1432,14 @@ final class AreaSelectionOverlayView: NSView {
           bounds: bounds.size
         )
       }
-      bar.frame = constrainedActionBarFrame(
-        baseFrame.offsetBy(dx: actionBarDragOffset.width, dy: actionBarDragOffset.height)
+      let offset = AreaSelectionBarLayout.clampedDragOffset(
+        proposedOffset: actionBarDragOffset,
+        baseFrame: baseFrame,
+        barSize: bar.intrinsicContentSize,
+        bounds: bounds.size,
+        avoiding: railFrame
       )
+      bar.frame = baseFrame.offsetBy(dx: offset.width, dy: offset.height)
     }
   }
 
@@ -1345,27 +1463,19 @@ final class AreaSelectionOverlayView: NSView {
         bounds: bounds.size
       )
     }
-    let proposed = bar.frame.offsetBy(dx: delta.width, dy: delta.height)
-    let constrained = constrainedActionBarFrame(proposed)
-    bar.frame = constrained
-    actionBarDragOffset = CGSize(
-      width: constrained.minX - baseFrame.minX,
-      height: constrained.minY - baseFrame.minY
+    let proposedOffset = CGSize(
+      width: bar.frame.minX - baseFrame.minX + delta.width,
+      height: bar.frame.minY - baseFrame.minY + delta.height
     )
-  }
-
-  private func constrainedActionBarFrame(_ frame: CGRect) -> CGRect {
-    let margin = AreaSelectionBarLayout.edgeMargin
-    var result = frame
-    result.origin.x = min(
-      max(margin, result.origin.x),
-      max(margin, bounds.width - result.width - margin)
+    let offset = AreaSelectionBarLayout.clampedDragOffset(
+      proposedOffset: proposedOffset,
+      baseFrame: baseFrame,
+      barSize: bar.intrinsicContentSize,
+      bounds: bounds.size,
+      avoiding: railFrame
     )
-    result.origin.y = min(
-      max(margin, result.origin.y),
-      max(margin, bounds.height - result.height - margin)
-    )
-    return result
+    bar.frame = baseFrame.offsetBy(dx: offset.width, dy: offset.height)
+    actionBarDragOffset = offset
   }
 
   func activatePendingSelectionIfNeeded() {
@@ -1566,6 +1676,15 @@ final class AreaSelectionOverlayView: NSView {
     installBackdrop(backdrop, animated: animated)
   }
 
+  /// An explicit 「刷新截图」 success swaps both the visible frozen frame and
+  /// the session snapshot together. Unlike a late first frame, this must not
+  /// stay deferred behind the visible result toolbar: otherwise the preview
+  /// shows the old image while Copy/Save already read the new one.
+  func applyRefreshedBackdrop(_ backdrop: AreaSelectionBackdrop, animated: Bool = false) {
+    pendingBackdrop = nil
+    installBackdrop(backdrop, animated: animated)
+  }
+
   private func installBackdrop(_ backdrop: AreaSelectionBackdrop, animated: Bool = false) {
     let shouldAnimate = animated
       && BackdropTransitionEffect.shouldCrossfade(
@@ -1681,6 +1800,25 @@ final class AreaSelectionOverlayView: NSView {
   }
 
   #if DEBUG
+
+    var testTreatsMouseAsOver = false
+    var testCopyColorEffect: (() -> Bool)?
+
+    var testMagnifierLanguage: AppLanguage? {
+      magnifier.language
+    }
+
+    var testCurrentBackdropImage: CGImage? {
+      currentBackdropImage
+    }
+
+    var testSelectionDimensionText: String? {
+      selectionDimensionTextLayer.string as? String
+    }
+
+    var testModeHintText: String? {
+      modeHintTextLayer.isHidden ? nil : modeHintTextLayer.string as? String
+    }
 
     var testSnapshotLayer: CALayer {
       snapshotLayer
@@ -1914,7 +2052,20 @@ final class AreaSelectionOverlayView: NSView {
     if keyEventHandler?(event) == true {
       return
     }
+    if handleHelpKeyDown(event) {
+      return
+    }
+    if confirmApplicationWindowSelectionIfNeeded(for: event) {
+      return
+    }
     super.keyDown(with: event)
+  }
+
+  override func keyUp(with event: NSEvent) {
+    if handleHelpKeyUp(event) {
+      return
+    }
+    super.keyUp(with: event)
   }
 
   // MARK: - Layout
@@ -2054,6 +2205,15 @@ final class AreaSelectionOverlayView: NSView {
   func copyMagnifierColorIfActive(for event: NSEvent) -> Bool {
     guard event.keyCode == 8 else { return false } // kVK_ANSI_C
     guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty else { return false }
+    guard !event.isARepeat else { return false }
+    guard !isAnnotationSessionActive, !isShowingSelectionActions else { return false }
+    guard !(window?.firstResponder is NSTextView) else { return false }
+    guard magnifier.showsColorPanel, magnifier.zoom > 1.0, magnifier.lastHexColor != nil else {
+      return false
+    }
+    #if DEBUG
+      if let testCopyColorEffect { return testCopyColorEffect() }
+    #endif
     return magnifier.copyColorToClipboard()
   }
 
@@ -2100,6 +2260,7 @@ final class AreaSelectionOverlayView: NSView {
 
   private var isMouseOver: Bool {
     #if DEBUG
+      if testTreatsMouseAsOver { return true }
       if NSClassFromString("XCTestCase") != nil, self.window == nil {
         return true
       }
@@ -2227,6 +2388,14 @@ final class AreaSelectionOverlayView: NSView {
   }
 
   private func updateModeHint() {
+    if isShowingHelpHint {
+      if !isTextEditingActive, let help = helpHintText() {
+        showModeHint(help)
+        return
+      }
+      isShowingHelpHint = false
+      helpHintKeyCode = nil
+    }
     guard allowsApplicationWindowSelection else {
       modeHintBackgroundLayer.isHidden = true
       modeHintTextLayer.isHidden = true
@@ -2242,17 +2411,85 @@ final class AreaSelectionOverlayView: NSView {
     showModeHint(text)
   }
 
+  private var isTextEditingActive: Bool {
+    if window?.firstResponder is NSTextView { return true }
+    return isTextEditingProvider?() ?? false
+  }
+
+  private func isHelpKeyDownEvent(_ event: NSEvent) -> Bool {
+    guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty else {
+      return false
+    }
+    return event.characters == "?" || event.charactersIgnoringModifiers == "?"
+  }
+
+  private func handleHelpKeyDown(_ event: NSEvent) -> Bool {
+    guard !isTextEditingActive, isHelpKeyDownEvent(event) else { return false }
+    isShowingHelpHint = true
+    helpHintKeyCode = event.keyCode
+    updateModeHint()
+    return true
+  }
+
+  private func handleHelpKeyUp(_ event: NSEvent) -> Bool {
+    guard isShowingHelpHint || helpHintKeyCode == event.keyCode else { return false }
+    if let helpHintKeyCode, event.keyCode != helpHintKeyCode, !isHelpKeyDownEvent(event) {
+      return false
+    }
+    isShowingHelpHint = false
+    helpHintKeyCode = nil
+    updateModeHint()
+    return true
+  }
+
+  func clearHelpHint() {
+    guard isShowingHelpHint || helpHintKeyCode != nil else { return }
+    isShowingHelpHint = false
+    helpHintKeyCode = nil
+    if window != nil {
+      updateModeHint()
+    }
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window == nil {
+      clearHelpHint()
+    }
+  }
+
+  private func helpHintText() -> String? {
+    if isAnnotationSessionActive || embeddedAnnotationView != nil {
+      return L10n.ScreenCapture.annotationHelpHintText(language: language)
+    }
+    if selectionMode == .scrollingCapture {
+      return L10n.ScreenCapture.scrollingHelpHintText(language: language)
+    }
+    if selectionMode == .recording {
+      return L10n.ScreenCapture.recordingHelpHintText(language: language)
+    }
+    if isShowingSelectionActions {
+      return L10n.ScreenCapture.resultHelpHintText(language: language)
+    }
+    if interactionMode == .applicationWindow {
+      return L10n.ScreenCapture.applicationHelpHintText(language: language)
+    }
+    return L10n.ScreenCapture.selectionHelpHintText(language: language)
+  }
+
   private func modeHintText() -> String? {
     if interactionMode == .applicationWindow {
       switch windowSelectionLoadState {
       case .loading:
-        return L10n.ScreenCapture.windowSelectionLoadingHint
+        return L10n.ScreenCapture.windowSelectionLoadingHintText(language: language)
       case .failed:
-        return L10n.ScreenCapture.windowSelectionUnavailableHint
+        return screenCapturePermissionProvider()
+          ? L10n.ScreenCapture.windowSelectionUnavailableHintText(language: language)
+          : L10n.ScreenCapture.windowSelectionPermissionHintText(language: language)
       case .ready:
         // An empty ready snapshot is not an error: nothing selectable is here.
         if windowSelectionSnapshot?.isEmpty == true {
-          return L10n.ScreenCapture.windowSelectionEmptyHint
+          return L10n.ScreenCapture.windowSelectionEmptyHintText(language: language)
         }
       }
     }
@@ -2266,8 +2503,8 @@ final class AreaSelectionOverlayView: NSView {
 
     guard let shortcut, !shortcut.isIndependent else { return nil }
     return interactionMode == .manualRegion || interactionMode == .smartElement
-      ? L10n.ScreenCapture.applicationModeHint(shortcut.displayString)
-      : L10n.ScreenCapture.manualModeHint(shortcut.displayString)
+      ? L10n.ScreenCapture.applicationModeHint(shortcut.displayString, language: language)
+      : L10n.ScreenCapture.manualModeHint(shortcut.displayString, language: language)
   }
 
   private func showModeHint(_ hint: String) {
@@ -2297,6 +2534,55 @@ final class AreaSelectionOverlayView: NSView {
   func setAllowsApplicationWindowSelection(_ allowsApplicationWindowSelection: Bool) {
     self.allowsApplicationWindowSelection = allowsApplicationWindowSelection
     updateModeHint()
+  }
+
+  func setLanguage(_ language: AppLanguage) {
+    let changed = self.language != language
+    self.language = language
+    magnifier.language = language
+    updateModeHint()
+    if changed {
+      if let config = recordingSelectionConfiguration,
+         let handler = recordingActionHandler,
+         recordingSelectionActionBar != nil {
+        let updated = RecordingSelectionBarConfiguration(
+          language: language,
+          capturesMicrophone: config.capturesMicrophone,
+          capturesSystemAudio: config.capturesSystemAudio,
+          videoQuality: config.videoQuality,
+          cameraEnabled: config.cameraEnabled
+        )
+        recordingSelectionActionBar?.removeFromSuperview()
+        recordingSelectionActionBar = nil
+        installRecordingSelectionBar(configuration: updated, actionHandler: handler)
+      }
+      if let handler = selectionActionHandler,
+         selectionActionBar != nil || selectionActionRail != nil {
+        installSelectionActionBars(actionHandler: handler)
+      }
+    }
+    if let hostingView = embeddedAnnotationView as? NSHostingView<SmartAnnotationEditor> {
+      let old = hostingView.rootView
+      if old.language != language {
+        hostingView.rootView = SmartAnnotationEditor(
+          image: old.image,
+          language: language,
+          model: old.model,
+          embedded: old.embedded,
+          showsToolbar: old.showsToolbar,
+          embeddedToolbarPlacement: old.embeddedToolbarPlacement,
+          embeddedCanvasSize: old.embeddedCanvasSize,
+          embeddedCanvasHorizontalOffset: old.embeddedCanvasHorizontalOffset,
+          onCancel: old.onCancel,
+          onComplete: old.onComplete,
+          onDoubleClickCanvas: old.onDoubleClickCanvas,
+          onCopyAndClose: old.onCopyAndClose,
+          onPin: old.onPin,
+          onDelete: old.onDelete
+        )
+        hostingView.layoutSubtreeIfNeeded()
+      }
+    }
   }
 
   /// Supplies the accessibility hit-test used by the F1 smart capture entry
@@ -2419,14 +2705,11 @@ final class AreaSelectionOverlayView: NSView {
   func setWindowSelectionSnapshot(_ windowSelectionSnapshot: WindowSelectionSnapshot?, state: WindowSelectionLoadState) {
     self.windowSelectionSnapshot = windowSelectionSnapshot
     windowSelectionLoadState = state
-    if state != .ready {
-      pendingWindowSelectionClick = nil
-    }
     if interactionMode == .applicationWindow {
       refreshInteractionState()
-      if state == .ready, let pending = pendingWindowSelectionClick {
+      if (state == .ready || state == .failed), let pending = pendingWindowSelectionClick {
         pendingWindowSelectionClick = nil
-        replayWindowSelectionClick(at: pending)
+        replayWindowSelectionClick(at: pending, state: state)
       }
     }
     updateModeHint()
@@ -2513,7 +2796,9 @@ final class AreaSelectionOverlayView: NSView {
       return
     }
     let localPoint: CGPoint
-    if let window {
+    if hasPointerPosition {
+      localPoint = currentMousePosition
+    } else if let window {
       let mouseLocationInWindow = window.convertPoint(fromScreen: NSEvent.mouseLocation)
       localPoint = convert(mouseLocationInWindow, from: nil)
     } else {
@@ -2524,23 +2809,35 @@ final class AreaSelectionOverlayView: NSView {
 
   /// A click made while the window list was still loading is replayed against
   /// the finished list instead of being silently dropped.
-  private func replayWindowSelectionClick(at point: CGPoint) {
-    updateWindowHover(at: point)
-    guard let hoveredWindowCandidate else {
-      updateModeHint()
+  private func replayWindowSelectionClick(at pending: PendingWindowSelectionClick, state: WindowSelectionLoadState) {
+    if state == .ready, let candidate = windowSelectionSnapshot?.hitTest(at: pending.screenPoint) {
+      deliverWindowSelection(candidate)
       return
     }
-    delegate?.overlayView(self, didSelectWindow: hoveredWindowCandidate.target)
+    beginManualFallbackSelection(at: pending.localPoint)
+  }
+
+  private func deliverWindowSelection(_ candidate: WindowSelectionCandidate) {
+    guard !didDeliverWindowSelection else { return }
+    didDeliverWindowSelection = true
+    hoveredWindowCandidate = candidate
+    updateApplicationSelectionLayers()
+    delegate?.overlayView(self, didSelectWindow: candidate.target)
   }
 
   /// Application-window mode falls back to a normal area drag when no app
   /// window covers the click, so the gesture is never a dead end.
   private func beginManualFallbackSelection(at point: CGPoint) {
     interactionMode = .manualRegion
-    isSelecting = true
+    isSelecting = isPrimaryMouseDown
+    currentMousePosition = point
+    hasPointerPosition = true
     applyActiveCursor()
     updateModeHint()
     delegate?.overlayView(self, manualSelectionBeganAt: point)
+    if !isPrimaryMouseDown {
+      updateCrosshairLayers()
+    }
   }
 
   private func refreshElementHover() {
@@ -2561,18 +2858,17 @@ final class AreaSelectionOverlayView: NSView {
 
   private func updateWindowHover(at point: CGPoint) {
     currentMousePosition = point
-    guard window != nil else {
-      hoveredWindowCandidate = nil
-      if interactionMode == .applicationWindow {
-        updateApplicationSelectionLayers()
-      }
-      return
-    }
-    let screenPoint = NSEvent.mouseLocation
+    hasPointerPosition = true
+    let screenPoint = globalScreenPoint(fromLocal: point)
     hoveredWindowCandidate = windowSelectionSnapshot?.hitTest(at: screenPoint)
     if interactionMode == .applicationWindow {
       updateApplicationSelectionLayers()
     }
+  }
+
+  private func globalScreenPoint(fromLocal point: CGPoint) -> CGPoint {
+    guard let window else { return NSEvent.mouseLocation }
+    return window.convertPoint(toScreen: convert(point, to: nil))
   }
 
   private func updateElementHover(at point: CGPoint, immediately: Bool = false) {
@@ -2842,12 +3138,17 @@ final class AreaSelectionOverlayView: NSView {
 
   private func handlePrimaryMouseDown(at point: CGPoint, clickCount: Int = 1) {
     currentMousePosition = point
+    hasPointerPosition = true
     if isAnnotationSessionActive {
       // The canvas owns frame interactions during the in-place annotation
       // session; the overlay must not start reselect/move gestures underneath
       // it when the pointer lands on the border or handles.
       return
     }
+    if !isShowingSelectionActions {
+      didDeliverWindowSelection = false
+    }
+    isPrimaryMouseDown = true
     if let areaWindow = window as? AreaSelectionWindow {
       DiagnosticLogger.shared.log(
         .debug,
@@ -2926,17 +3227,58 @@ final class AreaSelectionOverlayView: NSView {
   private func handleApplicationWindowClick(at point: CGPoint) {
     updateWindowHover(at: point)
     guard hoveredWindowCandidate == nil else { return }
-    if windowSelectionLoadState == .ready {
+    switch windowSelectionLoadState {
+    case .ready, .failed:
       beginManualFallbackSelection(at: point)
-    } else {
-      // Keep the click so the finished window list can answer it.
-      pendingWindowSelectionClick = point
+    case .loading:
+      // Keep the original click so the finished window list can answer it
+      // even if the pointer has moved elsewhere by then.
+      if pendingWindowSelectionClick == nil {
+        pendingWindowSelectionClick = PendingWindowSelectionClick(
+          localPoint: point,
+          screenPoint: globalScreenPoint(fromLocal: point)
+        )
+      }
       updateModeHint()
     }
   }
 
+  @discardableResult
+  func confirmApplicationWindowSelectionIfNeeded(for event: NSEvent) -> Bool {
+    // Return (36) and keypad Enter (76), matching Carbon's virtual key codes.
+    guard event.keyCode == 36 || event.keyCode == 76,
+          event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+          selectionEnabled,
+          interactionMode == .applicationWindow,
+          !isShowingSelectionActions,
+          !isAnnotationSessionActive
+    else { return false }
+    let localPoint = hasPointerPosition ? currentMousePosition : currentLocalMousePoint()
+    let screenPoint = globalScreenPoint(fromLocal: localPoint)
+    switch windowSelectionLoadState {
+    case .ready:
+      if let candidate = windowSelectionSnapshot?.hitTest(at: screenPoint) {
+        deliverWindowSelection(candidate)
+      } else {
+        beginManualFallbackSelection(at: localPoint)
+      }
+    case .failed:
+      beginManualFallbackSelection(at: localPoint)
+    case .loading:
+      if pendingWindowSelectionClick == nil {
+        pendingWindowSelectionClick = PendingWindowSelectionClick(
+          localPoint: localPoint,
+          screenPoint: screenPoint
+        )
+      }
+      updateModeHint()
+    }
+    return true
+  }
+
   private func handlePrimaryMouseDragged(at point: CGPoint) {
     currentMousePosition = point
+    hasPointerPosition = true
     if isAnnotationSessionActive { return }
     if isShowingSelectionActions {
       guard let drag = finalizedSelectionDrag else { return }
@@ -2995,6 +3337,8 @@ final class AreaSelectionOverlayView: NSView {
 
   private func handlePrimaryMouseUp(at point: CGPoint) {
     currentMousePosition = point
+    hasPointerPosition = true
+    isPrimaryMouseDown = false
     if isAnnotationSessionActive { return }
     if isShowingSelectionActions {
       finalizedSelectionDrag = nil
@@ -3033,16 +3377,34 @@ final class AreaSelectionOverlayView: NSView {
         }
       }
     case .applicationWindow:
-      if windowSelectionLoadState == .ready {
+      switch windowSelectionLoadState {
+      case .ready:
+        if didDeliverWindowSelection {
+          didDeliverWindowSelection = false
+          return
+        }
         updateWindowHover(at: point)
         if let hoveredWindowCandidate {
-          delegate?.overlayView(self, didSelectWindow: hoveredWindowCandidate.target)
+          deliverWindowSelection(hoveredWindowCandidate)
         } else {
           updateModeHint()
         }
-      } else {
-        // The click outlives the gesture; replay it once the list arrives.
-        pendingWindowSelectionClick = point
+      case .failed:
+        if let pending = pendingWindowSelectionClick {
+          pendingWindowSelectionClick = nil
+          beginManualFallbackSelection(at: pending.localPoint)
+        } else {
+          beginManualFallbackSelection(at: point)
+        }
+      case .loading:
+        // The click outlives the gesture; keep the original down point and
+        // replay it once the list arrives (or fails).
+        if pendingWindowSelectionClick == nil {
+          pendingWindowSelectionClick = PendingWindowSelectionClick(
+            localPoint: point,
+            screenPoint: globalScreenPoint(fromLocal: point)
+          )
+        }
         updateModeHint()
       }
     }
@@ -3050,6 +3412,7 @@ final class AreaSelectionOverlayView: NSView {
 
   private func handlePrimaryMouseMoved(at point: CGPoint) {
     currentMousePosition = point
+    hasPointerPosition = true
     applyActiveCursor()
     if isShowingSelectionActions {
       return

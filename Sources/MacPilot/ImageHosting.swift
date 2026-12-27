@@ -261,11 +261,17 @@ enum ImageHostingUploadProgress: Equatable, Sendable {
 
 @MainActor
 enum ImageHostingClipboard {
-    static func copy(urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(urls.map(\.absoluteString).joined(separator: "\n"), forType: .string)
+    @discardableResult
+    static func copy(
+        urls: [URL],
+        expectedChangeCount: Int? = nil,
+        to pasteboard: NSPasteboard = .general
+    ) -> Bool {
+        SmartCaptureClipboard.copyText(
+            urls.map(\.absoluteString).joined(separator: "\n"),
+            expectedChangeCount: expectedChangeCount,
+            to: pasteboard
+        )
     }
 }
 
@@ -279,18 +285,25 @@ enum ImageHostingUploadFile {
     }
 
     static func writePNG(image: CGImage) async throws -> URL {
+        try Task.checkCancellation()
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("MacPilot-upload-\(UUID().uuidString).png")
         let sendableImage = SendableImage(value: image)
         do {
-            try await Task.detached(priority: .utility) {
-                try autoreleasepool {
-                    try encodePNG(image: sendableImage.value, to: url)
+            let work = Task.detached(priority: .utility) {
+                try await CaptureImageWorkGate.shared.withPermit {
+                    try Task.checkCancellation()
+                    try autoreleasepool {
+                        try encodePNG(image: sendableImage.value, to: url)
+                    }
                 }
-            }.value
+            }
+            try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            try Task.checkCancellation()
             return url
         } catch {
             try? FileManager.default.removeItem(at: url)
+            if error is CancellationError { throw CancellationError() }
             if error is ImageHostingError { throw error }
             throw ImageHostingError.encodingFailed
         }
@@ -321,13 +334,53 @@ enum ImageHostingUploadFile {
 /// cleanup and disk-backed upload behavior.
 @MainActor
 enum ImageHostingUploadCoordinator {
+    /// The preview is the rendered bitmap passed to the uploader. A failed
+    /// render must never fall back to the unedited capture.
+    static func confirm(image: CGImage, language: AppLanguage) -> Bool {
+        let configuration = CloudManager.shared.settings
+        guard !SmartCaptureToast.isTestHost else { return false }
+        let alert = NSAlert()
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
+        alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        guard configuration.isConfigured, !ImageHostingUploadHUD.shared.isUploading else {
+            alert.messageText = AppText.value("scImageHostingUploadFailed", language: language)
+            let error: ImageHostingError = configuration.isConfigured ? .uploadInProgress : .notConfigured
+            alert.informativeText = error.localizedDescription(language: language)
+            alert.addButton(withTitle: AppText.value("scShortcutDone", language: language))
+            alert.runModal()
+            return false
+        }
+        alert.messageText = AppText.value("scUploadReview", language: language)
+        alert.informativeText = AppText.value(
+            "scImageHostingDestination", language: language,
+            AppText.value(configuration.provider.titleKey, language: language),
+            configuration.repositoryOwner, configuration.repositoryName,
+            configuration.branch, configuration.normalizedDirectory
+        ) + "\n" + AppText.value("scUploadReviewHint", language: language)
+        let preview = NSImageView(frame: NSRect(x: 0, y: 0, width: 380, height: 224))
+        preview.imageScaling = .scaleProportionallyUpOrDown
+        preview.image = NSImage(cgImage: image, size: .zero)
+        preview.imageFrameStyle = .grayBezel
+        alert.accessoryView = preview
+        let cancel = alert.addButton(withTitle: AppText.value("cancel", language: language))
+        cancel.keyEquivalent = "\r"
+        alert.addButton(withTitle: AppText.value("scUploadConfirm", language: language)).keyEquivalent = ""
+        return alert.runModal() == .alertSecondButtonReturn && configuration == CloudManager.shared.settings
+    }
+
     static func upload(
         image: CGImage,
         onProgress: @escaping @Sendable (ImageHostingUploadProgress) -> Void = { _ in }
     ) async throws -> CloudUploadResult {
+        guard let configuration = ImageHostingUploadHUD.shared.approvedConfiguration,
+              configuration.isConfigured, configuration == CloudManager.shared.settings
+        else { throw ImageHostingError.notConfigured }
+        try Task.checkCancellation()
         onProgress(.preparing)
         let fileURL = try await ImageHostingUploadFile.writePNG(image: image)
         defer { try? FileManager.default.removeItem(at: fileURL) }
+        try Task.checkCancellation()
+        guard CloudManager.shared.settings == configuration else { throw ImageHostingError.notConfigured }
         onProgress(.uploading(fraction: 0))
         return try await CloudManager.shared.upload(fileURL: fileURL, onProgress: onProgress)
     }
@@ -592,6 +645,7 @@ struct ImageHostingUploadClient: @unchecked Sendable {
     ) async throws -> CloudUploadResult {
         guard configuration.isEnabled else { throw ImageHostingError.notConfigured }
         guard configuration.isRepositoryValid else { throw ImageHostingError.invalidRepository }
+        try Task.checkCancellation()
         guard let credential = credential?.trimmingCharacters(in: .whitespacesAndNewlines),
               !credential.isEmpty else {
             throw ImageHostingError.missingCredential
@@ -611,6 +665,8 @@ struct ImageHostingUploadClient: @unchecked Sendable {
                 branch: configuration.branch,
                 message: "Upload screenshot \(fileURL.lastPathComponent)"
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let error as ImageHostingError {
             throw error
         } catch {
@@ -705,7 +761,9 @@ struct ImageHostingUploadClient: @unchecked Sendable {
     ) throws -> URL {
         let bodyURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("MacPilot-content-api-\(UUID().uuidString).json")
-        FileManager.default.createFile(atPath: bodyURL.path, contents: nil)
+        guard FileManager.default.createFile(
+            atPath: bodyURL.path, contents: nil, attributes: [.posixPermissions: 0o600]
+        ) else { throw ImageHostingError.encodingFailed }
 
         do {
             let destination = try FileHandle(forWritingTo: bodyURL)
@@ -718,6 +776,7 @@ struct ImageHostingUploadClient: @unchecked Sendable {
             defer { try? source.close() }
             var carry = Data()
             while let chunk = try source.read(upToCount: 128 * 1024), !chunk.isEmpty {
+                try Task.checkCancellation()
                 carry.append(chunk)
                 let encodableCount = carry.count - (carry.count % 3)
                 if encodableCount > 0 {
@@ -805,6 +864,7 @@ enum ImageHostingCredentialStore {
     }
 
     static func load(for provider: ImageHostingProvider) -> String? {
+        guard !SmartCaptureToast.isTestHost else { return nil }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -820,6 +880,7 @@ enum ImageHostingCredentialStore {
 
     @discardableResult
     static func save(_ credential: String, for provider: ImageHostingProvider) -> Bool {
+        guard !SmartCaptureToast.isTestHost else { return false }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -840,6 +901,7 @@ enum ImageHostingCredentialStore {
 
     @discardableResult
     static func remove(for provider: ImageHostingProvider) -> Bool {
+        guard !SmartCaptureToast.isTestHost else { return false }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -867,15 +929,20 @@ final class CloudManager: ObservableObject {
     var isConfigured: Bool { settings.isConfigured }
 
     func apply(settings: ImageHostingSettings) {
+        guard self.settings != settings else { return }
+        let changedProvider = self.settings.provider != settings.provider
         self.settings = settings
-        hasCredential = ImageHostingCredentialStore.load(for: settings.provider) != nil
+        if changedProvider {
+            lastError = nil
+            hasCredential = ImageHostingCredentialStore.load(for: settings.provider) != nil
+        }
     }
 
     @discardableResult
     func storeCredential(_ draft: ImageHostingCredentialDraft) -> Bool {
         guard let value = draft.credential(for: settings.provider) else { return false }
         let stored = ImageHostingCredentialStore.save(value, for: draft.provider)
-        hasCredential = stored
+        if stored { hasCredential = true }
         if !stored {
             lastError = AppText.value("scImageHostingCredentialSaveFailed", language: .system)
         } else {
@@ -904,23 +971,29 @@ final class CloudManager: ObservableObject {
             lastError = error.localizedDescription
             throw error
         }
-        let credential = ImageHostingCredentialStore.load(for: configuration.provider)
+        try Task.checkCancellation()
+        let credential = await Task.detached(priority: .userInitiated) {
+            ImageHostingCredentialStore.load(for: configuration.provider)
+        }.value
+        try Task.checkCancellation()
+        guard settings == configuration else { throw ImageHostingError.notConfigured }
+        hasCredential = credential != nil
         do {
-            let result = try await Task.detached(priority: .utility) {
-                try await ImageHostingUploadClient().upload(
-                    fileURL: fileURL,
-                    configuration: configuration,
-                    credential: credential,
-                    onProgress: onProgress
-                )
-            }.value
-            hasCredential = ImageHostingCredentialStore.load(for: configuration.provider) != nil
-            lastError = nil
+            // Preserve the caller's cancellation all the way to URLSession.
+            let result = try await ImageHostingUploadClient().upload(
+                fileURL: fileURL,
+                configuration: configuration,
+                credential: credential,
+                onProgress: onProgress
+            )
+            if settings == configuration { lastError = nil }
             Self.logger.info("Image hosting upload completed")
             return result
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
-            lastError = error.localizedDescription
-            Self.logger.error("Image hosting upload failed: \(error.localizedDescription, privacy: .public)")
+            if settings == configuration { lastError = error.localizedDescription }
+            Self.logger.error("Image hosting upload failed: \(error.localizedDescription, privacy: .private)")
             throw error
         }
     }

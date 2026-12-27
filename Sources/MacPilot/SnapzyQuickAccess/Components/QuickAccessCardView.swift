@@ -60,6 +60,10 @@ struct QuickAccessCardView: View {
           .transition(.opacity)
       }
 
+      if isArtifactBusy {
+        artifactBusyOverlay
+      }
+
       // Hover overlay with staggered buttons (hidden while swiping so it does not
       // visually fight the swipe gesture).
       if isHovering && !isSwiping && canPerformCardActions && hasVisibleOverlayActions {
@@ -70,6 +74,10 @@ struct QuickAccessCardView: View {
       // Corner buttons (only visible on hover and hidden during swipe).
       if isHovering && !isSwiping && canPerformCardActions && !cornerOverlayActions.isEmpty {
         cornerButtons
+      }
+
+      if let artifactFailureMessage {
+        artifactFailureOverlay(artifactFailureMessage)
       }
     }
     .frame(width: scaledWidth, height: scaledHeight)
@@ -163,19 +171,42 @@ struct QuickAccessCardView: View {
   }
 
   private var saveOrOpenActionTitle: String {
-    isTempFile ? L10n.Common.save : L10n.Common.open
+    AppText.value(isTempFile ? "qaActionSave" : "qaActionOpen", language: manager.language)
   }
 
   private var editActionTitle: String {
-    item.isVideo ? L10n.QuickAccess.editVideo : L10n.AnnotateUI.modeAnnotate
+    AppText.value(item.isVideo ? "qaActionEditVideo" : "scAnnotate", language: manager.language)
   }
 
   private var deleteActionTitle: String {
-    isTempFile ? L10n.Common.deleteAction : L10n.Common.moveToTrash
+    AppText.value(isTempFile ? "scDelete" : "qaActionMoveToTrash", language: manager.language)
   }
 
   private var canPerformCardActions: Bool {
     item.processingState == .idle
+  }
+
+  private var isArtifactReady: Bool {
+    QuickAccessOperationCoordinator.isFileReady(item.artifactState)
+  }
+
+  private var isArtifactBusy: Bool {
+    switch item.artifactState {
+    case .reserved, .writing, .promoting:
+      return true
+    case .ready, .failed, .deleted:
+      return false
+    }
+  }
+
+  private var artifactFailureMessage: String? {
+    if item.artifactState == .failed {
+      return item.artifactErrorDescription ?? AppText.value("qaArtifactFailed", language: manager.language)
+    }
+    if item.artifactState == .ready, let description = item.artifactErrorDescription, !description.isEmpty {
+      return description
+    }
+    return nil
   }
 
   private var cardShape: RoundedRectangle {
@@ -215,6 +246,7 @@ struct QuickAccessCardView: View {
       thumbnail: item.thumbnail,
       dismissDirection: dismissDirection,
       dragDropEnabled: manager.dragDropEnabled,
+      isFileReady: QuickAccessOperationCoordinator.allows(.drag, state: item.artifactState),
       twoFingerSwipeToDismissEnabled: manager.twoFingerSwipeToDismissEnabled,
       swipeMode: trackpadSwipeModeStore.mode,
       onDragStarted: {
@@ -289,14 +321,23 @@ struct QuickAccessCardView: View {
 
     if willHideCard {
       let offScreenOffset: CGFloat = translation > 0 ? scaledWidth + 200 : -(scaledWidth + 200)
-      withAnimation(.easeOut(duration: 0.2)) {
-        swipeOffset = offScreenOffset
-        if configuredAction == .dismiss || configuredAction == .delete {
-          isDismissing = true
+      if configuredAction == .delete {
+        // Removal animation waits for the manager to confirm the file moved.
+        if !deleteItem() {
+          withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
+            swipeOffset = 0
+          }
+          isDismissing = false
         }
+      } else {
+        withAnimation(.easeOut(duration: 0.2)) {
+          swipeOffset = offScreenOffset
+          if configuredAction == .dismiss {
+            isDismissing = true
+          }
+        }
+        performAction(configuredAction)
       }
-
-      performAction(configuredAction)
     } else {
       withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
         swipeOffset = 0
@@ -310,17 +351,20 @@ struct QuickAccessCardView: View {
   private func actionTitle(for action: QuickAccessActionKind) -> String {
     switch action {
     case .copy:
-      return L10n.Common.copy
+      return AppText.value("scCopy", language: manager.language)
     case .saveOrOpen:
       return saveOrOpenActionTitle
     case .dismiss:
-      return L10n.Common.close
+      return AppText.value("scClose", language: manager.language)
     case .delete:
       return deleteActionTitle
     case .edit:
       return editActionTitle
     case .pinToScreen:
-      return item.isPinned ? L10n.PreferencesQuickAccess.unpinAction : L10n.PreferencesQuickAccess.pinToScreenAction
+      return AppText.value(
+        item.isPinned ? "qaActionUnpin" : "qaActionPinToScreen",
+        language: manager.language
+      )
     }
   }
 
@@ -365,11 +409,21 @@ struct QuickAccessCardView: View {
   }
 
   private func isActionEnabled(_ action: QuickAccessActionKind) -> Bool {
+    guard actionConfiguration.isEnabled(action) else { return false }
     switch action {
-    case .pinToScreen:
-      return !item.isVideo
-    case .copy, .saveOrOpen, .dismiss, .delete, .edit:
+    case .dismiss:
       return true
+    case .delete:
+      return QuickAccessOperationCoordinator.mayStartDelete(state: item.artifactState)
+    case .pinToScreen:
+      return !item.isVideo && QuickAccessOperationCoordinator.allows(.pin, state: item.artifactState)
+    case .copy:
+      return QuickAccessOperationCoordinator.allows(.copy, state: item.artifactState)
+    case .saveOrOpen:
+      let operation: QuickAccessFileOperation = isTempFile ? .save : .open
+      return QuickAccessOperationCoordinator.allows(operation, state: item.artifactState)
+    case .edit:
+      return QuickAccessOperationCoordinator.allows(.edit, state: item.artifactState)
     }
   }
 
@@ -394,6 +448,7 @@ struct QuickAccessCardView: View {
   }
 
   private func handleDoubleClick() {
+    guard isActionEnabled(.edit) else { return }
     if item.isVideo {
       openVideoEditor()
     } else {
@@ -415,12 +470,10 @@ struct QuickAccessCardView: View {
   }
 
   private func copyItem() {
-    QuickAccessSound.copy.play(reduceMotion: reduceMotion)
     manager.copyToClipboard(id: item.id)
   }
 
   private func saveOrOpenItem() {
-    QuickAccessSound.save.play(reduceMotion: reduceMotion)
     if isTempFile {
       manager.saveItem(id: item.id)
     } else {
@@ -434,12 +487,63 @@ struct QuickAccessCardView: View {
     manager.removeScreenshot(id: item.id)
   }
 
-  private func deleteItem() {
-    isDismissing = true
-    manager.deleteItem(id: item.id)
+  @discardableResult
+  private func deleteItem() -> Bool {
+    let deleted = manager.deleteItem(id: item.id)
+    if deleted {
+      withAnimation(.easeOut(duration: 0.15)) {
+        isDismissing = true
+      }
+    }
+    return deleted
   }
 
   // MARK: - Subviews
+
+  private var artifactBusyOverlay: some View {
+    ZStack {
+      RoundedRectangle(cornerRadius: cornerRadius)
+        .fill(Color.black.opacity(0.55))
+      VStack(spacing: 6) {
+        ProgressView()
+          .controlSize(.small)
+          .tint(.white)
+        Text(AppText.value("qaArtifactPreparing", language: manager.language))
+          .font(.system(size: 10, weight: .medium))
+          .foregroundColor(.white)
+          .multilineTextAlignment(.center)
+          .padding(.horizontal, 8)
+      }
+    }
+    .allowsHitTesting(false)
+  }
+
+  private func artifactFailureOverlay(_ message: String) -> some View {
+    ZStack {
+      RoundedRectangle(cornerRadius: cornerRadius)
+        .fill(Color.black.opacity(0.6))
+        .allowsHitTesting(false)
+      VStack(spacing: 6) {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .foregroundColor(.yellow)
+        Text(message)
+          .font(.system(size: 10, weight: .medium))
+          .foregroundColor(.white)
+          .multilineTextAlignment(.center)
+          .lineLimit(3)
+          .padding(.horizontal, 8)
+      }
+      .allowsHitTesting(false)
+      if manager.canRetryArtifact(id: item.id) {
+        Button(AppText.value("qaActionRetry", language: manager.language)) {
+          manager.retryArtifact(id: item.id)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .offset(y: 26)
+      }
+    }
+  }
 
   private var thumbnailLayer: some View {
     // Clipped scaled-to-fill images can still expose their hidden area to hit
@@ -488,9 +592,13 @@ struct QuickAccessCardView: View {
       .padding(6)
       .contentShape(Circle())
       .onTapGesture {
+        guard isActionEnabled(.pinToScreen) else { return }
         manager.togglePin(id: item.id)
       }
-      .help(item.isPinned ? L10n.PreferencesQuickAccess.unpinAction : L10n.PreferencesQuickAccess.pinToScreenAction)
+      .help(AppText.value(
+        item.isPinned ? "qaActionUnpin" : "qaActionPinToScreen",
+        language: manager.language
+      ))
   }
 
   private var hoverOverlay: some View {

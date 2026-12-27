@@ -42,6 +42,9 @@ final class CaptureArtifactStore: @unchecked Sendable {
     }
 
     static let shared = CaptureArtifactStore()
+    /// The final-name check and move form one critical section. Encoding and
+    /// validation still run concurrently outside this lock.
+    private static let commitLock = NSLock()
 
     private let fileManager: FileManager
     private let encoder: Encoder
@@ -73,11 +76,8 @@ final class CaptureArtifactStore: @unchecked Sendable {
             throw CaptureArtifactError.destinationNotWritable
         }
 
-        let finalURL = uniqueFileURL(
-            in: request.directory,
-            fileName: nameBuilder(request.baseName, request.format)
-        )
-        let stagingURL = stagingURL(for: finalURL)
+        let fileName = nameBuilder(request.baseName, request.format)
+        let stagingURL = stagingURL(for: request.directory.appendingPathComponent(fileName))
 
         do {
             guard encoder(request.image.value, stagingURL, request.format, request.quality) else {
@@ -89,7 +89,11 @@ final class CaptureArtifactStore: @unchecked Sendable {
             guard let size = fileSize(at: stagingURL), size > 0 else {
                 throw CaptureArtifactError.validationFailed
             }
-            try fileManager.moveItem(at: stagingURL, to: finalURL)
+            let finalURL = try commitStagingFile(
+                stagingURL,
+                directory: request.directory,
+                fileName: fileName
+            )
             return CaptureArtifact(
                 captureID: request.captureID,
                 url: finalURL,
@@ -150,11 +154,8 @@ final class CaptureArtifactStore: @unchecked Sendable {
         }
 
         let targetFormat = format ?? artifact.format
-        let finalURL = uniqueFileURL(
-            in: directory,
-            fileName: nameBuilder(baseName, targetFormat)
-        )
-        let stagingURL = stagingURL(for: finalURL)
+        let fileName = nameBuilder(baseName, targetFormat)
+        let stagingURL = stagingURL(for: directory.appendingPathComponent(fileName))
 
         do {
             try fileManager.copyItem(at: artifact.url, to: stagingURL)
@@ -164,7 +165,11 @@ final class CaptureArtifactStore: @unchecked Sendable {
             guard let size = fileSize(at: stagingURL), size > 0 else {
                 throw CaptureArtifactError.validationFailed
             }
-            try fileManager.moveItem(at: stagingURL, to: finalURL)
+            let finalURL = try commitStagingFile(
+                stagingURL,
+                directory: directory,
+                fileName: fileName
+            )
             // Only now may the temporary source disappear.
             try? fileManager.removeItem(at: artifact.url)
             return CaptureArtifact(
@@ -281,6 +286,18 @@ final class CaptureArtifactStore: @unchecked Sendable {
         return candidate
     }
 
+    private func commitStagingFile(
+        _ stagingURL: URL,
+        directory: URL,
+        fileName: String
+    ) throws -> URL {
+        Self.commitLock.lock()
+        defer { Self.commitLock.unlock() }
+        let finalURL = uniqueFileURL(in: directory, fileName: fileName)
+        try fileManager.moveItem(at: stagingURL, to: finalURL)
+        return finalURL
+    }
+
     private func fileSize(at url: URL) -> Int64? {
         guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
               let size = attributes[.size] as? NSNumber else { return nil }
@@ -310,13 +327,201 @@ final class CaptureArtifactStore: @unchecked Sendable {
     }
 
     static func imageIODecoderValidator(_ url: URL, _ width: Int, _ height: Int) -> Bool {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+        guard CaptureImageIntegrity.isStructurallyComplete(url),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               CGImageSourceGetCount(source) > 0,
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
-                as? [CFString: Any],
-              let decodedWidth = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-              let decodedHeight = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+              let decoded = CGImageSourceCreateImageAtIndex(
+                source,
+                0,
+                [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+              ),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
         else { return false }
-        return decodedWidth == width && decodedHeight == height
+        return decoded.width == width && decoded.height == height
+    }
+}
+
+/// Format-aware structural validation for the image formats the capture
+/// pipeline writes. ImageIO can return a partial image for a truncated file,
+/// so the byte stream itself must prove its chunks/segments/boxes are complete
+/// before a staging file is allowed to replace or become a screenshot.
+private enum CaptureImageIntegrity {
+    private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    private static let pngIHDR: UInt32 = 0x49484452
+    private static let pngIDAT: UInt32 = 0x49444154
+    private static let pngIEND: UInt32 = 0x49454E44
+    private static let boxFtyp: UInt32 = 0x66747970
+    private static let boxMeta: UInt32 = 0x6D657461
+    private static let boxMdat: UInt32 = 0x6D646174
+    private static let heifBrands: Set<UInt32> = [
+        0x68656963, // heic
+        0x68656978, // heix
+        0x68657663, // hevc
+        0x68657678, // hevx
+        0x6D696631, // mif1
+        0x6D736631  // msf1
+    ]
+
+    static func isStructurallyComplete(_ url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+              data.count >= 12 else { return false }
+        return data.withUnsafeBytes { rawBuffer -> Bool in
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            if isPNG(bytes) { return validatePNG(bytes) }
+            if isJPEG(bytes) { return validateJPEG(bytes) }
+            if isHEIF(bytes) { return validateHEIF(bytes) }
+            return false
+        }
+    }
+
+    private static func isPNG(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        guard bytes.count >= pngSignature.count else { return false }
+        for index in pngSignature.indices where bytes[index] != pngSignature[index] {
+            return false
+        }
+        return true
+    }
+
+    private static func isJPEG(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        bytes.count >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
+    }
+
+    private static func isHEIF(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        bytes.count >= 16 && readUInt32(bytes, at: 4) == boxFtyp
+    }
+
+    private static func validatePNG(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        var offset = pngSignature.count
+        var sawIHDR = false
+        var sawIDAT = false
+        while offset < bytes.count {
+            guard bytes.count - offset >= 8,
+                  let length = readUInt32(bytes, at: offset),
+                  let type = readUInt32(bytes, at: offset + 4) else { return false }
+            let dataStart = offset + 8
+            let lengthInt = Int(length)
+            guard bytes.count - dataStart >= 4,
+                  lengthInt <= bytes.count - dataStart - 4 else { return false }
+            let crcOffset = dataStart + lengthInt
+            guard let expectedCRC = readUInt32(bytes, at: crcOffset),
+                  pngCRC32(bytes, start: offset + 4, count: 4 + lengthInt) == expectedCRC else {
+                return false
+            }
+            if !sawIHDR {
+                guard type == pngIHDR, length == 13,
+                      let imageWidth = readUInt32(bytes, at: dataStart),
+                      let imageHeight = readUInt32(bytes, at: dataStart + 4),
+                      imageWidth > 0, imageHeight > 0 else { return false }
+                sawIHDR = true
+            } else if type == pngIHDR {
+                return false
+            }
+            if type == pngIDAT { sawIDAT = true }
+            let nextOffset = crcOffset + 4
+            if type == pngIEND {
+                return length == 0 && sawIDAT && nextOffset == bytes.count
+            }
+            offset = nextOffset
+        }
+        return false
+    }
+
+    private static func validateJPEG(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        // The capture pipeline only validates JPEG files it encoded itself.
+        // SOI + EOI plus ImageIO's complete decode rejects truncated output
+        // without walking every segment on large screenshots.
+        guard bytes.count >= 4,
+              bytes[0] == 0xFF, bytes[1] == 0xD8,
+              bytes[bytes.count - 2] == 0xFF, bytes[bytes.count - 1] == 0xD9 else {
+            return false
+        }
+        return true
+    }
+
+    private static func validateHEIF(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        var offset = 0
+        var sawFtyp = false
+        var sawMeta = false
+        var sawMdat = false
+        var boxIndex = 0
+        while offset < bytes.count {
+            guard bytes.count - offset >= 8,
+                  let size32 = readUInt32(bytes, at: offset),
+                  let type = readUInt32(bytes, at: offset + 4) else { return false }
+            let headerSize: Int
+            let boxSize: UInt64
+            if size32 == 1 {
+                guard bytes.count - offset >= 16,
+                      let size64 = readUInt64(bytes, at: offset + 8),
+                      size64 >= 16 else { return false }
+                headerSize = 16
+                boxSize = size64
+            } else if size32 == 0 {
+                return false
+            } else {
+                guard size32 >= 8 else { return false }
+                headerSize = 8
+                boxSize = UInt64(size32)
+            }
+            guard boxSize <= UInt64(bytes.count - offset) else { return false }
+            let boxSizeInt = Int(boxSize)
+            guard boxSizeInt >= headerSize else { return false }
+            if boxIndex == 0 {
+                let brandOffset = offset + headerSize
+                guard type == boxFtyp, boxSizeInt >= headerSize + 8,
+                      let brand = readUInt32(bytes, at: brandOffset),
+                      heifBrands.contains(brand) else { return false }
+                sawFtyp = true
+            }
+            if type == boxMeta {
+                guard boxSizeInt >= 12 else { return false }
+                sawMeta = true
+            }
+            if type == boxMdat { sawMdat = true }
+            offset += boxSizeInt
+            boxIndex += 1
+        }
+        return sawFtyp && sawMeta && sawMdat
+    }
+
+    private static func readUInt32(_ bytes: UnsafeBufferPointer<UInt8>, at offset: Int) -> UInt32? {
+        guard offset >= 0, offset <= bytes.count - 4 else { return nil }
+        return (UInt32(bytes[offset]) << 24)
+            | (UInt32(bytes[offset + 1]) << 16)
+            | (UInt32(bytes[offset + 2]) << 8)
+            | UInt32(bytes[offset + 3])
+    }
+
+    private static func readUInt64(_ bytes: UnsafeBufferPointer<UInt8>, at offset: Int) -> UInt64? {
+        guard offset >= 0, offset <= bytes.count - 8 else { return nil }
+        var value: UInt64 = 0
+        for index in 0..<8 {
+            value = (value << 8) | UInt64(bytes[offset + index])
+        }
+        return value
+    }
+
+    // PNG stores the CRC-32 of each chunk's type and payload. Keep the small
+    // lookup table local so a host-only libz cannot break universal builds.
+    private static let pngCRCTable: [UInt32] = (0..<256).map { index in
+        var value = UInt32(index)
+        for _ in 0..<8 {
+            value = (value >> 1) ^ ((value & 1) == 0 ? 0 : 0xedb88320)
+        }
+        return value
+    }
+
+    private static func pngCRC32(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        count: Int
+    ) -> UInt32 {
+        var checksum = UInt32.max
+        for index in start..<(start + count) {
+            let slot = UInt8(truncatingIfNeeded: checksum) ^ bytes[index]
+            checksum = (checksum >> 8) ^ pngCRCTable[Int(slot)]
+        }
+        return ~checksum
     }
 }

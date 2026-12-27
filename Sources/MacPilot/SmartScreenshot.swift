@@ -79,6 +79,29 @@ struct SmartCaptureShortcutBinding: Codable, Equatable, Hashable, Sendable {
 
     var isValid: Bool { validationError == nil }
 
+    var cardShortcut: ShortcutConfig {
+        ShortcutConfig(keyCode: UInt32(keyCode), modifiers: SmartCaptureCarbonHotKey.modifiers(for: self))
+    }
+
+    /// Contextual pin bindings must leave the editor's menu equivalents and
+    /// selection adjustments reachable, including when importing old settings.
+    var conflictsWithSelectionAction: Bool {
+        switch Int(keyCode) {
+        case kVK_ANSI_C:
+            return modifiers == .command || modifiers == .control || modifiers == [.command, .shift]
+        case kVK_ANSI_S:
+            return modifiers == .command || modifiers == .control
+        case kVK_ANSI_Z:
+            return modifiers == .command || modifiers == [.command, .shift]
+        case kVK_ANSI_A, kVK_ANSI_X, kVK_ANSI_V:
+            return modifiers == .command
+        case kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow:
+            return true
+        default:
+            return false
+        }
+    }
+
     private static let functionKeyCodes: Set<UInt16> = [
         UInt16(kVK_F1), UInt16(kVK_F2), UInt16(kVK_F3), UInt16(kVK_F4),
         UInt16(kVK_F5), UInt16(kVK_F6), UInt16(kVK_F7), UInt16(kVK_F8),
@@ -435,6 +458,49 @@ struct SmartCaptureSelectionState: Equatable, Sendable {
 enum SmartCaptureClipboard {
     @MainActor private static let copies = PassthroughSubject<(board: NSPasteboard.Name, url: URL), Never>()
 
+    /// Asynchronous OCR and uploads may finish after a new user copy.
+    @MainActor
+    @discardableResult
+    static func copyText(
+        _ text: String,
+        expectedChangeCount: Int? = nil,
+        to pasteboard: NSPasteboard = .general
+    ) -> Bool {
+        guard !text.isEmpty, expectedChangeCount == nil || expectedChangeCount == pasteboard.changeCount else {
+            return false
+        }
+        pasteboard.clearContents()
+        return pasteboard.setString(text, forType: .string)
+    }
+
+    /// Show the actual result if a delayed write lost the clipboard race.
+    /// The user can select a portion or explicitly replace the current clipboard.
+    @MainActor
+    static func showCopyFallback(_ text: String, language: AppLanguage) {
+        guard !text.isEmpty, !SmartCaptureToast.isTestHost else { return }
+        let panel = NSAlert()
+        panel.messageText = AppText.value("scClipboardPreserved", language: language)
+        panel.informativeText = AppText.value("scClipboardRetryHint", language: language)
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 140))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let result = NSTextView(frame: scroll.contentView.bounds)
+        result.isEditable = false
+        result.isSelectable = true
+        result.isVerticallyResizable = true
+        result.autoresizingMask = [.width]
+        result.textContainerInset = NSSize(width: 5, height: 5)
+        result.string = text
+        scroll.documentView = result
+        panel.accessoryView = scroll
+        panel.addButton(withTitle: AppText.value("scShortcutDone", language: language))
+        panel.addButton(withTitle: AppText.value("scCopyAgain", language: language))
+        while panel.runModal() == .alertSecondButtonReturn {
+            if copyText(text) { return }
+            panel.messageText = AppText.value("scClipboardWriteFailed", language: language)
+        }
+    }
+
     /// Deliver synchronously, before another capture can reuse the cache URL.
     @MainActor
     static func observeCopies(on pasteboard: NSPasteboard, receive: @escaping (URL) -> Void) -> AnyCancellable {
@@ -475,17 +541,15 @@ enum SmartCaptureClipboard {
         captureID: UUID = UUID(),
         to pasteboard: NSPasteboard = .general
     ) -> Bool {
-        guard FileManager.default.fileExists(atPath: imageURL.path) else {
+        guard let provider = FileBackedClipboardImageProvider(sourceURL: imageURL) else {
             DiagnosticLogger.shared.log(
                 .error,
                 .clipboard,
-                "Clipboard copy failed; source file missing",
-                context: ["fileName": imageURL.lastPathComponent]
+                "Clipboard image is missing or unreadable"
             )
             return false
         }
 
-        let provider = FileBackedClipboardImageProvider(sourceURL: imageURL)
         provider.failureHandler = { error in
             Task { @MainActor in
                 ClipboardArtifactLeaseManager.shared.providerDidFail(
@@ -631,30 +695,43 @@ private enum ScreenCaptureClipboardCache {
 
     static func write(_ image: CGImage, to requestedURL: URL?) -> URL? {
         let url = requestedURL ?? defaultURL
+        let staging = url.deletingLastPathComponent().appendingPathComponent(".copy-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: staging) }
         try? FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
         guard let destination = CGImageDestinationCreateWithURL(
-            url as CFURL,
+            staging as CFURL,
             UTType.png.identifier as CFString,
             1,
             nil
         ) else { return nil }
         CGImageDestinationAddImage(destination, image, nil)
-        guard CGImageDestinationFinalize(destination) else {
-            try? FileManager.default.removeItem(at: url)
-            return nil
-        }
+        // An older pasteboard may still be backed by the previous cache file.
+        guard CGImageDestinationFinalize(destination), rename(staging.path, url.path) == 0 else { return nil }
         return url
     }
 }
 
 private final class FileBackedClipboardImageProvider: NSObject, NSPasteboardItemDataProvider {
     private let sourceURL: URL
+    private let sourceFile: FileHandle
+    private let readLock = NSLock()
     var failureHandler: (@Sendable (Error) -> Void)?
 
-    init(sourceURL: URL) {
+    init?(sourceURL: URL) {
+        // Keep the original inode available to the lazy provider across a
+        // rename, promotion or an atomic edit. Do not decode at copy time.
+        guard sourceURL.isFileURL else { return nil }
+        let fd = open(sourceURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size > 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+        self.sourceFile = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         self.sourceURL = sourceURL
     }
 
@@ -668,15 +745,21 @@ private final class FileBackedClipboardImageProvider: NSObject, NSPasteboardItem
             failureHandler?(ClipboardProviderError.unreadable(sourceURL))
             return
         }
-        item.setData(data, forType: type)
+        if !item.setData(data, forType: type) {
+            failureHandler?(ClipboardProviderError.unreadable(sourceURL))
+        }
     }
 
     private func pngData() -> Data? {
-        guard FileManager.default.fileExists(atPath: sourceURL.path) else { return nil }
-        if sourceURL.pathExtension.caseInsensitiveCompare("png") == .orderedSame {
-            return try? Data(contentsOf: sourceURL, options: .mappedIfSafe)
+        let bytes: Data? = readLock.withLock {
+            do {
+                try sourceFile.seek(toOffset: 0)
+                return try sourceFile.readToEnd()
+            } catch { return nil }
         }
-        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil) else { return nil }
+        guard let bytes, !bytes.isEmpty else { return nil }
+        if sourceURL.pathExtension.caseInsensitiveCompare("png") == .orderedSame { return bytes }
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil) else { return nil }
         return Self.pngData(from: source)
     }
 
@@ -1286,8 +1369,19 @@ final class ImageHostingUploadHUD {
     private var titleLabel: NSTextField?
     private var detailLabel: NSTextField?
     private var progressIndicator: NSProgressIndicator?
+    private var copyButton: NSButton?
+    private var pendingURL: URL?
+    private let clipboard: NSPasteboard
+    private var uploadClipboardGeneration = 0
+    private var uploadLanguage: AppLanguage = .system
+    private var uploadID = UUID()
+    private(set) var approvedConfiguration: ImageHostingSettings?
     private var dismissTask: Task<Void, Never>?
     private(set) var isUploading = false
+
+    init(clipboard: NSPasteboard? = nil) {
+        self.clipboard = clipboard ?? (SmartCaptureToast.isTestHost ? .withUniqueName() : .general)
+    }
 
     @discardableResult
     func begin(language: AppLanguage) -> Bool {
@@ -1295,8 +1389,16 @@ final class ImageHostingUploadHUD {
         dismissTask?.cancel()
         dismissTask = nil
         isUploading = true
+        uploadID = UUID()
+        approvedConfiguration = CloudManager.shared.settings
+        uploadClipboardGeneration = clipboard.changeCount
+        uploadLanguage = language
+        pendingURL = nil
+        guard !SmartCaptureToast.isTestHost else { return true }
 
         let panel = makePanelIfNeeded()
+        panel.ignoresMouseEvents = true
+        copyButton?.isHidden = true
         resizePanel(height: 98)
         titleLabel?.stringValue = AppText.value("scImageHostingUploading", language: language)
         detailLabel?.stringValue = AppText.value("scImageHostingPreparing", language: language)
@@ -1312,8 +1414,10 @@ final class ImageHostingUploadHUD {
     /// HUD without capturing the non-Sendable language enum in that worker.
     static func makeProgressHandler(language: AppLanguage) -> @Sendable (ImageHostingUploadProgress) -> Void {
         let languageRawValue = language.rawValue
+        let uploadID = shared.uploadID
         return { progress in
             Task { @MainActor in
+                guard ImageHostingUploadHUD.shared.uploadID == uploadID else { return }
                 let language = AppLanguage(rawValue: languageRawValue) ?? .system
                 ImageHostingUploadHUD.shared.update(progress, language: language)
             }
@@ -1343,21 +1447,41 @@ final class ImageHostingUploadHUD {
     func succeed(url: URL, language: AppLanguage) {
         guard isUploading else { return }
         isUploading = false
+        approvedConfiguration = nil
+        let copied = ImageHostingClipboard.copy(
+            urls: [url], expectedChangeCount: uploadClipboardGeneration, to: clipboard
+        )
+        pendingURL = copied ? nil : url
+        showUploadResult(url: url, copied: copied, language: language)
+    }
+
+    private func showUploadResult(url: URL, copied: Bool, language: AppLanguage) {
         titleLabel?.stringValue = AppText.value("scImageHostingUploadSuccess", language: language)
         detailLabel?.stringValue = AppText.value(
-            "scImageHostingUploadSuccessMessage",
+            copied ? "scImageHostingUploadSuccessMessage" : "scUploadLinkPending",
             language: language,
             url.absoluteString
         )
-        progressIndicator?.isHidden = false
+        copyButton?.title = AppText.value("scCopyUploadedLink", language: language)
+        copyButton?.isHidden = copied
+        panel?.ignoresMouseEvents = copied
+        progressIndicator?.isHidden = !copied
         progressIndicator?.doubleValue = 1
-        resizePanel(height: 126)
-        scheduleDismiss(after: 3)
+        resizePanel(height: copied ? 126 : 148)
+        scheduleDismiss(after: copied ? 3 : 15)
+    }
+
+    @objc func copyPendingLink() {
+        guard let url = pendingURL, !isUploading else { return }
+        let copied = ImageHostingClipboard.copy(urls: [url], to: clipboard)
+        if copied { pendingURL = nil }
+        showUploadResult(url: url, copied: copied, language: uploadLanguage)
     }
 
     func fail(error: Error, language: AppLanguage) {
         guard isUploading else { return }
         isUploading = false
+        approvedConfiguration = nil
         titleLabel?.stringValue = AppText.value("scImageHostingUploadFailed", language: language)
         detailLabel?.stringValue = AppText.value(
             "scImageHostingUploadFailureMessage",
@@ -1414,7 +1538,11 @@ final class ImageHostingUploadHUD {
         progressIndicator.minValue = 0
         progressIndicator.maxValue = 1
 
-        let stack = NSStackView(views: [titleLabel, detailLabel, progressIndicator])
+        let copyButton = NSButton(title: "", target: self, action: #selector(copyPendingLink))
+        copyButton.bezelStyle = .rounded
+        copyButton.isHidden = true
+        self.copyButton = copyButton
+        let stack = NSStackView(views: [titleLabel, detailLabel, progressIndicator, copyButton])
         stack.orientation = .vertical
         stack.alignment = .width
         stack.spacing = 7
@@ -1461,6 +1589,7 @@ final class ImageHostingUploadHUD {
     }
 
     private func scheduleDismiss(after seconds: Int) {
+        guard panel != nil else { return }
         dismissTask?.cancel()
         dismissTask = Task { @MainActor [weak self] in
             do {
@@ -1475,6 +1604,7 @@ final class ImageHostingUploadHUD {
     private func dismiss() {
         dismissTask?.cancel()
         dismissTask = nil
+        pendingURL = nil
         panel?.orderOut(nil)
     }
 
@@ -1825,6 +1955,22 @@ final class SmartScreenshotController {
     private var snapzyRefreshToken: UUID?
     private var snapzyRefreshHideToken: UUID?
     private var snapzyFrozenSession: FrozenAreaCaptureSession?
+    /// Retained while a Snapzy selection is live so window targets can use the
+    /// immediate menu-bar popover pixels captured at shortcut time (B18).
+    private var snapzyApplicationConfiguration: AreaSelectionApplicationConfiguration?
+    /// One in-flight delivery for the visible Snapzy selection. The selection
+    /// and frozen snapshots stay alive until the action succeeds, so a failed
+    /// copy/save/upload can be retried and a late completion from a cancelled
+    /// request can never close a newer selection.
+    private struct SnapzyDeliveryRequest {
+        let token: UUID
+        let sessionID: UUID
+        let action: AreaSelectionAction
+    }
+    private var snapzyDeliveryRequest: SnapzyDeliveryRequest?
+    /// Whether `QuickAccessManager.suspendForCapture()` is currently in effect
+    /// for a live Snapzy selection. Suspend/resume are paired per session.
+    private var snapzySuspendedQuickAccess = false
     /// A frozen frame normally arrives in well under a second, but
     /// `ScreenCaptureKit` can stall indefinitely (display asleep or mid
     /// topology change, another capture in flight). There is no timeout inside
@@ -1844,6 +1990,11 @@ final class SmartScreenshotController {
         requestedMode: SmartCaptureSelectionMode,
         sessionID: UUID
     )?
+    #if DEBUG
+    var testQuickAccessLifecycle: ((Bool) -> Void)?
+    var testCloudConfiguredOverride: Bool?
+    var testCloudUploadOverride: ((CGImage, @escaping (Bool) -> Void) -> Void)?
+    #endif
 
     init(
         language: @escaping () -> AppLanguage,
@@ -1894,7 +2045,7 @@ final class SmartScreenshotController {
         self.onDelayedAreaCapture = onDelayedAreaCapture
         self.shortcutBinding = shortcutBinding
         self.additionalShortcutBindings = additionalShortcutBindings
-        self.postSelectionPinShortcut = postSelectionPinShortcut
+        self.postSelectionPinShortcut = SnapzyAreaSelectionController.effectivePostSelectionPinShortcut(postSelectionPinShortcut)
         self.onFullscreenCapture = onFullscreenCapture
         self.onActiveWindowCapture = onActiveWindowCapture
         self.onAreaAnnotateCapture = onAreaAnnotateCapture
@@ -2149,7 +2300,8 @@ final class SmartScreenshotController {
     }
 
     func updatePostSelectionPinShortcut(_ binding: SmartCaptureShortcutBinding) {
-        guard binding.isValid else { return }
+        // A contextual pin binding must leave copy/save/undo reachable (B10).
+        guard binding.isValid, !binding.conflictsWithSelectionAction else { return }
         postSelectionPinShortcut = binding
     }
 
@@ -2589,6 +2741,8 @@ final class SmartScreenshotController {
         initialTargetUpdateTask?.cancel()
         initialTargetUpdateTask = nil
         resetSnapzyPreparationState()
+        snapzyDeliveryRequest = nil
+        resumeQuickAccessAfterSnapzyCapture()
         pendingTargetUpdate?.cancel()
         pendingTargetUpdate = nil
         pendingTargetFollowUp?.cancel()
@@ -2794,14 +2948,12 @@ final class SmartScreenshotController {
             if SnapzyAreaSelectionController.shared.isPresenting(sessionID: snapzySessionID) {
                 SnapzyAreaSelectionController.shared.cancelSelection()
             }
-            resetSnapzyPreparationState()
-            QuickAccessManager.shared.resumeAfterCapture()
+            endSnapzySelectionSession()
             return
         }
         if SnapzyAreaSelectionController.shared.isPresenting {
             SnapzyAreaSelectionController.shared.cancelSelection()
-            resetSnapzyPreparationState()
-            QuickAccessManager.shared.resumeAfterCapture()
+            endSnapzySelectionSession()
             return
         }
         guard isSelecting || !overlays.isEmpty else { return }
@@ -2912,13 +3064,22 @@ final class SmartScreenshotController {
     ) -> UUID? {
         guard !isSelecting, !SnapzyAreaSelectionController.shared.isPresenting else { return nil }
         resetSnapzyPreparationState()
+        snapzyDeliveryRequest = nil
+        resumeQuickAccessAfterSnapzyCapture()
 
         // Suspend the QuickAccess panel's hover monitors while the selection
         // overlay is up so it never competes for the user's pointer.
-        QuickAccessManager.shared.suspendForCapture()
+        suspendQuickAccessForSnapzyCapture()
 
-        let snapzyMode: SelectionMode =
-            (mode == .recordingArea || mode == .recordingApplication) ? .recording : .screenshot
+        let isRecordingMode = mode == .recordingArea || mode == .recordingApplication
+        let snapzyMode: SelectionMode
+        if isRecordingMode {
+            snapzyMode = .recording
+        } else if mode == .scrolling {
+            snapzyMode = .scrollingCapture
+        } else {
+            snapzyMode = .screenshot
+        }
         let interactionMode: AreaSelectionInteractionMode = switch mode {
         case .smartElement, .recordingArea:
             .smartElement
@@ -2934,9 +3095,9 @@ final class SmartScreenshotController {
                     prefetchedContentTask: SnapzyScreenCaptureManager.shared.prefetchShareableContent()
                 )
                 : nil)
+        snapzyApplicationConfiguration = applicationConfiguration
 
         let sessionID = UUID()
-        let isRecordingMode = mode == .recordingArea || mode == .recordingApplication
         let presentsPostSelectionActions = isRecordingMode
             ? recordingConfiguration != nil
             : true
@@ -2952,6 +3113,7 @@ final class SmartScreenshotController {
                     elementTargetResolver: interactionMode == .smartElement
                         ? { point in SmartAXTargetQuery.target(at: point) }
                         : nil,
+                    language: self.language(),
                     sessionID: sessionID,
                     recordingConfiguration: recordingConfiguration,
                     pixelSizeProvider: { [weak self] result in
@@ -3016,11 +3178,10 @@ final class SmartScreenshotController {
                   self.snapzySessionID == sessionID,
                   self.snapzyFrozenSession == nil else { return }
             let wasPresented = SnapzyAreaSelectionController.shared.isPresenting(sessionID: sessionID)
-            self.resetSnapzyPreparationState()
+            self.endSnapzySelectionSession()
             if wasPresented {
                 SnapzyAreaSelectionController.shared.cancelSelection()
             }
-            QuickAccessManager.shared.resumeAfterCapture()
             self.onError(ScreenCaptureError.captureFailed(
                 AppText.value("scCapturePreparationTimedOut", language: self.language())
             ))
@@ -3087,11 +3248,10 @@ final class SmartScreenshotController {
                 // presented, so tearing down the shared controller here would
                 // cancel somebody else's overlay.
                 let wasPresented = SnapzyAreaSelectionController.shared.isPresenting(sessionID: sessionID)
-                self.resetSnapzyPreparationState()
+                self.endSnapzySelectionSession()
                 if wasPresented {
                     SnapzyAreaSelectionController.shared.cancelSelection()
                 }
-                QuickAccessManager.shared.resumeAfterCapture()
                 self.onError(error)
             }
         }
@@ -3104,19 +3264,22 @@ final class SmartScreenshotController {
     ) {
         guard snapzySessionID == sessionID else { return }
         guard let result else {
-            resetSnapzyPreparationState()
-            QuickAccessManager.shared.resumeAfterCapture()
+            endSnapzySelectionSession()
             return
         }
         guard let frozenSession = snapzyFrozenSession else {
             pendingSnapzyResult = (result, requestedMode, sessionID)
             return
         }
-        resetSnapzyPreparationState(invalidateFrozenSession: false)
+        let applicationConfiguration = snapzyApplicationConfiguration
+        snapzyFrozenSession = nil
+        pendingSnapzyResult = nil
+        endSnapzySelectionSession(invalidateFrozenSession: false)
         finishSnapzySelection(
             result,
             requestedMode: requestedMode,
-            frozenSession: frozenSession
+            frozenSession: frozenSession,
+            applicationConfiguration: applicationConfiguration
         )
     }
 
@@ -3147,9 +3310,8 @@ final class SmartScreenshotController {
     ) {
         guard snapzySessionID == sessionID else { return }
         guard action != .cancel else {
-            resetSnapzyPreparationState()
+            endSnapzySelectionSession()
             SnapzyAreaSelectionController.shared.cancelSelection()
-            QuickAccessManager.shared.resumeAfterCapture()
             return
         }
         let isRecordingMode = requestedMode == .recordingArea || requestedMode == .recordingApplication
@@ -3159,13 +3321,15 @@ final class SmartScreenshotController {
             // it when the user starts recording or opens full settings.
             let isTerminal = action == .recordingStart || action == .recordingSettings
             if isTerminal {
-                resetSnapzyPreparationState()
+                endSnapzySelectionSession()
                 SnapzyAreaSelectionController.shared.dismissSelection()
-                QuickAccessManager.shared.resumeAfterCapture()
             }
             onRecordingSelectionAction(result.rect, requestedMode, action)
             return
         }
+        // One action at a time: a second click while a copy/save/upload is in
+        // flight must not start a duplicate delivery.
+        guard snapzyDeliveryRequest == nil else { return }
         if action == .refreshCapture {
             performSnapzyRefreshCapture(sessionID: sessionID)
             return
@@ -3224,13 +3388,29 @@ final class SmartScreenshotController {
                     excludeOwnApplication: SnapzyCaptureApplicationVisibilityPolicy.excludesOwnApplicationFromDisplaySnapshot,
                     prefetchedContentTask: nil
                 )
-                guard !snapshots.isEmpty,
-                      let self,
+                guard let self,
                       !Task.isCancelled,
                       self.snapzySessionID == sessionID,
                       self.snapzyRefreshToken == token else { return }
-                frozenSession.replaceSnapshots(Array(snapshots.values))
-                controller.updateBackdrops(frozenSession.backdrops, for: sessionID)
+                // A28: the same round has to cover every display this session
+                // owns; a partial result would splice two moments together.
+                guard SnapzyRefreshSnapshotGate.accepts(
+                    requested: displayIDs,
+                    captured: Set(snapshots.keys)
+                ), frozenSession.replaceSnapshots(Array(snapshots.values)) else {
+                    let missing = displayIDs.subtracting(snapshots.keys)
+                    let activeDisplays = Set(Self.activeDisplayIDs())
+                    let key = missing.isSubset(of: activeDisplays)
+                        ? "scRefreshIncompleteDisplays"
+                        : "scRefreshDisplayDisconnected"
+                    self.onError(ScreenCaptureError.captureFailed(
+                        AppText.value(key, language: self.language())
+                    ))
+                    return
+                }
+                // A26/A27: an explicit refresh replaces the visible frozen
+                // frame immediately and recomputes the pixel-size badge.
+                controller.applyRefreshedBackdrops(frozenSession.backdrops, for: sessionID)
             } catch is CancellationError {
                 // A newer refresh or a dismissed session superseded this one.
             } catch {
@@ -3261,8 +3441,44 @@ final class SmartScreenshotController {
             snapzyFrozenSession?.invalidate()
         }
         snapzyFrozenSession = nil
+        snapzyApplicationConfiguration = nil
         pendingSnapzyResult = nil
         pendingSnapzyAction = nil
+    }
+
+    /// Common teardown for a Snapzy selection session. Suspend/resume of Quick
+    /// Access is paired per session, and a late delivery completion can never
+    /// dismiss a newer selection.
+    private func endSnapzySelectionSession(invalidateFrozenSession: Bool = true) {
+        resetSnapzyPreparationState(invalidateFrozenSession: invalidateFrozenSession)
+        snapzyDeliveryRequest = nil
+        resumeQuickAccessAfterSnapzyCapture()
+    }
+
+    private func suspendQuickAccessForSnapzyCapture() {
+        guard !snapzySuspendedQuickAccess else { return }
+        snapzySuspendedQuickAccess = true
+        #if DEBUG
+        testQuickAccessLifecycle?(true)
+        #endif
+        QuickAccessManager.shared.suspendForCapture()
+    }
+
+    private func resumeQuickAccessAfterSnapzyCapture() {
+        guard snapzySuspendedQuickAccess else { return }
+        snapzySuspendedQuickAccess = false
+        #if DEBUG
+        testQuickAccessLifecycle?(false)
+        #endif
+        QuickAccessManager.shared.resumeAfterCapture()
+    }
+
+    private static func activeDisplayIDs() -> [CGDirectDisplayID] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &displays, &count) == .success else { return [] }
+        return Array(displays.prefix(Int(count)))
     }
 
     private func finishSnapzySelectionAction(
@@ -3273,6 +3489,9 @@ final class SmartScreenshotController {
         frozenSession: FrozenAreaCaptureSession
     ) {
         guard snapzySessionID == sessionID else { return }
+        guard snapzyDeliveryRequest == nil else { return }
+        releaseSnapzyRefreshHide()
+        pendingSnapzyAction = nil
 
         let annotationTool: AreaSelectionAnnotationTool?
         switch action {
@@ -3288,81 +3507,119 @@ final class SmartScreenshotController {
         // editing).  Keep the frozen selection panel alive until the crop is
         // ready, then install the chrome-less editor over that same frame;
         // the HUD toolbar owns tool switching and the commit buttons.
-        resetSnapzyPreparationState(invalidateFrozenSession: false)
         if let annotationTool {
+            let deliveryToken = UUID()
+            snapzyDeliveryRequest = SnapzyDeliveryRequest(
+                token: deliveryToken,
+                sessionID: sessionID,
+                action: action
+            )
             Task { [weak self] in
-                defer { frozenSession.invalidate() }
                 do {
-                    let snapshots = frozenSession.allSnapshots()
-                    let crop = try await Self.cropSnapzySelectionOffMain(
-                        snapshots: snapshots,
-                        selection: result
-                    )
                     guard let self else { return }
+                    let crop = try await self.cropSnapzySelection(
+                        result,
+                        frozenSession: frozenSession,
+                        language: self.language()
+                    )
+                    guard self.snapzySessionID == sessionID,
+                          self.snapzyDeliveryRequest?.token == deliveryToken else { return }
+                    self.snapzyDeliveryRequest = nil
                     if requestedMode == .manualArea {
                         self.onSelectionRect(result.rect)
                     }
+                    // The crop now lives in the inline editor; the full-display
+                    // frozen snapshots are no longer needed and can be released.
+                    frozenSession.invalidate()
+                    self.snapzyFrozenSession = nil
                     let presented = SnapzyAreaSelectionController.shared.presentInlineAnnotationSession(
                         image: crop.image,
                         scaleFactor: crop.scaleFactor,
                         language: self.language(),
                         initialTool: annotationTool,
-                        onAction: { [weak self] rendered, committedAction in
-                            guard let self else { return }
-                            self.resetSnapzyPreparationState()
-                            QuickAccessManager.shared.resumeAfterCapture()
+                        onAction: { [weak self] rendered, committedAction, completion in
+                            guard let self else {
+                                completion(false)
+                                return
+                            }
                             self.deliverAnnotatedCapture(
                                 rendered,
                                 scaleFactor: crop.scaleFactor,
                                 screenRect: crop.screenRect,
                                 action: committedAction,
-                                requestedMode: requestedMode
-                            )
+                                requestedMode: requestedMode,
+                                annotated: true
+                            ) { [weak self] succeeded in
+                                guard let self else {
+                                    completion(succeeded)
+                                    return
+                                }
+                                if !succeeded,
+                                   let error = Self.deliveryFailureError(
+                                       for: committedAction,
+                                       language: self.language()
+                                   ) {
+                                    self.onError(error)
+                                }
+                                completion(succeeded)
+                            }
                         },
                         onCancel: { [weak self] in
-                            self?.resetSnapzyPreparationState()
-                            QuickAccessManager.shared.resumeAfterCapture()
+                            self?.endSnapzySelectionSession()
+                        },
+                        onClose: { [weak self] in
+                            self?.endSnapzySelectionSession()
                         }
                     )
                     if !presented {
-                        self.resetSnapzyPreparationState()
+                        self.endSnapzySelectionSession()
                         SnapzyAreaSelectionController.shared.cancelSelection()
-                        QuickAccessManager.shared.resumeAfterCapture()
-                        self.onError(ScreenCaptureError.captureFailed("无法在当前截图位置打开标注编辑器。"))
+                        self.onError(ScreenCaptureError.captureFailed(
+                            AppText.value("scInlineAnnotationUnavailable", language: self.language())
+                        ))
                     }
                 } catch {
-                    self?.resetSnapzyPreparationState()
-                    SnapzyAreaSelectionController.shared.cancelSelection()
-                    QuickAccessManager.shared.resumeAfterCapture()
-                    self?.onError(error)
+                    guard let self else { return }
+                    guard self.snapzySessionID == sessionID,
+                          self.snapzyDeliveryRequest?.token == deliveryToken else { return }
+                    self.completeSnapzyDelivery(
+                        token: deliveryToken,
+                        sessionID: sessionID,
+                        success: false,
+                        failureError: error
+                    )
                 }
             }
             return
         }
 
-        // Copy routes are confirmed by the delivery pipeline: the HUD stays
-        // until the clipboard write succeeds, and stays (with an error) if it
-        // fails. Non-copy actions keep their historical immediate dismissal.
-        let copyLike = action == .copy || action == .copyAndClose
-        if !copyLike {
-            SnapzyAreaSelectionController.shared.dismissSelection()
-        }
-        QuickAccessManager.shared.resumeAfterCapture()
-
+        // The selection and frozen frame stay alive until the delivery pipeline
+        // confirms success (A03/A04). A failed copy/save/upload clears the busy
+        // flag, reports the error and leaves the HUD ready for a retry.
+        let deliveryToken = UUID()
+        snapzyDeliveryRequest = SnapzyDeliveryRequest(
+            token: deliveryToken,
+            sessionID: sessionID,
+            action: action
+        )
         Task { [weak self] in
-            defer { frozenSession.invalidate() }
             do {
-                let snapshots = frozenSession.allSnapshots()
-                var crop = try await Self.cropSnapzySelectionOffMain(
-                    snapshots: snapshots,
-                    selection: result
-                )
                 guard let self else { return }
+                let crop = try await self.cropSnapzySelection(
+                    result,
+                    frozenSession: frozenSession,
+                    language: self.language()
+                )
+                guard self.snapzySessionID == sessionID,
+                      self.snapzyDeliveryRequest?.token == deliveryToken else { return }
                 if requestedMode == .manualArea {
                     self.onSelectionRect(result.rect)
                 }
                 if action == .scrollingCapture ||
                     (requestedMode == .scrolling && (action == .capture || action == .save)) {
+                    // Scrolling opens its own live capture window; the frozen
+                    // selection ends once the initial frame is cropped.
+                    self.completeSnapzyDelivery(token: deliveryToken, sessionID: sessionID, success: true)
                     self.presentScrollingCapture(
                         initialImage: crop.image,
                         for: result.rect,
@@ -3385,51 +3642,82 @@ final class SmartScreenshotController {
                         )
                     }
                 }.value
-                crop = FrozenAreaCropResult(
-                    image: styled,
+                guard self.snapzySessionID == sessionID,
+                      self.snapzyDeliveryRequest?.token == deliveryToken else { return }
+                self.deliverAnnotatedCapture(
+                    styled,
                     scaleFactor: scaleFactor,
-                    screenRect: screenRect
-                )
-                let mode = self.captureMode(for: requestedMode)
-                switch action {
-                case .capture:
-                    self.onCapture(crop.image, .automatic, mode)
-                case .save:
-                    self.onCapture(crop.image, .explicitSave, mode)
-                case .copy, .copyAndClose:
-                    // One encode feeds the clipboard and the Quick Access card;
-                    // copying straight from the CGImage re-encoded it a second time.
-                    if let reporting = self.onCaptureReporting {
-                        reporting(crop.image, .explicitCopy, mode) { copied in
-                            self.respondToSelectionCopyResult(copied)
-                        }
-                    } else {
-                        self.onCapture(crop.image, .explicitCopy, mode)
-                    }
-                case .upload:
-                    self.uploadImageToCloud(crop.image)
-                case .newSelection, .adjustSelection, .more, .scrollingCapture,
-                     .toggleRoundedCorners, .toggleShadow, .refreshCapture,
-                     .recordingStart, .recordingToggleMicrophone,
-                     .recordingToggleSystemAudio, .recordingToggleQuality,
-                     .recordingToggleCamera, .recordingSettings,
-                     .recordingAspectLandscape, .recordingAspectPortrait:
-                    break
-                case .annotate:
-                    self.onAreaAnnotateCapture(crop.image, result.rect, .rectangle)
-                case .annotateTool(let tool):
-                    self.onAreaAnnotateCapture(crop.image, result.rect, tool)
-                case .ocr:
-                    self.onOCRCapture(crop.image)
-                case .pin:
-                    // 贴图钉回框选的原位。
-                    self.pin(image: crop.image, scaleFactor: crop.scaleFactor, at: crop.screenRect)
-                case .cancel:
-                    break
+                    screenRect: screenRect,
+                    action: action,
+                    requestedMode: requestedMode
+                ) { [weak self] succeeded in
+                    guard let self else { return }
+                    let failureError: Error? = succeeded
+                        ? nil
+                        : Self.deliveryFailureError(for: action, language: self.language())
+                    self.completeSnapzyDelivery(
+                        token: deliveryToken,
+                        sessionID: sessionID,
+                        success: succeeded,
+                        failureError: failureError
+                    )
                 }
             } catch {
-                self?.onError(error)
+                guard let self else { return }
+                guard self.snapzySessionID == sessionID,
+                      self.snapzyDeliveryRequest?.token == deliveryToken else { return }
+                self.completeSnapzyDelivery(
+                    token: deliveryToken,
+                    sessionID: sessionID,
+                    success: false,
+                    failureError: error
+                )
             }
+        }
+    }
+
+    /// Settles the one in-flight delivery for `sessionID`. Success closes the
+    /// matching HUD and ends the session; failure keeps the selection, frozen
+    /// frame and annotations alive for a retry.
+    private func completeSnapzyDelivery(
+        token: UUID,
+        sessionID: UUID,
+        success: Bool,
+        failureError: Error? = nil
+    ) {
+        guard let request = snapzyDeliveryRequest,
+              request.token == token,
+              request.sessionID == sessionID else { return }
+        snapzyDeliveryRequest = nil
+        guard snapzySessionID == sessionID else { return }
+        if success {
+            SnapzyAreaSelectionController.shared.dismissSelection(for: sessionID)
+            endSnapzySelectionSession()
+        } else if let failureError {
+            onError(failureError)
+        }
+    }
+
+    private static func deliveryFailureError(
+        for action: AreaSelectionAction,
+        language: AppLanguage
+    ) -> Error? {
+        switch action {
+        case .copy, .copyAndClose:
+            return NSError(
+                domain: "MacPilot.Clipboard",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: AppText.value("qaClipboardFailed", language: language)]
+            )
+        case .save, .capture:
+            return NSError(
+                domain: "MacPilot.Capture",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: AppText.value("qaArtifactFailed", language: language)]
+            )
+        default:
+            // Upload reports its own error; OCR/pin have no failure channel.
+            return nil
         }
     }
 
@@ -3460,22 +3748,58 @@ final class SmartScreenshotController {
     /// value copy of its snapshots so later refreshes cannot race the crop.
     private nonisolated static func cropSnapzySelectionOffMain(
         snapshots: [CGDirectDisplayID: FrozenDisplaySnapshot],
-        selection: AreaSelectionResult
+        selection: AreaSelectionResult,
+        language: AppLanguage = .system
     ) async throws -> FrozenAreaCropResult {
         try await Task.detached(priority: .userInitiated) {
             try await CaptureImageWorkGate.shared.withPermit {
                 if selection.spansMultipleDisplays {
                     return try FrozenAreaCaptureSession.cropCompositeImage(
                         snapshots: snapshots,
-                        for: selection
+                        for: selection,
+                        language: language
                     )
                 }
                 return try FrozenAreaCaptureSession.cropImage(
                     snapshots: snapshots,
-                    for: selection
+                    for: selection,
+                    language: language
                 )
             }
         }.value
+    }
+
+    /// Produces the confirmed selection's pixels. Application-window targets
+    /// are captured by window number so an occluding window can never leak into
+    /// the delivered image (B18); a failure throws and keeps the selection for
+    /// retry instead of cropping the frozen desktop rectangle.
+    private func cropSnapzySelection(
+        _ result: AreaSelectionResult,
+        frozenSession: FrozenAreaCaptureSession?,
+        language: AppLanguage,
+        applicationConfiguration: AreaSelectionApplicationConfiguration? = nil
+    ) async throws -> FrozenAreaCropResult {
+        if let target = result.target.windowTarget {
+            let retainedPopover = (applicationConfiguration ?? snapzyApplicationConfiguration)?
+                .immediateMenuBarPopoverCaptures
+                .first { $0.target.windowID == target.windowID }
+            return try await SnapzyScreenCaptureManager.shared.captureWindowImage(
+                for: target,
+                retainedPopover: retainedPopover,
+                prefetchedContentTask: nil,
+                language: language
+            )
+        }
+        guard let frozenSession else {
+            throw ScreenCaptureError.captureFailed(
+                AppText.value("scCaptureInvalidFrame", language: language)
+            )
+        }
+        return try await Self.cropSnapzySelectionOffMain(
+            snapshots: frozenSession.allSnapshots(),
+            selection: result,
+            language: language
+        )
     }
 
     /// Maps the selection mode the user started from onto the persisted
@@ -3498,36 +3822,57 @@ final class SmartScreenshotController {
         scaleFactor: CGFloat,
         screenRect: CGRect,
         action: AreaSelectionAction,
-        requestedMode: SmartCaptureSelectionMode
+        requestedMode: SmartCaptureSelectionMode,
+        annotated: Bool = false,
+        completion: ((Bool) -> Void)? = nil
     ) {
         let mode = captureMode(for: requestedMode)
+        let report: (Bool) -> Void = { succeeded in completion?(succeeded) }
         switch action {
         case .capture:
-            onCapture(image, .automatic, mode)
+            if let reporting = onCaptureReporting {
+                reporting(image, .automatic, mode, report)
+            } else {
+                onCapture(image, .automatic, mode)
+                report(true)
+            }
         case .save:
             // Annotated saves are always a permanent file, whatever the
             // automatic-save switches say.
-            onCapture(image, .annotatedSave, mode)
+            let intent: CaptureDeliveryIntent = annotated ? .annotatedSave : .explicitSave
+            if let reporting = onCaptureReporting {
+                reporting(image, intent, mode, report)
+            } else {
+                onCapture(image, intent, mode)
+                report(true)
+            }
         case .copy, .copyAndClose:
-            onCapture(image, .explicitCopy, mode)
+            if let reporting = onCaptureReporting {
+                reporting(image, .explicitCopy, mode, report)
+            } else {
+                onCapture(image, .explicitCopy, mode)
+                report(true)
+            }
         case .upload:
-            uploadImageToCloud(image)
+            uploadImageToCloud(image, completion: report)
         case .ocr:
             onOCRCapture(image)
+            report(true)
         case .pin:
             // 贴图钉回框选的原位。
             pin(image: image, scaleFactor: scaleFactor, at: screenRect)
+            report(true)
         default:
-            break
+            report(false)
         }
     }
 
     private func finishSnapzySelection(
         _ result: AreaSelectionResult?,
         requestedMode: SmartCaptureSelectionMode,
-        frozenSession: FrozenAreaCaptureSession
+        frozenSession: FrozenAreaCaptureSession,
+        applicationConfiguration: AreaSelectionApplicationConfiguration? = nil
     ) {
-        QuickAccessManager.shared.resumeAfterCapture()
         guard let result else {
             frozenSession.invalidate()
             return
@@ -3547,13 +3892,13 @@ final class SmartScreenshotController {
         Task { [weak self] in
             defer { frozenSession.invalidate() }
             do {
-                let crop: FrozenAreaCropResult
-                if result.spansMultipleDisplays {
-                    crop = try frozenSession.cropCompositeImage(for: result)
-                } else {
-                    crop = try frozenSession.cropImage(for: result)
-                }
                 guard let self else { return }
+                let crop = try await self.cropSnapzySelection(
+                    result,
+                    frozenSession: frozenSession,
+                    language: self.language(),
+                    applicationConfiguration: applicationConfiguration
+                )
                 switch requestedMode {
                 case .scrolling:
                     self.presentScrollingCapture(initialImage: crop.image, for: result.rect, quartzClickPoint: .zero)
@@ -3587,10 +3932,38 @@ final class SmartScreenshotController {
     /// The crop is encoded to a temporary file first, then the network client
     /// streams that file so the upload never retains a second full image Data
     /// buffer on the main actor.
-    private func uploadImageToCloud(_ image: CGImage) {
+    private func uploadImageToCloud(_ image: CGImage, completion: ((Bool) -> Void)? = nil) {
         let language = language()
+        #if DEBUG
+        let configured = testCloudConfiguredOverride ?? CloudManager.shared.isConfigured
+        #else
+        let configured = CloudManager.shared.isConfigured
+        #endif
+        guard configured else {
+            onError(ImageHostingError.notConfigured)
+            completion?(false)
+            return
+        }
+        #if DEBUG
+        if let uploadOverride = testCloudUploadOverride {
+            uploadOverride(image) { [weak self] succeeded in
+                if !succeeded {
+                    self?.onError(ImageHostingError.requestFailed("upload failed"))
+                }
+                completion?(succeeded)
+            }
+            return
+        }
+        #endif
+        // The user reviews the rendered bitmap and the actual destination
+        // before anything is uploaded; cancelling keeps the selection/editor.
+        guard ImageHostingUploadCoordinator.confirm(image: image, language: language) else {
+            completion?(false)
+            return
+        }
         guard ImageHostingUploadHUD.shared.begin(language: language) else {
             onError(ImageHostingError.uploadInProgress)
+            completion?(false)
             return
         }
         let progressHandler = ImageHostingUploadHUD.makeProgressHandler(language: language)
@@ -3600,14 +3973,72 @@ final class SmartScreenshotController {
                     image: image,
                     onProgress: progressHandler
                 )
-                ImageHostingClipboard.copy(urls: [result.publicURL])
                 ImageHostingUploadHUD.shared.succeed(url: result.publicURL, language: language)
+                completion?(true)
             } catch {
                 ImageHostingUploadHUD.shared.fail(error: error, language: language)
                 self?.onError(error)
+                completion?(false)
             }
         }
     }
+
+    #if DEBUG
+    struct SnapzyTestSession {
+        let sessionID: UUID
+    }
+
+    /// Test seam: installs a synthetic frozen selection without presenting an
+    /// overlay window, so delivery/retry/session-isolation behavior can be
+    /// exercised headlessly.
+    @discardableResult
+    func testBeginSnapzySession(
+        image: CGImage,
+        rect: CGRect,
+        screenFrame: CGRect,
+        requestedMode: SmartCaptureSelectionMode,
+        displayID: CGDirectDisplayID = 1
+    ) -> SnapzyTestSession {
+        endSnapzySelectionSession()
+        let frozenSession = FrozenAreaCaptureSession.fromSnapshot(FrozenDisplaySnapshot(
+            displayID: displayID,
+            screenFrame: screenFrame,
+            scaleFactor: 1,
+            colorSpaceName: nil,
+            image: image
+        ))
+        let sessionID = UUID()
+        snapzySessionID = sessionID
+        snapzyFrozenSession = frozenSession
+        let result = AreaSelectionResult(
+            target: .rect(rect),
+            displayID: displayID,
+            mode: requestedMode == .scrolling ? .scrollingCapture : .screenshot
+        )
+        pendingSnapzyResult = (result, requestedMode, sessionID)
+        return SnapzyTestSession(sessionID: sessionID)
+    }
+
+    func testRequestSnapzyAction(
+        _ action: AreaSelectionAction,
+        session: SnapzyTestSession,
+        requestedMode: SmartCaptureSelectionMode
+    ) {
+        guard let pending = pendingSnapzyResult,
+              pending.sessionID == session.sessionID else { return }
+        handleSnapzySelectionAction(
+            pending.result,
+            action: action,
+            requestedMode: requestedMode,
+            sessionID: session.sessionID
+        )
+    }
+
+    var testHasActiveSnapzySession: Bool { snapzySessionID != nil }
+    var testActiveSnapzySessionID: UUID? { snapzySessionID }
+    var testSnapzyDeliveryInFlight: Bool { snapzyDeliveryRequest != nil }
+    var testIsQuickAccessSuspendedForCapture: Bool { snapzySuspendedQuickAccess }
+    #endif
 
     /// Paste the current clipboard into a floating pin window. This is
     /// deliberately separate from area selection: F3 is the Snipaste-style
@@ -4641,6 +5072,8 @@ private final class SmartScrollingCaptureWindowController: NSObject, NSWindowDel
             frameCount: session.acceptedFrameCount,
             reachedLimit: session.reachedLimit,
             needsSmallerScroll: session.needsSmallerScroll,
+            retryHintKey: session.retryHintKey,
+            lastAcceptedRowCount: session.lastAcceptedRowCount,
             isStitching: session.isFinishing,
             isCapturing: session.isCapturing,
             language: language,
@@ -4789,6 +5222,8 @@ private struct SmartScrollingCaptureView: View {
     let frameCount: Int
     let reachedLimit: Bool
     let needsSmallerScroll: Bool
+    let retryHintKey: String
+    let lastAcceptedRowCount: Int
     let isStitching: Bool
     let isCapturing: Bool
     let language: AppLanguage
@@ -4800,12 +5235,19 @@ private struct SmartScrollingCaptureView: View {
         VStack(alignment: .leading, spacing: 10) {
             // Replacing the hint keeps the HUD the same height; the panel is
             // sized for one caption block.
-            Text(AppText.value(reachedLimit ? "scScrollingLimit" : needsSmallerScroll ? "scScrollingRetry" : "scScrollingHint", language: language))
+            Text(AppText.value(reachedLimit ? "scScrollingLimit" : needsSmallerScroll ? retryHintKey : "scScrollingHint", language: language))
                 .font(.caption)
                 .foregroundStyle(reachedLimit || needsSmallerScroll ? AnyShapeStyle(Color.orange) : AnyShapeStyle(HierarchicalShapeStyle.secondary))
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Label(AppText.value("scScrollingFrames", language: language, frameCount), systemImage: "square.stack.3d.up")
+                if lastAcceptedRowCount > 0 {
+                    Label(
+                        AppText.value("scScrollingLastRows", language: language, lastAcceptedRowCount),
+                        systemImage: "arrow.up.and.down"
+                    )
+                    .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button(AppText.value("scScrollingSample", language: language), action: onSample)
                     .disabled(isStitching || isCapturing || reachedLimit)
@@ -5135,7 +5577,7 @@ final class SmartQuickAccessWindowController: NSObject, NSWindowDelegate, Observ
         panel.delegate = self
         installContent(in: panel)
         panel.center()
-        panel.orderFrontRegardless()
+        if !SmartCaptureToast.isTestHost { panel.orderFrontRegardless() }
         self.panel = panel
         startCountdown()
     }
@@ -5212,13 +5654,14 @@ final class SmartQuickAccessWindowController: NSObject, NSWindowDelegate, Observ
 
     private func copyImage() {
         if let savedURL {
-            SmartCaptureClipboard.copy(imageURL: savedURL)
+            SmartCaptureClipboard.copy(imageURL: savedURL, to: clipboardPasteboard)
         } else {
-            SmartCaptureClipboard.copy(image: image)
+            SmartCaptureClipboard.copy(image: image, to: clipboardPasteboard)
         }
     }
 
     private func recognizeText() {
+        let generation = clipboardPasteboard.changeCount
         Task { [weak self] in
             guard let self else { return }
             let text: String
@@ -5232,8 +5675,10 @@ final class SmartQuickAccessWindowController: NSObject, NSWindowDelegate, Observ
                 SmartCaptureToast.shared.showOCRNoText(language: language)
                 return
             }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            guard SmartCaptureClipboard.copyText(text, expectedChangeCount: generation, to: clipboardPasteboard) else {
+                SmartCaptureClipboard.showCopyFallback(text, language: language)
+                return
+            }
             SmartCaptureToast.shared.showOCRCopied(text: text, language: language)
         }
     }
@@ -5272,7 +5717,7 @@ final class SmartQuickAccessWindowController: NSObject, NSWindowDelegate, Observ
                 self?.restoreAnnotationEditor()
             },
             onComplete: { [weak self] in
-                guard let self,
+                guard let self, !model.blocksExportForPendingPrivacy,
                       let annotated = SmartAnnotationRenderer.render(
                           image: originalImage,
                           annotations: model.annotations,
@@ -5288,14 +5733,13 @@ final class SmartQuickAccessWindowController: NSObject, NSWindowDelegate, Observ
         ))
         annotationHostView = editor
         panel.contentView = editor
-        panel.makeKeyAndOrderFront(nil)
+        if !SmartCaptureToast.isTestHost { panel.makeKeyAndOrderFront(nil) }
     }
 
     /// Copy the final render and close only after the clipboard accepted it.
-    /// The Quick Access card keeps the annotated image and its save callback
-    /// still runs, so copying cannot strand the card on the pre-annotation
-    /// bytes.
+    /// Keep the card's displayed image in sync without changing a source file.
     private func copyAndCloseAnnotation(image: CGImage, model: SmartAnnotationModel) {
+        guard !model.blocksExportForPendingPrivacy else { return }
         guard let annotated = SmartAnnotationRenderer.render(
             image: image,
             annotations: model.annotations,
@@ -5309,7 +5753,7 @@ final class SmartQuickAccessWindowController: NSObject, NSWindowDelegate, Observ
             return
         }
         self.image = annotated
-        onSave?(annotated, savedURL)
+        if savedURL == nil { onSave?(annotated, nil) }
         restoreAnnotationEditor()
     }
 
@@ -5344,7 +5788,7 @@ final class SmartQuickAccessWindowController: NSObject, NSWindowDelegate, Observ
         guard let panel else { return }
         installContent(in: panel)
         setCountdownPaused(false)
-        panel.makeKeyAndOrderFront(nil)
+        if !SmartCaptureToast.isTestHost { panel.makeKeyAndOrderFront(nil) }
     }
 }
 
@@ -5537,8 +5981,16 @@ private final class SmartMediaQuickAccessWindowController: NSObject, NSWindowDel
     }
 
     private func deleteMedia(with action: () -> Void) {
-        close()
+        let confirmation = NSAlert()
+        confirmation.messageText = AppText.value("scHistoryTrashQuestion", language: language, url.lastPathComponent)
+        confirmation.informativeText = url.path
+        confirmation.addButton(withTitle: AppText.value("cancel", language: language))
+        confirmation.addButton(withTitle: AppText.value("scHistoryTrash", language: language))
+        setCountdownPaused(true)
+        defer { setCountdownPaused(false) }
+        guard confirmation.runModal() == .alertSecondButtonReturn else { return }
         action()
+        close()
     }
 }
 
@@ -5963,6 +6415,8 @@ enum SmartAnnotationTool: String, CaseIterable, Identifiable {
     case watermark
     case eraser
     case crop
+    case redaction
+    case smartRedaction
 
     var id: String { rawValue }
 
@@ -5985,6 +6439,8 @@ enum SmartAnnotationTool: String, CaseIterable, Identifiable {
         case .watermark: return "seal"
         case .eraser: return "eraser"
         case .crop: return "crop"
+        case .redaction: return "rectangle.slash"
+        case .smartRedaction: return "wand.and.stars"
         }
     }
 
@@ -6004,11 +6460,112 @@ enum SmartAnnotationTool: String, CaseIterable, Identifiable {
         case .watermark: return "scAnnotationWatermark"
         case .eraser: return "scAnnotationEraser"
         case .crop: return "scAnnotationCrop"
+        case .redaction: return "scAnnotationRedaction"
+        case .smartRedaction: return "scAnnotationSmartRedaction"
         }
     }
 
     func title(language: AppLanguage) -> String {
         AppText.value(titleKey, language: language)
+    }
+}
+
+/// One capability table drives both the SwiftUI editor and the AppKit inline
+/// property row. A control is only offered when the renderer actually reads
+/// that style field for the active tool, so an edit can never land in history
+/// without a visible result.
+struct SmartAnnotationToolProperties: Equatable {
+    let lineWidth: Bool
+    let lineWidthTitleKey: String
+    let opacity: Bool
+    let color: Bool
+    let fill: Bool
+    let lineStyle: Bool
+    let clearAll: Bool
+
+    static func properties(for tool: SmartAnnotationTool) -> Self {
+        switch tool {
+        case .rectangle, .ellipse:
+            return Self(
+                lineWidth: true,
+                lineWidthTitleKey: "scAnnotationLineWidth",
+                opacity: true,
+                color: true,
+                fill: true,
+                lineStyle: true,
+                clearAll: false
+            )
+        case .filledRectangle, .arrow, .line, .pencil:
+            return Self(
+                lineWidth: true,
+                lineWidthTitleKey: "scAnnotationLineWidth",
+                opacity: true,
+                color: true,
+                fill: false,
+                lineStyle: true,
+                clearAll: false
+            )
+        case .highlighter:
+            return Self(
+                lineWidth: false,
+                lineWidthTitleKey: "scToolSize",
+                opacity: true,
+                color: true,
+                fill: false,
+                lineStyle: false,
+                clearAll: false
+            )
+        case .text, .watermark, .counter:
+            return Self(
+                lineWidth: true,
+                lineWidthTitleKey: "scToolSize",
+                opacity: true,
+                color: true,
+                fill: false,
+                lineStyle: false,
+                clearAll: false
+            )
+        case .blur:
+            return Self(
+                lineWidth: true,
+                lineWidthTitleKey: "scToolSize",
+                opacity: true,
+                color: false,
+                fill: false,
+                lineStyle: false,
+                clearAll: false
+            )
+        case .spotlight:
+            return Self(
+                lineWidth: true,
+                lineWidthTitleKey: "scAnnotationLineWidth",
+                opacity: true,
+                color: true,
+                fill: false,
+                lineStyle: true,
+                clearAll: false
+            )
+        case .eraser:
+            return Self(
+                lineWidth: false,
+                lineWidthTitleKey: "scToolSize",
+                opacity: false,
+                color: false,
+                fill: false,
+                lineStyle: false,
+                clearAll: true
+            )
+        case .crop, .redaction, .smartRedaction:
+            return Self(
+                lineWidth: false,
+                lineWidthTitleKey: "scToolSize",
+                opacity: false,
+                color: false,
+                fill: false,
+                lineStyle: false,
+                clearAll: false
+            )
+        }
     }
 }
 
@@ -6022,21 +6579,33 @@ enum SmartAnnotationTool: String, CaseIterable, Identifiable {
 /// modifier-based.
 @MainActor
 enum SmartAnnotationToolShortcuts {
-    static let defaults: [SmartAnnotationTool: Character] = [
-        .rectangle: "r",
-        .filledRectangle: "f",
-        .ellipse: "o",
-        .arrow: "a",
-        .line: "l",
-        .pencil: "p",
-        .highlighter: "h",
-        .text: "t",
-        .watermark: "w",
-        .counter: "n",
-        .blur: "b",
-        .spotlight: "s",
-        .eraser: "e",
+    private struct ShortcutDefinition {
+        let tool: SmartAnnotationTool
+        let character: Character
+        let keyCode: UInt16
+    }
+
+    /// One table owns both lookups: the character used by layout-aware
+    /// `NSEvent.charactersIgnoringModifiers` and the ANSI key code fallback.
+    private static let definitions: [ShortcutDefinition] = [
+        .init(tool: .rectangle, character: "r", keyCode: 15),
+        .init(tool: .filledRectangle, character: "f", keyCode: 3),
+        .init(tool: .ellipse, character: "o", keyCode: 31),
+        .init(tool: .arrow, character: "a", keyCode: 0),
+        .init(tool: .line, character: "l", keyCode: 37),
+        .init(tool: .pencil, character: "p", keyCode: 35),
+        .init(tool: .highlighter, character: "h", keyCode: 4),
+        .init(tool: .text, character: "t", keyCode: 17),
+        .init(tool: .watermark, character: "w", keyCode: 13),
+        .init(tool: .counter, character: "n", keyCode: 45),
+        .init(tool: .blur, character: "b", keyCode: 11),
+        .init(tool: .spotlight, character: "s", keyCode: 1),
+        .init(tool: .eraser, character: "e", keyCode: 14),
     ]
+
+    static let defaults: [SmartAnnotationTool: Character] = Dictionary(
+        uniqueKeysWithValues: definitions.map { ($0.tool, $0.character) }
+    )
 
     /// Persisted disable list. This is the configuration source for turning a
     /// conflicting local key off without deleting the tool button.
@@ -6057,32 +6626,26 @@ enum SmartAnnotationToolShortcuts {
 
     static func tool(for character: Character) -> SmartAnnotationTool? {
         guard let lowered = character.lowercased().first else { return nil }
-        return defaults.first { $0.value == lowered && !disabledTools.contains($0.key) }?.key
+        return definitions.first {
+            $0.character == lowered && !disabledTools.contains($0.tool)
+        }?.tool
     }
 
     static func tool(forKeyCode keyCode: UInt16) -> SmartAnnotationTool? {
-        guard let character = keyCodeCharacters[keyCode] else { return nil }
-        return tool(for: character)
+        definitions.first {
+            $0.keyCode == keyCode && !disabledTools.contains($0.tool)
+        }?.tool
     }
 
-    /// ANSI key codes for the letters above. `NSEvent.charactersIgnoringModifiers`
-    /// would be the alternative, but the selection panel hands the router a
-    /// keyCode and tests exercise the same table.
-    private static let keyCodeCharacters: [UInt16: Character] = [
-        15: "r", // R
-        3: "f",  // F
-        31: "o", // O
-        0: "a",  // A
-        37: "l", // L
-        35: "p", // P
-        4: "h",  // H
-        17: "t", // T
-        13: "w", // W
-        45: "n", // N
-        11: "b", // B
-        1: "s",  // S
-        14: "e", // E
-    ]
+    /// Prefer the layout-aware character. Only fall back to the ANSI key code
+    /// when AppKit supplies no character at all; a non-US character that is
+    /// not a tool shortcut must not silently become another key.
+    static func tool(for event: NSEvent) -> SmartAnnotationTool? {
+        if let character = event.charactersIgnoringModifiers?.first {
+            return tool(for: character)
+        }
+        return tool(forKeyCode: event.keyCode)
+    }
 }
 
 extension AreaSelectionAnnotationTool {
@@ -6102,6 +6665,8 @@ extension AreaSelectionAnnotationTool {
         case .spotlight: return .spotlight
         case .eraser: return .eraser
         case .crop: return .crop
+        case .redaction: return .redaction
+        case .smartRedaction: return .smartRedaction
         }
     }
 }
@@ -6234,6 +6799,10 @@ enum SmartAnnotation: Equatable {
     /// band, so it cannot be mistaken for the plain text tool.
     case watermark(String, CGRect)
     case crop(CGRect)
+    /// Privacy redaction is always painted as an opaque black rectangle. It
+    /// deliberately ignores opacity/colour so a low-opacity style can never
+    /// leak the pixels it is meant to remove.
+    case redaction(CGRect)
 }
 
 struct SmartAnnotationRenderItem: Equatable {
@@ -6296,6 +6865,7 @@ extension SmartAnnotation {
         case .text: return .text
         case .watermark: return .watermark
         case .crop: return .crop
+        case .redaction: return .redaction
         }
     }
 
@@ -6305,7 +6875,7 @@ extension SmartAnnotation {
     var normalizedBounds: CGRect {
         switch self {
         case .rectangle(let value), .filledRectangle(let value), .ellipse(let value),
-             .blur(let value), .spotlight(let value), .crop(let value):
+             .blur(let value), .spotlight(let value), .crop(let value), .redaction(let value):
             return value.standardized
         case .arrow(let start, let end), .line(let start, let end), .highlighter(let start, let end):
             return CGRect(
@@ -6366,6 +6936,7 @@ extension SmartAnnotation {
         case .watermark(let text, let bounds):
             return .watermark(text, bounds.offsetBy(dx: delta.x, dy: delta.y))
         case .crop(let value): return .crop(value.offsetBy(dx: delta.x, dy: delta.y))
+        case .redaction(let value): return .redaction(value.offsetBy(dx: delta.x, dy: delta.y))
         }
     }
 
@@ -6391,6 +6962,7 @@ extension SmartAnnotation {
         case .blur: return .blur(target)
         case .spotlight: return .spotlight(target)
         case .crop: return .crop(target)
+        case .redaction: return .redaction(target)
         case .arrow(let start, let end): return .arrow(map(start), map(end))
         case .line(let start, let end): return .line(map(start), map(end))
         case .counter(let value, let point): return .counter(value, map(point))
@@ -6414,10 +6986,123 @@ extension SmartAnnotation {
     }
 }
 
+/// Pixel-accurate selection geometry shared by the editor overlay, hit tests
+/// and resize gestures. Text and counter bounds are derived from the same
+/// font/radius formulas the renderer uses, so the handles sit on the pixels
+/// the user actually sees instead of a fixed normalized box.
+nonisolated enum SmartAnnotationGeometry {
+    static func normalizedBounds(
+        for annotation: SmartAnnotation,
+        style: SmartAnnotationStyle,
+        imageSize: CGSize
+    ) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0 else { return annotation.normalizedBounds }
+        switch annotation {
+        case .text(let text, let point):
+            let fontSize = SmartAnnotationRenderer.fontSize(
+                style: style,
+                tool: .text,
+                outputWidth: imageSize.width
+            )
+            let font = NSFont.systemFont(ofSize: fontSize, weight: .bold)
+            let measured = (text as NSString).size(withAttributes: [.font: font])
+            return CGRect(
+                x: point.x,
+                y: point.y,
+                width: max(1, measured.width) / imageSize.width,
+                height: max(1, measured.height) / imageSize.height
+            )
+        case .counter(_, let center):
+            let radius = SmartAnnotationRenderer.counterRadius(style: style, outputWidth: imageSize.width)
+            let rx = radius / imageSize.width
+            let ry = radius / imageSize.height
+            return CGRect(x: center.x - rx, y: center.y - ry, width: rx * 2, height: ry * 2)
+        default:
+            return annotation.normalizedBounds
+        }
+    }
+
+    static func hitTest(
+        _ annotation: SmartAnnotation,
+        at point: CGPoint,
+        tolerance: CGFloat = 0.018,
+        style: SmartAnnotationStyle,
+        imageSize: CGSize
+    ) -> Bool {
+        switch annotation {
+        case .text:
+            let bounds = normalizedBounds(for: annotation, style: style, imageSize: imageSize)
+            return bounds.insetBy(dx: -tolerance, dy: -tolerance).contains(point)
+        case .counter(_, let center):
+            let bounds = normalizedBounds(for: annotation, style: style, imageSize: imageSize)
+            let rx = max(0.0001, bounds.width / 2 + tolerance)
+            let ry = max(0.0001, bounds.height / 2 + tolerance)
+            let dx = (point.x - center.x) / rx
+            let dy = (point.y - center.y) / ry
+            return dx * dx + dy * dy <= 1
+        case .arrow, .line, .pencil:
+            return annotation.hitTest(point, tolerance: tolerance)
+        default:
+            let bounds = normalizedBounds(for: annotation, style: style, imageSize: imageSize)
+            return bounds.insetBy(dx: -tolerance, dy: -tolerance).contains(point)
+        }
+    }
+
+    static func resized(
+        _ annotation: SmartAnnotation,
+        style: SmartAnnotationStyle,
+        imageSize: CGSize,
+        from sourceBounds: CGRect,
+        to targetBounds: CGRect
+    ) -> (annotation: SmartAnnotation, style: SmartAnnotationStyle) {
+        let source = sourceBounds.standardized
+        let target = targetBounds.standardized
+        switch annotation {
+        case .text(let text, _):
+            let scale = source.width > 0 ? target.width / source.width : 1
+            var updated = style
+            updated.textScale = min(4, max(0.25, style.textScale * scale))
+            return (
+                .text(text, CGPoint(x: target.minX, y: target.minY)),
+                updated
+            )
+        case .counter(let value, _):
+            let scaleX = source.width > 0 ? target.width / source.width : 1
+            let scaleY = source.height > 0 ? target.height / source.height : 1
+            var updated = style
+            updated.lineWidth = min(48, max(1, style.lineWidth * min(scaleX, scaleY)))
+            return (
+                .counter(value, CGPoint(x: target.midX, y: target.midY)),
+                updated
+            )
+        default:
+            return (annotation.resized(from: source, to: target), style)
+        }
+    }
+}
+
 @MainActor
 final class SmartAnnotationModel: ObservableObject {
+    struct TextEntry: Equatable {
+        var text = ""
+        let tool: SmartAnnotationTool
+        let point: CGPoint
+        let watermarkBounds: CGRect?
+        var scale: CGFloat = 1
+    }
+
     @Published var tool: SmartAnnotationTool = .rectangle
     @Published private(set) var annotations: [SmartAnnotation] = []
+    /// Inline text/watermark input is model-owned so every output path can
+    /// flush the same draft before rendering. SwiftUI binds to this entry; the
+    /// host controller only needs to call `commitPendingText()` before export.
+    @Published private(set) var textEntry: TextEntry?
+    /// Local privacy detection is model-owned so every export surface (inline
+    /// HUD, full editor, cards, pins and shortcuts) can block delivery while
+    /// candidate boxes are still unapplied.
+    @Published private(set) var privacyPreview = SmartAnnotationPrivacyPreview()
+    private var privacyDetectionGeneration = 0
+    private(set) var privacyRevision = 0
     /// Undo/Redo availability is owned by the history stacks, never by
     /// `annotations.count`: erasing the last object still leaves a snapshot to
     /// restore, and that state must keep Undo enabled.
@@ -6456,6 +7141,7 @@ final class SmartAnnotationModel: ObservableObject {
     private(set) var nextCounter = 1
     /// 各工具最近一次使用的线宽；跨标注会话记忆，下次标注沿用调整后的粗细。
     private static var rememberedLineWidths: [SmartAnnotationTool: CGFloat] = [:]
+    weak var textEditorWindow: NSWindow?
 
     init(initialTool: SmartAnnotationTool = .rectangle) {
         tool = initialTool
@@ -6480,6 +7166,141 @@ final class SmartAnnotationModel: ObservableObject {
         }
     }
 
+    var isEditingText: Bool { textEntry != nil }
+
+    /// True while local smart-redaction detection is running or while
+    /// unapplied candidate boxes are on screen. Exporting in either state
+    /// would leak the pixels the user is about to redact.
+    var blocksExportForPendingPrivacy: Bool {
+        privacyPreview.isDetecting || !privacyPreview.candidates.isEmpty
+    }
+
+    var hasPendingText: Bool {
+        guard let textEntry else { return false }
+        return !textEntry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var effectiveCrop: CGRect? {
+        annotations.reversed().compactMap { annotation -> CGRect? in
+            guard case .crop(let rect) = annotation else { return nil }
+            let standardized = rect.standardized
+            let clipped: CGRect
+            if standardized.minX >= 0, standardized.minY >= 0,
+               standardized.maxX <= 1, standardized.maxY <= 1 {
+                clipped = standardized
+            } else {
+                clipped = standardized.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+            }
+            return clipped.width > 0 && clipped.height > 0 ? clipped : nil
+        }.first
+    }
+
+    func registerTextEditorWindow(_ window: NSWindow?) {
+        textEditorWindow = window
+    }
+
+    func beginTextEntry(
+        tool: SmartAnnotationTool,
+        at point: CGPoint,
+        watermarkBounds: CGRect? = nil
+    ) {
+        guard tool == .text || tool == .watermark else { return }
+        textEntry = TextEntry(
+            tool: tool,
+            point: point,
+            watermarkBounds: tool == .watermark
+                ? (watermarkBounds ?? SmartAnnotationEditor.defaultWatermarkBounds(centeredAt: point))
+                : nil
+        )
+    }
+
+    func updatePendingText(_ text: String) {
+        guard textEntry != nil else { return }
+        textEntry?.text = text
+    }
+
+    func setPendingTextScale(_ scale: CGFloat) {
+        guard textEntry != nil else { return }
+        textEntry?.scale = min(4, max(0.25, scale))
+    }
+
+    /// Ends an active IME composition when possible, then commits a non-empty
+    /// text/watermark draft exactly once. Calling it without a draft is a
+    /// no-op, which makes it safe for every output button and shortcut.
+    @discardableResult
+    func commitPendingText() -> Bool {
+        guard var entry = textEntry else { return false }
+        if let textView = textEditorWindow?.firstResponder as? NSTextView,
+           textView.hasMarkedText() {
+            textView.unmarkText()
+            entry.text = textView.string
+        }
+        textEntry = nil
+        let trimmed = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        var style = stylesByTool[entry.tool] ?? currentStyle
+        style.textScale = min(4, max(0.25, style.textScale * entry.scale))
+        let annotation: SmartAnnotation
+        if entry.tool == .watermark {
+            annotation = .watermark(
+                entry.text,
+                entry.watermarkBounds
+                    ?? SmartAnnotationEditor.defaultWatermarkBounds(centeredAt: entry.point)
+            )
+        } else {
+            annotation = .text(entry.text, entry.point)
+        }
+        append(annotation, style: style)
+        return true
+    }
+
+    func cancelPendingText() {
+        textEntry = nil
+    }
+
+    func beginPrivacyDetection() -> Int {
+        privacyDetectionGeneration &+= 1
+        privacyRevision &+= 1
+        privacyPreview.beginDetection()
+        return privacyDetectionGeneration
+    }
+
+    func finishPrivacyDetection(
+        generation: Int,
+        candidates: [SmartPrivacyCandidate]
+    ) {
+        guard generation == privacyDetectionGeneration else { return }
+        privacyRevision &+= 1
+        if candidates.isEmpty {
+            privacyPreview.fail(errorKey: "scAnnotationPrivacyNoCandidates")
+        } else {
+            privacyPreview.finishDetection(candidates)
+        }
+    }
+
+    func failPrivacyDetection(generation: Int) {
+        guard generation == privacyDetectionGeneration else { return }
+        privacyRevision &+= 1
+        privacyPreview.fail(errorKey: "scAnnotationPrivacyFailed")
+    }
+
+    @discardableResult
+    func applyPrivacyPreview() -> Int {
+        privacyDetectionGeneration &+= 1
+        privacyRevision &+= 1
+        let rects = privacyPreview.candidates.map(\.normalizedRect)
+        privacyPreview.cancel()
+        return appendRedactions(rects)
+    }
+
+    func cancelPrivacyPreview() {
+        guard privacyPreview.isDetecting || !privacyPreview.candidates.isEmpty || privacyPreview.errorKey != nil else { return }
+        privacyDetectionGeneration &+= 1
+        privacyRevision &+= 1
+        privacyPreview.cancel()
+    }
+
     func style(at index: Int) -> SmartAnnotationStyle {
         guard annotations.indices.contains(index) else { return .default(for: tool) }
         guard annotationStyles.indices.contains(index) else {
@@ -6489,6 +7310,12 @@ final class SmartAnnotationModel: ObservableObject {
     }
 
     func selectTool(_ tool: SmartAnnotationTool) {
+        if self.tool != tool {
+            cancelPrivacyPreview()
+        }
+        if self.tool != tool, textEntry != nil {
+            commitPendingText()
+        }
         self.tool = tool
         selectedIndex = nil
         currentStyle = stylesByTool[tool] ?? .default(for: tool)
@@ -6501,14 +7328,34 @@ final class SmartAnnotationModel: ObservableObject {
             return
         }
         selectedIndex = index
-        tool = annotations[index].tool
+        let nextTool = annotations[index].tool
+        if nextTool != tool {
+            cancelPrivacyPreview()
+        }
+        tool = nextTool
         currentStyle = style(at: index)
     }
 
     @discardableResult
-    func selectAnnotation(at point: CGPoint, tolerance: CGFloat = 0.018) -> Int? {
+    func selectAnnotation(
+        at point: CGPoint,
+        tolerance: CGFloat = 0.018,
+        imageSize: CGSize? = nil
+    ) -> Int? {
         let index = annotations.indices.reversed().first {
-            annotations[$0].hitTest(point, tolerance: tolerance)
+            if let imageSize {
+                let style = annotationStyles.indices.contains($0)
+                    ? annotationStyles[$0]
+                    : SmartAnnotationStyle.default(for: annotations[$0].tool)
+                return SmartAnnotationGeometry.hitTest(
+                    annotations[$0],
+                    at: point,
+                    tolerance: tolerance,
+                    style: style,
+                    imageSize: imageSize
+                )
+            }
+            return annotations[$0].hitTest(point, tolerance: tolerance)
         }
         selectAnnotation(index)
         return index
@@ -6522,12 +7369,28 @@ final class SmartAnnotationModel: ObservableObject {
         }
     }
 
-    func updateAnnotation(at index: Int, to annotation: SmartAnnotation) {
+    func updateAnnotation(
+        at index: Int,
+        to annotation: SmartAnnotation,
+        style: SmartAnnotationStyle? = nil
+    ) {
         guard annotations.indices.contains(index) else { return }
         if activeMutationDocument == nil {
             activeMutationDocument = document
         }
         annotations[index] = annotation
+        if let style {
+            if annotationStyles.indices.contains(index) {
+                annotationStyles[index] = style
+            }
+            stylesByTool[annotation.tool] = style
+            if tool == annotation.tool {
+                currentStyle = style
+            }
+            if annotation.tool == .counter {
+                Self.rememberedLineWidths[.counter] = style.lineWidth
+            }
+        }
     }
 
     func endEditing() {
@@ -6541,6 +7404,7 @@ final class SmartAnnotationModel: ObservableObject {
     }
 
     func adjustLineWidth(by delta: CGFloat) {
+        guard SmartAnnotationToolProperties.properties(for: tool).lineWidth else { return }
         updateCurrentStyle(.lineWidth) { style in
             style.lineWidth = min(48, max(1, style.lineWidth + delta))
         }
@@ -6548,6 +7412,7 @@ final class SmartAnnotationModel: ObservableObject {
     }
 
     func setLineWidth(_ value: CGFloat) {
+        guard SmartAnnotationToolProperties.properties(for: tool).lineWidth else { return }
         updateCurrentStyle(.lineWidth) { style in
             style.lineWidth = min(48, max(1, value))
         }
@@ -6559,30 +7424,35 @@ final class SmartAnnotationModel: ObservableObject {
     }
 
     func adjustOpacity(by delta: CGFloat) {
+        guard SmartAnnotationToolProperties.properties(for: tool).opacity else { return }
         updateCurrentStyle(.opacity) { style in
             style.opacity = min(1, max(0.05, style.opacity + delta))
         }
     }
 
     func setOpacity(_ value: CGFloat) {
+        guard SmartAnnotationToolProperties.properties(for: tool).opacity else { return }
         updateCurrentStyle(.opacity) { style in
             style.opacity = min(1, max(0.05, value))
         }
     }
 
     func setColor(_ color: SmartAnnotationColor) {
+        guard SmartAnnotationToolProperties.properties(for: tool).color else { return }
         updateCurrentStyle(.color) { style in
             style.color = color
         }
     }
 
     func setFillEnabled(_ enabled: Bool) {
+        guard SmartAnnotationToolProperties.properties(for: tool).fill else { return }
         updateCurrentStyle(.fill) { style in
             style.fillEnabled = enabled
         }
     }
 
     func setLineStyle(_ lineStyle: SmartAnnotationLineStyle) {
+        guard SmartAnnotationToolProperties.properties(for: tool).lineStyle else { return }
         updateCurrentStyle(.lineStyle) { style in
             style.lineStyle = lineStyle
         }
@@ -6594,12 +7464,64 @@ final class SmartAnnotationModel: ObservableObject {
     ) {
         commitActiveMutation()
         recordUndoPoint()
+        removeExistingCropIfNeeded(for: annotation)
         annotations.append(annotation)
         annotationStyles.append(style ?? currentStyle)
         if case .counter = annotation { nextCounter += 1 }
         selectedIndex = annotations.indices.last
         currentStyle = annotationStyles.last ?? currentStyle
         updateHistoryAvailability()
+    }
+
+    func appendBatch(
+        _ newAnnotations: [SmartAnnotation],
+        style: SmartAnnotationStyle? = nil
+    ) {
+        commitActiveMutation()
+        guard !newAnnotations.isEmpty else { return }
+        recordUndoPoint()
+        for annotation in newAnnotations {
+            removeExistingCropIfNeeded(for: annotation)
+            annotations.append(annotation)
+            annotationStyles.append(style ?? currentStyle)
+            if case .counter = annotation { nextCounter += 1 }
+        }
+        selectedIndex = annotations.indices.last
+        currentStyle = annotationStyles.last ?? currentStyle
+        updateHistoryAvailability()
+    }
+
+    /// Smart privacy occlusion applies every accepted candidate as one undo
+    /// step. The masks are local opaque redactions; nothing leaves the process.
+    @discardableResult
+    func appendRedactions(_ rects: [CGRect]) -> Int {
+        let masks = rects.compactMap { rect -> SmartAnnotation? in
+            let clipped = rect.standardized.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+            guard clipped.width > 0.001, clipped.height > 0.001 else { return nil }
+            return .redaction(clipped)
+        }
+        guard !masks.isEmpty else { return 0 }
+        appendBatch(masks, style: .default(for: .redaction))
+        return masks.count
+    }
+
+    private func removeExistingCropIfNeeded(for annotation: SmartAnnotation) {
+        guard case .crop = annotation else { return }
+        guard let existing = annotations.lastIndex(where: {
+            if case .crop = $0 { return true }
+            return false
+        }) else { return }
+        annotations.remove(at: existing)
+        if annotationStyles.indices.contains(existing) {
+            annotationStyles.remove(at: existing)
+        }
+        if let selected = selectedIndex {
+            if selected == existing {
+                selectedIndex = nil
+            } else if selected > existing {
+                selectedIndex = selected - 1
+            }
+        }
     }
 
     func undo() {
@@ -6724,9 +7646,16 @@ final class SmartAnnotationModel: ObservableObject {
         annotations = document.annotations
         annotationStyles = document.styles
         stylesByTool = document.stylesByTool
+        for (tool, style) in stylesByTool {
+            Self.rememberedLineWidths[tool] = style.lineWidth
+        }
         nextCounter = document.nextCounter
         selectedIndex = nil
         currentStyle = stylesByTool[tool] ?? .default(for: tool)
+    }
+
+    static func resetRememberedLineWidthsForTesting() {
+        rememberedLineWidths.removeAll()
     }
 
     private func updateHistoryAvailability() {
@@ -6766,9 +7695,16 @@ nonisolated struct SmartAnnotationActionAvailability: Equatable {
 @MainActor
 final class SmartAnnotationWindow: NSWindow {
     var keyEventHandler: ((NSEvent) -> Bool)?
+    var shouldBypassImageKeyEquivalents: (() -> Bool)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if keyEventHandler?(event) == true { return true }
+        // Text editing owns the key equivalent. Do not let the SwiftUI
+        // action buttons' shortcuts (Copy & Close, Done, Cancel) fire while a
+        // field editor is first responder; the text view handles its own
+        // editing commands after this returns false.
+        if firstResponder is NSTextView { return false }
+        if shouldBypassImageKeyEquivalents?() == true { return false }
         return super.performKeyEquivalent(with: event)
     }
 
@@ -6797,6 +7733,25 @@ final class SmartAnnotationWindowController: NSObject, NSWindowDelegate {
     private let model: SmartAnnotationModel
     private var window: SmartAnnotationWindow?
     private var didNotifyClose = false
+    nonisolated private struct ExportSnapshot: @unchecked Sendable {
+        let image: CGImage
+        let annotations: [SmartAnnotation]
+        let styles: [SmartAnnotationStyle]
+    }
+
+    nonisolated private final class RenderedImageBox: @unchecked Sendable {
+        let image: CGImage?
+        init(_ image: CGImage?) { self.image = image }
+    }
+    /// Optional asynchronous delivery hook for the Done action. When set,
+    /// `complete()` waits for the host to report success before closing and
+    /// keeps the editor open (with edits intact) on failure. `nil` preserves
+    /// the historical synchronous `onComplete` + close behavior.
+    var onSaveRequest: ((CGImage, @escaping (Bool) -> Void) -> Void)?
+    /// True while `onSaveRequest` is delivering the rendered image. Exposed so
+    /// hosts/tests can observe busy state; reset on failure or window close.
+    private(set) var isCompleting = false
+    private var saveGeneration = 0
 
     init(
         image: CGImage,
@@ -6851,6 +7806,10 @@ final class SmartAnnotationWindowController: NSObject, NSWindowDelegate {
         window.keyEventHandler = { [weak self] event in
             self?.handleKeyEvent(event) ?? false
         }
+        window.shouldBypassImageKeyEquivalents = { [weak self] in
+            guard let self else { return false }
+            return self.model.isEditingText
+        }
         let editor = SmartAnnotationEditor(
             image: image,
             language: language,
@@ -6858,9 +7817,9 @@ final class SmartAnnotationWindowController: NSObject, NSWindowDelegate {
             embedded: targetRect != nil,
             onCancel: { [weak self] in self?.close() },
             onComplete: { [weak self] in self?.complete() },
-            onDoubleClickCanvas: onQuickCopy.map { handler in
-                { [weak self] in self?.copyToClipboardAndClose(with: handler) }
-            },
+            onDoubleClickCanvas: (onQuickCopy != nil || onCopyAndClose != nil)
+                ? { [weak self] in self?.copyAndCloseTapped() }
+                : nil,
             onCopyAndClose: onCopyAndClose.map { _ in
                 { [weak self] in self?.copyAndCloseTapped() }
             },
@@ -6894,9 +7853,17 @@ final class SmartAnnotationWindowController: NSObject, NSWindowDelegate {
         } else {
             window.center()
         }
-        NSRunningApplication.current.activate(options: [.activateAllWindows])
-        window.makeKeyAndOrderFront(nil)
         self.window = window
+        if SmartCaptureToast.isTestHost {
+            // Keep the real NSWindow + hosting content available to event and
+            // layout tests, but never activate or order a window onto the
+            // user's desktop during a test run.
+            window.contentView?.layoutSubtreeIfNeeded()
+        } else {
+            NSRunningApplication.current.activate(options: [.activateAllWindows])
+            window.makeKeyAndOrderFront(nil)
+            window.contentView?.layoutSubtreeIfNeeded()
+        }
         if targetRect == nil {
             // SwiftUI installs its own content minimum during the first layout.
             // Apply the editor's floor after that pass so the fixed bottom
@@ -6908,6 +7875,8 @@ final class SmartAnnotationWindowController: NSObject, NSWindowDelegate {
     }
 
     func close() {
+        saveGeneration &+= 1
+        isCompleting = false
         window?.close()
         window = nil
     }
@@ -6917,7 +7886,8 @@ final class SmartAnnotationWindowController: NSObject, NSWindowDelegate {
     /// never diverge from a button.
     private func handleKeyEvent(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        guard !(window?.firstResponder is NSTextView) else { return false }
+        guard !model.isEditingText,
+              !(window?.firstResponder is NSTextView) else { return false }
 
         if event.keyCode == 6,
            modifiers == [.command] || modifiers == [.command, .shift] { // Z
@@ -6933,10 +7903,7 @@ final class SmartAnnotationWindowController: NSObject, NSWindowDelegate {
             return true
         }
         if modifiers.isEmpty,
-           let characters = event.charactersIgnoringModifiers?.lowercased(),
-           characters.count == 1,
-           let character = characters.first,
-           let tool = SmartAnnotationToolShortcuts.tool(for: character) {
+           let tool = SmartAnnotationToolShortcuts.tool(for: event) {
             model.selectTool(tool)
             return true
         }
@@ -6944,52 +7911,167 @@ final class SmartAnnotationWindowController: NSObject, NSWindowDelegate {
     }
 
     private func complete() {
+        guard !isCompleting else { return }
+        guard !model.blocksExportForPendingPrivacy else {
+            presentPendingPrivacyBlocked()
+            return
+        }
+        model.commitPendingText()
         Self.logger.info("Rendering annotations")
-        guard let rendered = SmartAnnotationRenderer.render(
+        let snapshot = ExportSnapshot(
             image: image,
             annotations: model.annotations,
             styles: model.styledAnnotations.map(\.style)
-        ) else { return }
-        onComplete(rendered)
-        close()
+        )
+        let privacyRevision = model.privacyRevision
+        let pixels = snapshot.image.width * snapshot.image.height
+        if pixels > 1_000_000 {
+            isCompleting = true
+            let generation = saveGeneration
+            let task = Task.detached(priority: .userInitiated) {
+                await CaptureImageWorkGate.shared.withPermit {
+                    RenderedImageBox(Self.renderSnapshot(snapshot))
+                }
+            }
+            Task { @MainActor [weak self] in
+                let rendered = await task.value.image
+                guard let self,
+                      self.saveGeneration == generation,
+                      self.window != nil else { return }
+                guard self.model.privacyRevision == privacyRevision,
+                      !self.model.blocksExportForPendingPrivacy else {
+                    self.isCompleting = false
+                    return
+                }
+                guard let rendered else {
+                    self.isCompleting = false
+                    return
+                }
+                self.deliverComplete(rendered)
+            }
+            return
+        }
+        guard let rendered = Self.renderSnapshot(snapshot) else { return }
+        deliverComplete(rendered)
     }
 
-    /// 双击画布确认：渲染标注结果交给宿主复制到剪贴板，然后关闭编辑器。
-    private func copyToClipboardAndClose(with handler: (CGImage) -> Void) {
-        Self.logger.info("Annotation quick copy requested via double click")
-        guard let rendered = SmartAnnotationRenderer.render(
-            image: image,
-            annotations: model.annotations,
-            styles: model.styledAnnotations.map(\.style)
-        ) else { return }
-        handler(rendered)
-        close()
+    nonisolated private static func renderSnapshot(_ snapshot: ExportSnapshot) -> CGImage? {
+        autoreleasepool {
+            SmartAnnotationRenderer.render(
+                image: snapshot.image,
+                annotations: snapshot.annotations,
+                styles: snapshot.styles
+            )
+        }
+    }
+
+    private func deliverComplete(_ rendered: CGImage) {
+        guard let onSaveRequest else {
+            onComplete(rendered)
+            close()
+            return
+        }
+        isCompleting = true
+        let generation = saveGeneration
+        onSaveRequest(rendered) { [weak self] success in
+            let finish: @MainActor () -> Void = { [weak self] in
+                guard let self, self.saveGeneration == generation else { return }
+                self.saveGeneration &+= 1
+                self.isCompleting = false
+                guard self.window != nil else { return }
+                if success {
+                    self.close()
+                }
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { finish() }
+            } else {
+                Task { @MainActor in finish() }
+            }
+        }
     }
 
     /// Toolbar Copy & Close: render, copy, and close only when the host reports
     /// a successful clipboard write. On failure the editor stays open with all
     /// annotations intact and the user sees an explicit message.
     private func copyAndCloseTapped() {
-        guard let rendered = SmartAnnotationRenderer.render(
+        guard !isCompleting else { return }
+        guard !model.blocksExportForPendingPrivacy else {
+            presentPendingPrivacyBlocked()
+            return
+        }
+        model.commitPendingText()
+        let snapshot = ExportSnapshot(
             image: image,
             annotations: model.annotations,
             styles: model.styledAnnotations.map(\.style)
-        ) else {
+        )
+        let privacyRevision = model.privacyRevision
+        let pixels = snapshot.image.width * snapshot.image.height
+        if pixels > 1_000_000 {
+            isCompleting = true
+            let generation = saveGeneration
+            let task = Task.detached(priority: .userInitiated) {
+                await CaptureImageWorkGate.shared.withPermit {
+                    RenderedImageBox(Self.renderSnapshot(snapshot))
+                }
+            }
+            Task { @MainActor [weak self] in
+                let rendered = await task.value.image
+                guard let self,
+                      self.saveGeneration == generation,
+                      self.window != nil else { return }
+                guard self.model.privacyRevision == privacyRevision,
+                      !self.model.blocksExportForPendingPrivacy else {
+                    self.isCompleting = false
+                    return
+                }
+                guard let rendered else {
+                    self.isCompleting = false
+                    self.presentClipboardFailure()
+                    return
+                }
+                self.deliverCopyAndClose(rendered)
+            }
+            return
+        }
+        guard let rendered = Self.renderSnapshot(snapshot) else {
             presentClipboardFailure()
             return
         }
+        deliverCopyAndClose(rendered)
+    }
+
+    private func deliverCopyAndClose(_ rendered: CGImage) {
         guard let onCopyAndClose else {
             if let onQuickCopy {
                 onQuickCopy(rendered)
                 close()
+            } else {
+                isCompleting = false
             }
             return
         }
-        guard onCopyAndClose(rendered) else {
+        let succeeded = onCopyAndClose(rendered)
+        isCompleting = false
+        guard succeeded else {
             presentClipboardFailure()
             return
         }
         close()
+    }
+
+    private func presentPendingPrivacyBlocked() {
+        guard !SmartCaptureToast.isTestHost else { return }
+        let alert = NSAlert()
+        alert.messageText = AppText.value("scAnnotationPrivacyPendingHint", language: language)
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: AppText.value("scOK", language: language))
+        if let window {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
+        }
     }
 
     private func presentClipboardFailure() {
@@ -7012,6 +8094,25 @@ final class SmartAnnotationWindowController: NSObject, NSWindowDelegate {
         return window == nil
     }
 
+    func testDoubleClickCanvas() -> Bool {
+        copyAndCloseTapped()
+        return window == nil
+    }
+
+    func testBeginTextEntry(
+        _ text: String,
+        tool: SmartAnnotationTool = .text
+    ) {
+        model.selectTool(tool)
+        model.beginTextEntry(tool: tool, at: CGPoint(x: 0.2, y: 0.2))
+        model.updatePendingText(text)
+    }
+
+    func testComplete() -> Bool {
+        complete()
+        return window == nil
+    }
+
     func testAppendRectangle(
         _ rect: CGRect = CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.2)
     ) {
@@ -7019,6 +8120,7 @@ final class SmartAnnotationWindowController: NSObject, NSWindowDelegate {
     }
 
     var testAnnotationCount: Int { model.annotations.count }
+    var testModel: SmartAnnotationModel { model }
     var testCurrentTool: SmartAnnotationTool { model.tool }
     var testAnnotationBounds: [CGRect] { model.annotations.map(\.normalizedBounds) }
     var testCurrentStyle: SmartAnnotationStyle { model.currentStyle }
@@ -7029,6 +8131,8 @@ final class SmartAnnotationWindowController: NSObject, NSWindowDelegate {
     func testInstallTextEditorFirstResponder() -> NSTextView? {
         guard let window, let content = window.contentView else { return nil }
         let textView = NSTextView(frame: CGRect(x: 0, y: 0, width: 120, height: 30))
+        textView.isEditable = true
+        textView.isSelectable = true
         content.addSubview(textView)
         window.makeFirstResponder(textView)
         return textView
@@ -7037,6 +8141,8 @@ final class SmartAnnotationWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         Self.logger.info("Annotation window will close")
+        saveGeneration &+= 1
+        isCompleting = false
         window?.contentView = nil
         window = nil
         guard !didNotifyClose else { return }
@@ -7091,11 +8197,96 @@ private final class SmartAnnotationPendingClickEffect {
     }
 }
 
+enum SmartAnnotationOutputExit: CaseIterable {
+    case save
+    case share
+    case copy
+    case copyAndClose
+    case complete
+}
+
+enum SmartAnnotationToolbarDensity: Equatable {
+    case regular
+    case compact
+}
+
+struct SmartAnnotationDoubleClickCandidate: Equatable {
+    let time: Date
+    let location: CGPoint
+    let wasBlank: Bool
+}
+
+enum SmartAnnotationDoubleClickPolicy {
+    static func candidate(
+        at location: CGPoint,
+        normalizedPoint: CGPoint,
+        annotations: [SmartAnnotation],
+        styles: [SmartAnnotationStyle],
+        imageSize: CGSize,
+        now: Date = .now
+    ) -> SmartAnnotationDoubleClickCandidate {
+        let hit = annotations.indices.reversed().contains { index in
+            let style = styles.indices.contains(index)
+                ? styles[index]
+                : SmartAnnotationStyle.default(for: annotations[index].tool)
+            return SmartAnnotationGeometry.hitTest(
+                annotations[index],
+                at: normalizedPoint,
+                style: style,
+                imageSize: imageSize
+            )
+        }
+        return SmartAnnotationDoubleClickCandidate(
+            time: now,
+            location: location,
+            wasBlank: !hit
+        )
+    }
+
+    static func shouldConfirm(
+        previous: SmartAnnotationDoubleClickCandidate?,
+        at location: CGPoint,
+        isBlank: Bool,
+        now: Date = .now,
+        interval: TimeInterval = NSEvent.doubleClickInterval
+    ) -> Bool {
+        guard isBlank, let previous, previous.wasBlank else { return false }
+        let elapsed = now.timeIntervalSince(previous.time)
+        return elapsed >= 0
+            && elapsed <= interval
+            && hypot(location.x - previous.location.x, location.y - previous.location.y) <= 12
+    }
+
+    static func retainedCandidate(
+        _ candidate: SmartAnnotationDoubleClickCandidate?,
+        from oldTool: SmartAnnotationTool,
+        to newTool: SmartAnnotationTool
+    ) -> SmartAnnotationDoubleClickCandidate? {
+        oldTool == newTool ? candidate : nil
+    }
+}
+
 struct SmartAnnotationEditor: View {
-    static let embeddedToolbarHeight: CGFloat = 48
+    static let embeddedToolbarHeight: CGFloat = 76
     static let embeddedToolbarGap: CGFloat = 8
     static let embeddedToolbarExtent: CGFloat = embeddedToolbarHeight + embeddedToolbarGap
-    static let embeddedToolbarMinimumWidth: CGFloat = 760
+    static let embeddedToolbarMinimumWidth: CGFloat = 320
+    static let embeddedToolbarCompactBreakpoint: CGFloat = 560
+
+    static func toolbarDensity(forAvailableWidth width: CGFloat) -> SmartAnnotationToolbarDensity {
+        width < embeddedToolbarCompactBreakpoint ? .compact : .regular
+    }
+
+    @discardableResult
+    @MainActor
+    static func prepareForOutputExit(
+        _ exit: SmartAnnotationOutputExit,
+        model: SmartAnnotationModel
+    ) -> Bool {
+        _ = exit
+        guard !model.blocksExportForPendingPrivacy else { return false }
+        return model.commitPendingText()
+    }
 
     let image: CGImage
     let language: AppLanguage
@@ -7123,31 +8314,25 @@ struct SmartAnnotationEditor: View {
     @State private var dragStart: CGPoint?
     @State private var dragCurrent: CGPoint?
     @State private var dragPoints: [CGPoint] = []
-    @State private var showingTextEntry = false
-    @State private var pendingText = ""
-    @State private var textPoint = CGPoint.zero
-    @State private var pendingTextTool: SmartAnnotationTool = .text
-    @State private var pendingWatermarkBounds: CGRect?
-    /// Multiplier relative to the style's current text size. The bottom-right
-    /// handle changes this while typing; commit stores the resulting style with
-    /// the annotation so preview, export and Undo agree.
-    @State private var textEntryScale: CGFloat = 1
     @State private var textEntryDragStartScale: CGFloat?
     @State private var textEntryDragStartSize: CGSize?
     @State private var editingIndex: Int?
     @State private var editingStart: CGPoint?
     @State private var editingOriginal: SmartAnnotation?
     @State private var editingOriginalBounds: CGRect?
+    @State private var editingOriginalStyle: SmartAnnotationStyle?
     @State private var editingHandle: SmartAnnotationResizeHandle?
+    @State private var pendingDoubleClickConfirmation = false
+    @State private var clickWasBlank = true
     /// 上一次"点击式"手势（无拖动）；用于把两次点击判成双击确认。
     @State private var lastClick: AnnotationClickRecord?
     @FocusState private var inlineTextFocused: Bool
 
     /// 一次点击式手势的记录；`effect` 是被推迟提交的单击副作用，双击确认时取消。
     private struct AnnotationClickRecord {
-        let time: Date
-        let location: CGPoint
+        let candidate: SmartAnnotationDoubleClickCandidate
         let effect: SmartAnnotationPendingClickEffect?
+        let annotationCountBefore: Int
     }
 
     init(
@@ -7210,11 +8395,32 @@ struct SmartAnnotationEditor: View {
                 standaloneEditorBody
             }
         }
+        .onChange(of: model.tool) { oldTool, newTool in
+            if let record = lastClick {
+                if let retained = SmartAnnotationDoubleClickPolicy.retainedCandidate(
+                    record.candidate,
+                    from: oldTool,
+                    to: newTool
+                ) {
+                    lastClick = AnnotationClickRecord(
+                        candidate: retained,
+                        effect: record.effect,
+                        annotationCountBefore: record.annotationCountBefore
+                    )
+                } else {
+                    commitPendingClick()
+                }
+            }
+            model.cancelPrivacyPreview()
+        }
+        .onDisappear {
+            model.cancelPrivacyPreview()
+        }
     }
 
     private var standaloneEditorBody: some View {
         VStack(spacing: 0) {
-            annotationToolbar(showsActions: false, showsStyle: false)
+            annotationToolbar(showsActions: false, showsStyle: false, density: .regular)
                 .padding(.horizontal, 12)
                 .padding(.top, 10)
             Divider()
@@ -7257,7 +8463,8 @@ struct SmartAnnotationEditor: View {
         let toolbarMinimumWidth = embeddedCanvasSize.map {
             max($0.width, Self.embeddedToolbarMinimumWidth)
         } ?? Self.embeddedToolbarMinimumWidth
-        let toolbar = annotationToolbar(showsActions: true)
+        let density = Self.toolbarDensity(forAvailableWidth: toolbarMinimumWidth)
+        let toolbar = annotationToolbar(showsActions: true, density: density)
             .padding(4)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .padding(6)
@@ -7288,7 +8495,19 @@ struct SmartAnnotationEditor: View {
     }
 
     @ViewBuilder
-    private func annotationToolbar(showsActions: Bool, showsStyle: Bool = true) -> some View {
+    private func annotationToolbar(
+        showsActions: Bool,
+        showsStyle: Bool = true,
+        density: SmartAnnotationToolbarDensity = .regular
+    ) -> some View {
+        if density == .compact, embedded {
+            compactAnnotationToolbar(showsActions: showsActions)
+        } else {
+            regularAnnotationToolbar(showsActions: showsActions, showsStyle: showsStyle)
+        }
+    }
+
+    private func regularAnnotationToolbar(showsActions: Bool, showsStyle: Bool) -> some View {
         HStack(spacing: 6) {
             annotationToolPalette
             Button(AppText.value("scUndo", language: language), action: model.undo)
@@ -7296,10 +8515,10 @@ struct SmartAnnotationEditor: View {
                 // While the inline text field owns the keyboard, Cmd+Z must
                 // stay with the field editor. The shortcut is withheld instead
                 // of letting the toolbar undo the whole picture.
-                .keyboardShortcut(Self.undoShortcut(isEditingText: inlineTextFocused))
+                .keyboardShortcut(Self.undoShortcut(isEditingText: isTextInputActive))
             Button(AppText.value("scRedo", language: language), action: model.redo)
                 .disabled(!model.canRedo)
-                .keyboardShortcut(Self.redoShortcut(isEditingText: inlineTextFocused))
+                .keyboardShortcut(Self.redoShortcut(isEditingText: isTextInputActive))
             if !model.annotations.isEmpty {
                 Button(AppText.value("scClearAnnotations", language: language)) {
                     model.removeAll()
@@ -7315,13 +8534,191 @@ struct SmartAnnotationEditor: View {
         }
     }
 
+    /// Narrow cards and small pins cannot fit the full palette and property
+    /// sliders on one line. Keep every tool reachable in a horizontally
+    /// scrolling strip, fold the active tool's properties into one menu, and
+    /// keep the terminal actions visible as compact icon buttons.
+    private func compactAnnotationToolbar(showsActions: Bool) -> some View {
+        HStack(spacing: 4) {
+            HStack(spacing: 2) {
+                annotationToolPalette
+                Button(action: model.undo) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.canUndo)
+                .help(AppText.value("scUndo", language: language))
+                .accessibilityLabel(AppText.value("scUndo", language: language))
+                Button(action: model.redo) {
+                    Image(systemName: "arrow.uturn.forward")
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.canRedo)
+                .help(AppText.value("scRedo", language: language))
+                .accessibilityLabel(AppText.value("scRedo", language: language))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            compactStyleMenu
+
+            if showsActions {
+                Button {
+                    cancelPendingClick()
+                    model.cancelPendingText()
+                    model.cancelPrivacyPreview()
+                    onCancel()
+                } label: {
+                    Image(systemName: "xmark")
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help(AppText.value("scCancel", language: language))
+                .accessibilityLabel(AppText.value("scCancel", language: language))
+
+                if let onCopyAndClose {
+                    Button {
+                        guard !model.blocksExportForPendingPrivacy else { return }
+                        commitPendingClick()
+                        _ = SmartAnnotationEditor.prepareForOutputExit(.copyAndClose, model: model)
+                        onCopyAndClose()
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help(AppText.value("scCopyAndClose", language: language))
+                    .accessibilityLabel(AppText.value("scCopyAndClose", language: language))
+                    .disabled(model.blocksExportForPendingPrivacy)
+                }
+
+                Button {
+                    guard !model.blocksExportForPendingPrivacy else { return }
+                    commitPendingClick()
+                    _ = SmartAnnotationEditor.prepareForOutputExit(.complete, model: model)
+                    onComplete()
+                } label: {
+                    Image(systemName: "checkmark")
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.white)
+                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .help(AppText.value("scDone", language: language))
+                .accessibilityLabel(AppText.value("scDone", language: language))
+                .disabled(model.blocksExportForPendingPrivacy)
+            }
+        }
+    }
+
+    private var compactStyleMenu: some View {
+        let properties = SmartAnnotationToolProperties.properties(for: model.tool)
+        return Menu {
+            if properties.color {
+                Menu(AppText.value("scAnnotationColor", language: language)) {
+                    ForEach(Array(SmartAnnotationColor.presets.enumerated()), id: \.offset) { index, color in
+                        Button {
+                            model.setColor(color)
+                            model.endStyleEditing()
+                        } label: {
+                            HStack {
+                                Circle()
+                                    .fill(color.swiftUIColor)
+                                    .frame(width: 12, height: 12)
+                                Text("\(index + 1)")
+                                if model.currentStyle.color == color {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                        .accessibilityLabel(AppText.value("scAnnotationColor", language: language))
+                    }
+                }
+            }
+            if properties.lineWidth {
+                Menu(AppText.value(properties.lineWidthTitleKey, language: language)) {
+                    Button("+") {
+                        model.adjustLineWidth(by: 1)
+                        model.endStyleEditing()
+                    }
+                    Button("-") {
+                        model.adjustLineWidth(by: -1)
+                        model.endStyleEditing()
+                    }
+                }
+            }
+            if properties.opacity {
+                Menu(AppText.value("scAnnotationOpacity", language: language)) {
+                    Button("+") {
+                        model.adjustOpacity(by: 0.05)
+                        model.endStyleEditing()
+                    }
+                    Button("-") {
+                        model.adjustOpacity(by: -0.05)
+                        model.endStyleEditing()
+                    }
+                }
+            }
+            if properties.fill {
+                Button {
+                    model.setFillEnabled(!model.currentStyle.fillEnabled)
+                    model.endStyleEditing()
+                } label: {
+                    HStack {
+                        Text(AppText.value("scAnnotationFill", language: language))
+                        if model.currentStyle.fillEnabled {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+            if properties.lineStyle {
+                Menu(AppText.value("scAnnotationLineStyle", language: language)) {
+                    ForEach(SmartAnnotationLineStyle.allCases) { lineStyle in
+                        Button {
+                            model.setLineStyle(lineStyle)
+                            model.endStyleEditing()
+                        } label: {
+                            HStack {
+                                Text(lineStyle.title(language: language))
+                                if model.currentStyle.lineStyle == lineStyle {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if properties.clearAll || !model.annotations.isEmpty {
+                Button(role: .destructive) {
+                    model.removeAll()
+                } label: {
+                    Label(
+                        AppText.value("scClearAnnotations", language: language),
+                        systemImage: "trash"
+                    )
+                }
+            }
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+                .frame(width: 24, height: 24)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(AppText.value("scAnnotationTool", language: language))
+        .accessibilityLabel(AppText.value("scAnnotationTool", language: language))
+    }
+
     /// Standalone full editor: actions live on their own bottom rail, matching
     /// Snapzy's AnnotateBottomBarView. Share is always available; Pin/Delete are
     /// host capabilities, so they appear only when the surface owns a target.
     private var annotationActionBar: some View {
         HStack(spacing: 10) {
             Button {
+                guard !model.blocksExportForPendingPrivacy else { return }
                 commitPendingClick()
+                _ = SmartAnnotationEditor.prepareForOutputExit(.share, model: model)
                 guard let rendered = renderedImage() else { return }
                 SmartCaptureSharing.share(image: rendered, language: language)
             } label: {
@@ -7331,10 +8728,13 @@ struct SmartAnnotationEditor: View {
                 )
             }
             .help(AppText.value("scShare", language: language))
+            .disabled(model.blocksExportForPendingPrivacy)
 
             if let onPin {
                 Button {
+                    guard !model.blocksExportForPendingPrivacy else { return }
                     commitPendingClick()
+                    model.commitPendingText()
                     guard let rendered = renderedImage() else { return }
                     onPin(rendered)
                 } label: {
@@ -7344,11 +8744,13 @@ struct SmartAnnotationEditor: View {
                     )
                 }
                 .help(AppText.value("scPin", language: language))
+                .disabled(model.blocksExportForPendingPrivacy)
             }
 
             if let onDelete {
                 Button(role: .destructive) {
                     commitPendingClick()
+                    model.cancelPendingText()
                     onDelete()
                 } label: {
                     Label(
@@ -7363,24 +8765,32 @@ struct SmartAnnotationEditor: View {
 
             Button(AppText.value("scCancel", language: language)) {
                 cancelPendingClick()
+                model.cancelPendingText()
+                model.cancelPrivacyPreview()
                 onCancel()
             }
-            .keyboardShortcut(.cancelAction)
+            .keyboardShortcut(Self.cancelShortcut(isEditingText: isTextInputActive))
 
             if let onCopyAndClose {
                 Button(AppText.value("scCopyAndClose", language: language)) {
+                    guard !model.blocksExportForPendingPrivacy else { return }
                     commitPendingClick()
+                    _ = SmartAnnotationEditor.prepareForOutputExit(.copyAndClose, model: model)
                     onCopyAndClose()
                 }
-                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .keyboardShortcut(Self.copyAndCloseShortcut(isEditingText: isTextInputActive || model.blocksExportForPendingPrivacy))
+                .disabled(model.blocksExportForPendingPrivacy)
             }
 
             Button(AppText.value("scDone", language: language)) {
+                guard !model.blocksExportForPendingPrivacy else { return }
                 commitPendingClick()
+                _ = SmartAnnotationEditor.prepareForOutputExit(.complete, model: model)
                 onComplete()
             }
-            .keyboardShortcut(.defaultAction)
+            .keyboardShortcut(Self.doneShortcut(isEditingText: isTextInputActive || model.blocksExportForPendingPrivacy))
             .buttonStyle(.borderedProminent)
+            .disabled(model.blocksExportForPendingPrivacy)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -7391,42 +8801,59 @@ struct SmartAnnotationEditor: View {
     private var annotationActionButtons: some View {
         Button(AppText.value("scCancel", language: language)) {
             cancelPendingClick()
+            model.cancelPendingText()
+            model.cancelPrivacyPreview()
             onCancel()
         }
-        .keyboardShortcut(.cancelAction)
+        .keyboardShortcut(Self.cancelShortcut(isEditingText: isTextInputActive))
         if let onCopyAndClose {
             Button(AppText.value("scCopyAndClose", language: language)) {
+                guard !model.blocksExportForPendingPrivacy else { return }
                 commitPendingClick()
+                _ = SmartAnnotationEditor.prepareForOutputExit(.copyAndClose, model: model)
                 onCopyAndClose()
             }
-            .keyboardShortcut("c", modifiers: [.command, .shift])
+            .keyboardShortcut(Self.copyAndCloseShortcut(isEditingText: isTextInputActive || model.blocksExportForPendingPrivacy))
+            .disabled(model.blocksExportForPendingPrivacy)
         }
         Button(AppText.value("scDone", language: language)) {
+            guard !model.blocksExportForPendingPrivacy else { return }
             commitPendingClick()
+            _ = SmartAnnotationEditor.prepareForOutputExit(.complete, model: model)
             onComplete()
         }
-        .keyboardShortcut(.defaultAction)
+        .keyboardShortcut(Self.doneShortcut(isEditingText: isTextInputActive || model.blocksExportForPendingPrivacy))
         .buttonStyle(.borderedProminent)
+        .disabled(model.blocksExportForPendingPrivacy)
     }
 
     private func renderedImage() -> CGImage? {
-        SmartAnnotationRenderer.render(
+        guard !model.blocksExportForPendingPrivacy else { return nil }
+        model.commitPendingText()
+        return SmartAnnotationRenderer.render(
             image: image,
             annotations: model.annotations,
             styles: model.styledAnnotations.map(\.style)
         )
     }
 
+    @ViewBuilder
     private var annotationStyleControls: some View {
+        let properties = SmartAnnotationToolProperties.properties(for: model.tool)
         HStack(spacing: 8) {
-            annotationColorControls
+            if properties.color {
+                annotationColorControls
+            }
 
-            Divider()
-                .frame(height: 22)
+            if properties.color && (properties.lineWidth || properties.opacity || properties.fill || properties.lineStyle) {
+                Divider()
+                    .frame(height: 22)
+            }
 
-            if model.tool != .highlighter {
+            if properties.lineWidth {
+                let widthTitle = AppText.value(properties.lineWidthTitleKey, language: language)
                 HStack(spacing: 4) {
-                    Text(AppText.value("scAnnotationLineWidth", language: language))
+                    Text(widthTitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Image(systemName: "line.3.horizontal")
@@ -7444,47 +8871,49 @@ struct SmartAnnotationEditor: View {
                         .font(.caption.monospacedDigit())
                         .frame(width: 24, alignment: .trailing)
                 }
-                .help(AppText.value("scAnnotationLineWidth", language: language))
+                .help(widthTitle)
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel(AppText.value("scAnnotationLineWidth", language: language))
+                .accessibilityLabel(widthTitle)
                 .accessibilityIdentifier("annotation-line-width-row")
                 .accessibilityValue(Text(Self.lineWidthDisplayText(for: model.currentStyle.lineWidth)))
             }
 
-            HStack(spacing: 4) {
-                Text(AppText.value("scAnnotationOpacity", language: language))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Image(systemName: "circle.lefthalf.filled")
-                    .foregroundStyle(.secondary)
-                Slider(
-                    value: opacityBinding,
-                    in: 0.05...1,
-                    step: 0.05,
-                    onEditingChanged: { editing in
-                        if !editing { model.endStyleEditing() }
-                    }
-                )
-                    .frame(width: 78)
-                Text(Self.opacityDisplayText(for: model.currentStyle.opacity))
-                    .font(.caption.monospacedDigit())
-                    .frame(width: 38, alignment: .trailing)
-            }
-            .help(AppText.value("scAnnotationOpacity", language: language))
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(AppText.value("scAnnotationOpacity", language: language))
-            .accessibilityValue(Text(Self.opacityDisplayText(for: model.currentStyle.opacity)))
-
-            if model.tool != .highlighter {
-                if model.tool != .filledRectangle {
-                    Toggle(
-                        AppText.value("scAnnotationFill", language: language),
-                        isOn: fillBinding
+            if properties.opacity {
+                HStack(spacing: 4) {
+                    Text(AppText.value("scAnnotationOpacity", language: language))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "circle.lefthalf.filled")
+                        .foregroundStyle(.secondary)
+                    Slider(
+                        value: opacityBinding,
+                        in: 0.05...1,
+                        step: 0.05,
+                        onEditingChanged: { editing in
+                            if !editing { model.endStyleEditing() }
+                        }
                     )
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
+                        .frame(width: 78)
+                    Text(Self.opacityDisplayText(for: model.currentStyle.opacity))
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 38, alignment: .trailing)
                 }
+                .help(AppText.value("scAnnotationOpacity", language: language))
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(AppText.value("scAnnotationOpacity", language: language))
+                .accessibilityValue(Text(Self.opacityDisplayText(for: model.currentStyle.opacity)))
+            }
 
+            if properties.fill {
+                Toggle(
+                    AppText.value("scAnnotationFill", language: language),
+                    isOn: fillBinding
+                )
+                .toggleStyle(.checkbox)
+                .font(.caption)
+            }
+
+            if properties.lineStyle {
                 Menu {
                     ForEach(SmartAnnotationLineStyle.allCases) { lineStyle in
                         Button {
@@ -7510,7 +8939,7 @@ struct SmartAnnotationEditor: View {
                 .help(AppText.value("scAnnotationLineStyle", language: language))
             }
         }
-        .help(AppText.value(model.tool == .highlighter ? "scAnnotationOpacity" : "scAnnotationWheelHint", language: language))
+        .help(AppText.value(properties.opacity ? "scAnnotationWheelHint" : "scAnnotationTool", language: language))
     }
 
     private var annotationColorControls: some View {
@@ -7599,6 +9028,22 @@ struct SmartAnnotationEditor: View {
         isEditingText ? nil : KeyboardShortcut("z", modifiers: [.command, .shift])
     }
 
+    nonisolated static func copyAndCloseShortcut(isEditingText: Bool) -> KeyboardShortcut? {
+        isEditingText ? nil : KeyboardShortcut("c", modifiers: [.command, .shift])
+    }
+
+    nonisolated static func doneShortcut(isEditingText: Bool) -> KeyboardShortcut? {
+        isEditingText ? nil : .defaultAction
+    }
+
+    nonisolated static func cancelShortcut(isEditingText: Bool) -> KeyboardShortcut? {
+        isEditingText ? nil : .cancelAction
+    }
+
+    private var isTextInputActive: Bool {
+        model.isEditingText || inlineTextFocused
+    }
+
     nonisolated static func lineWidthDisplayText(for width: CGFloat) -> String {
         "\(Int(width.rounded()))"
     }
@@ -7653,16 +9098,12 @@ struct SmartAnnotationEditor: View {
         imageWidth: CGFloat? = nil,
         displayWidth: CGFloat? = nil
     ) -> CGFloat {
-        let sizeScale = max(0.75, min(1.5, style.lineWidth / 3))
-        let base: CGFloat = tool == .watermark ? 24 : 18
-        let widthDivisor: CGFloat = tool == .watermark ? 32 : 35
-        let renderFontSize = max(base, (imageWidth ?? 0) / widthDivisor)
-            * sizeScale
-            * style.textScale
-        guard let imageWidth, imageWidth > 0, let displayWidth else {
-            return renderFontSize
-        }
-        return renderFontSize * displayWidth / imageWidth
+        SmartAnnotationRenderer.previewFontSize(
+            style: style,
+            tool: tool,
+            imageWidth: imageWidth ?? 0,
+            displayWidth: displayWidth ?? 0
+        )
     }
 
     /// Top-leading in both spaces: the click point is where the first glyph
@@ -7727,48 +9168,100 @@ struct SmartAnnotationEditor: View {
                 drawDraft(context: &context, in: fitted)
             }
             .overlay {
-                AnnotationScrollWheelMonitor { delta, modifiers in
-                    if modifiers.contains(.option) {
-                        model.adjustOpacity(by: delta > 0 ? 0.05 : -0.05)
-                    } else if model.tool != .highlighter {
-                        model.adjustLineWidth(by: delta > 0 ? 1 : -1)
+                AnnotationScrollWheelMonitor(
+                    onScroll: { delta, modifiers, isEnded in
+                        if delta != 0 {
+                            if modifiers.contains(.option) {
+                                model.adjustOpacity(by: delta > 0 ? 0.05 : -0.05)
+                            } else {
+                                model.adjustLineWidth(by: delta > 0 ? 1 : -1)
+                            }
+                        }
+                        if isEnded {
+                            model.endStyleEditing()
+                        }
+                    },
+                    onWindowChange: { window in
+                        model.registerTextEditorWindow(window)
                     }
-                }
+                )
                 .allowsHitTesting(false)
             }
             .overlay(alignment: .topLeading) {
                 inlineTextEditorCapsule(in: fitted)
             }
+            .overlay(alignment: .topLeading) {
+                privacyPreviewOverlay(in: fitted)
+            }
+            .overlay(alignment: .topLeading) {
+                cropSizeBadge(in: fitted)
+            }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { value in
-                    guard !showingTextEntry else { return }
+                    guard !model.isEditingText else { return }
                     guard fitted.contains(value.location) || editingIndex != nil else { return }
                     let location = clamped(value.location, to: fitted)
                     if dragStart == nil {
                         dragStart = location
                         dragPoints = [location]
-                        if isConfirmingDoubleClick(at: location) {
+                        clickWasBlank = true
+                        pendingDoubleClickConfirmation = false
+                        let normalizedPoint = normalized(location, in: fitted)
+                        let imageSize = CGSize(width: image.width, height: image.height)
+                        if let previous = lastClick,
+                           previous.effect != nil,
+                           previous.candidate.wasBlank,
+                           SmartAnnotationDoubleClickPolicy.shouldConfirm(
+                               previous: previous.candidate,
+                               at: location,
+                               isBlank: true
+                           ),
+                           hitAnnotationIndex(
+                               at: normalizedPoint,
+                               imageSize: imageSize,
+                               maxIndex: previous.annotationCountBefore
+                           ) == nil {
+                            pendingDoubleClickConfirmation = true
                             dragCurrent = location
                             return
                         }
-                        let normalizedPoint = normalized(location, in: fitted)
-                        if let index = model.selectAnnotation(at: normalizedPoint, tolerance: 0.022),
+                        if let index = hitAnnotationIndex(at: normalizedPoint, imageSize: imageSize),
                            model.annotations.indices.contains(index) {
+                            clickWasBlank = false
+                            commitPendingClick()
+                            model.selectAnnotation(index)
                             let original = model.annotations[index]
+                            let originalStyle = model.style(at: index)
+                            let originalBounds = SmartAnnotationGeometry.normalizedBounds(
+                                for: original,
+                                style: originalStyle,
+                                imageSize: imageSize
+                            )
                             editingIndex = index
                             editingStart = normalizedPoint
                             editingOriginal = original
-                            editingOriginalBounds = original.normalizedBounds
+                            editingOriginalBounds = originalBounds
+                            editingOriginalStyle = originalStyle
                             editingHandle = resizeHandle(
                                 at: location,
-                                bounds: original.normalizedBounds,
+                                bounds: originalBounds,
                                 in: fitted
                             )
                             model.beginEditing(at: index)
                             dragCurrent = location
                             return
                         }
+                        if SmartAnnotationDoubleClickPolicy.shouldConfirm(
+                            previous: lastClick?.candidate,
+                            at: location,
+                            isBlank: true
+                        ) {
+                            pendingDoubleClickConfirmation = true
+                            dragCurrent = location
+                            return
+                        }
+                        commitPendingClick()
                         model.selectAnnotation(nil)
                     }
                     dragCurrent = location
@@ -7779,16 +9272,15 @@ struct SmartAnnotationEditor: View {
                     }
                 }
                 .onEnded { value in
-                    if showingTextEntry {
+                    if model.isEditingText {
                         // Clicking elsewhere while the inline text field is up
                         // commits the text, matching iShot's text tool.
                         commitInlineText()
                         return
                     }
                     let location = clamped(value.location, to: fitted)
-                    // 双击确认只认落在空白处的第二击；点到已有标注按普通
-                    // 选中/编辑处理，避免"选中后再点一下"误触关闭。
-                    if editingIndex == nil, isConfirmingDoubleClick(at: location) {
+                    if pendingDoubleClickConfirmation {
+                        pendingDoubleClickConfirmation = false
                         confirmDoubleClick()
                         return
                     }
@@ -7796,13 +9288,32 @@ struct SmartAnnotationEditor: View {
                     if editingIndex != nil {
                         finishAnnotationEdit(at: normalized(location, in: fitted))
                         lastClick = wasClick
-                            ? AnnotationClickRecord(time: .now, location: location, effect: nil)
+                            ? AnnotationClickRecord(
+                                candidate: SmartAnnotationDoubleClickCandidate(
+                                    time: .now,
+                                    location: location,
+                                    wasBlank: false
+                                ),
+                                effect: nil,
+                                annotationCountBefore: model.annotations.count
+                            )
                             : nil
                     } else {
+                        let countBefore = model.annotations.count
                         let effect = finishDrag(location, fitted: fitted, isClick: wasClick)
-                        lastClick = wasClick
-                            ? AnnotationClickRecord(time: .now, location: location, effect: effect)
-                            : nil
+                        if wasClick, !model.isEditingText, model.tool != .smartRedaction {
+                            lastClick = AnnotationClickRecord(
+                                candidate: SmartAnnotationDoubleClickCandidate(
+                                    time: .now,
+                                    location: location,
+                                    wasBlank: clickWasBlank
+                                ),
+                                effect: effect,
+                                annotationCountBefore: countBefore
+                            )
+                        } else {
+                            lastClick = nil
+                        }
                     }
                 })
         }
@@ -7869,6 +9380,25 @@ struct SmartAnnotationEditor: View {
         }
     }
 
+    private func hitAnnotationIndex(
+        at normalizedPoint: CGPoint,
+        imageSize: CGSize,
+        maxIndex: Int? = nil
+    ) -> Int? {
+        let upperBound = min(maxIndex ?? model.annotations.count, model.annotations.count)
+        guard upperBound > 0 else { return nil }
+        return model.annotations.indices.prefix(upperBound).reversed().first { index in
+            let style = model.style(at: index)
+            return SmartAnnotationGeometry.hitTest(
+                model.annotations[index],
+                at: normalizedPoint,
+                tolerance: 0.022,
+                style: style,
+                imageSize: imageSize
+            )
+        }
+    }
+
     private func handlePoint(_ handle: SmartAnnotationResizeHandle, in rect: CGRect) -> CGPoint {
         switch handle {
         case .topLeft: return CGPoint(x: rect.minX, y: rect.minY)
@@ -7906,9 +9436,18 @@ struct SmartAnnotationEditor: View {
             let proposed = editingOriginalBounds.offsetBy(dx: delta.x, dy: delta.y)
             targetBounds = constrainedBounds(proposed)
         }
+        let originalStyle = editingOriginalStyle ?? model.style(at: editingIndex)
+        let updated = SmartAnnotationGeometry.resized(
+            editingOriginal,
+            style: originalStyle,
+            imageSize: CGSize(width: image.width, height: image.height),
+            from: editingOriginalBounds,
+            to: targetBounds
+        )
         model.updateAnnotation(
             at: editingIndex,
-            to: editingOriginal.resized(from: editingOriginalBounds, to: targetBounds)
+            to: updated.annotation,
+            style: updated.style
         )
     }
 
@@ -7919,6 +9458,7 @@ struct SmartAnnotationEditor: View {
         editingStart = nil
         editingOriginal = nil
         editingOriginalBounds = nil
+        editingOriginalStyle = nil
         editingHandle = nil
         resetDrag()
     }
@@ -8021,6 +9561,17 @@ struct SmartAnnotationEditor: View {
             if rect.width > 3, rect.height > 3 {
                 return commit { model.append(.crop(normalized(rect, in: fitted))) }
             }
+        case .redaction:
+            if rect.width > 3, rect.height > 3 {
+                return commit { model.append(.redaction(normalized(rect, in: fitted))) }
+            }
+        case .smartRedaction:
+            let selection = isClick
+                ? CGRect(x: 0, y: 0, width: 1, height: 1)
+                : normalized(rect, in: fitted)
+            if isClick || (rect.width > 3 && rect.height > 3) {
+                startSmartRedactionDetection(in: selection)
+            }
         case .highlighter:
             if rect.width > 3, rect.height > 3 {
                 return commit { model.append(.highlighter(normalized(start, in: fitted), normalized(end, in: fitted))) }
@@ -8060,18 +9611,14 @@ struct SmartAnnotationEditor: View {
             // Text needs to become editable immediately. Delaying this click
             // for the canvas double-click-to-copy gesture leaves the user
             // typing before a field exists, so every character is lost.
-            textPoint = normalized(end, in: fitted)
-            pendingTextTool = .text
-            pendingWatermarkBounds = nil
-            showingTextEntry = true
+            model.beginTextEntry(tool: .text, at: normalized(end, in: fitted))
         case .watermark:
             let clickPoint = normalized(end, in: fitted)
-            textPoint = clickPoint
-            pendingTextTool = .watermark
-            pendingWatermarkBounds = Self.defaultWatermarkBounds(
-                centeredAt: clickPoint
+            model.beginTextEntry(
+                tool: .watermark,
+                at: clickPoint,
+                watermarkBounds: Self.defaultWatermarkBounds(centeredAt: clickPoint)
             )
-            showingTextEntry = true
         }
         return nil
     }
@@ -8082,13 +9629,6 @@ struct SmartAnnotationEditor: View {
     private func isClickGesture(start: CGPoint?, end: CGPoint) -> Bool {
         guard let start else { return false }
         return hypot(end.x - start.x, end.y - start.y) < 6
-    }
-
-    /// 两次点击间隔与距离都在系统双击范围内，且上一次也是点击式手势。
-    private func isConfirmingDoubleClick(at location: CGPoint) -> Bool {
-        guard onDoubleClickCanvas != nil, let last = lastClick else { return false }
-        return Date().timeIntervalSince(last.time) <= NSEvent.doubleClickInterval
-            && hypot(location.x - last.location.x, location.y - last.location.y) <= 12
     }
 
     /// 双击确认：撤销第一次点击的待提交副作用，丢弃进行中的编辑，
@@ -8116,6 +9656,7 @@ struct SmartAnnotationEditor: View {
         editingStart = nil
         editingOriginal = nil
         editingOriginalBounds = nil
+        editingOriginalStyle = nil
         editingHandle = nil
     }
 
@@ -8130,24 +9671,29 @@ struct SmartAnnotationEditor: View {
     /// background plate. The watermark tool gets a dark capsule with white ink
     /// (its committed annotation is white, semi-transparent text). Forcing the
     /// matching colour scheme keeps the field legible in either appearance.
+    private var pendingTextBinding: Binding<String> {
+        Binding(
+            get: { model.textEntry?.text ?? "" },
+            set: { model.updatePendingText($0) }
+        )
+    }
+
     @ViewBuilder
     private func inlineTextEditorCapsule(in fitted: CGRect) -> some View {
-        if showingTextEntry {
-            let isWatermark = Self.textEntryUsesDarkCapsule(for: pendingTextTool)
-            let watermarkBounds = pendingTextTool == .watermark
-                ? pendingWatermarkBounds
-                : nil
+        if let entry = model.textEntry {
+            let isWatermark = Self.textEntryUsesDarkCapsule(for: entry.tool)
+            let watermarkBounds = entry.watermarkBounds
             let anchor = watermarkBounds.map {
                 denormalized(CGPoint(x: $0.midX, y: $0.midY), in: fitted)
-            } ?? denormalized(textPoint, in: fitted)
+            } ?? denormalized(entry.point, in: fitted)
             let entryStyle = Self.inlineTextEntryStyle(
                 from: model.currentStyle,
-                scale: textEntryScale
+                scale: entry.scale
             )
             let fieldSize = Self.inlineTextFieldSize(
-                for: pendingText,
+                for: entry.text,
                 style: entryStyle,
-                tool: pendingTextTool,
+                tool: entry.tool,
                 imageWidth: CGFloat(image.width),
                 displayWidth: fitted.width
             )
@@ -8161,7 +9707,7 @@ struct SmartAnnotationEditor: View {
                 )
             let fontSize = Self.inlineTextFontSize(
                 for: entryStyle,
-                tool: pendingTextTool,
+                tool: entry.tool,
                 imageWidth: CGFloat(image.width),
                 displayWidth: fitted.width
             )
@@ -8179,7 +9725,7 @@ struct SmartAnnotationEditor: View {
                 }
                 TextField(
                     "",
-                    text: $pendingText,
+                    text: pendingTextBinding,
                     prompt: Text(placeholder).foregroundColor(fieldInk.opacity(0.55))
                 )
                     .textFieldStyle(.plain)
@@ -8223,18 +9769,20 @@ struct SmartAnnotationEditor: View {
                     .onSubmit(commitInlineText)
                     .onExitCommand { cancelInlineText() }
                     .onAppear {
-                        pendingText = ""
-                        textEntryScale = 1
                         textEntryDragStartScale = nil
                         textEntryDragStartSize = nil
                         DispatchQueue.main.async {
-                            guard showingTextEntry else { return }
+                            guard model.isEditingText else { return }
                             inlineTextFocused = true
                         }
                     }
 
-                if !pendingText.isEmpty {
-                    inlineTextResizeHandle(fieldFrame: fieldFrame, fieldSize: fieldSize)
+                if !entry.text.isEmpty {
+                    inlineTextResizeHandle(
+                        fieldFrame: fieldFrame,
+                        fieldSize: fieldSize,
+                        scale: entry.scale
+                    )
                 }
             }
         }
@@ -8257,7 +9805,8 @@ struct SmartAnnotationEditor: View {
 
     private func inlineTextResizeHandle(
         fieldFrame: CGRect,
-        fieldSize: CGSize
+        fieldSize: CGSize,
+        scale: CGFloat
     ) -> some View {
         let side: CGFloat = 11
         return RoundedRectangle(cornerRadius: 3, style: .continuous)
@@ -8281,16 +9830,17 @@ struct SmartAnnotationEditor: View {
                 DragGesture(minimumDistance: 1)
                     .onChanged { value in
                         if textEntryDragStartScale == nil {
-                            textEntryDragStartScale = textEntryScale
+                            textEntryDragStartScale = model.textEntry?.scale ?? scale
                             textEntryDragStartSize = fieldSize
                         }
                         guard let startScale = textEntryDragStartScale,
                               let startSize = textEntryDragStartSize else { return }
-                        textEntryScale = Self.inlineTextScale(
+                        let nextScale = Self.inlineTextScale(
                             startingScale: startScale,
                             fieldSize: startSize,
                             translation: value.translation
                         )
+                        model.setPendingTextScale(nextScale)
                     }
                     .onEnded { _ in
                         textEntryDragStartScale = nil
@@ -8309,38 +9859,127 @@ struct SmartAnnotationEditor: View {
     }
 
     private func commitInlineText() {
-        guard showingTextEntry else { return }
-        if !pendingText.isEmpty {
-            let style = Self.inlineTextEntryStyle(
-                from: model.currentStyle,
-                scale: textEntryScale
-            )
-            let annotation: SmartAnnotation = pendingTextTool == .watermark
-                ? .watermark(
-                    pendingText,
-                    pendingWatermarkBounds
-                        ?? Self.defaultWatermarkBounds(centeredAt: textPoint)
-                )
-                : .text(pendingText, textPoint)
-            model.append(annotation, style: style)
-        }
-        pendingText = ""
-        pendingWatermarkBounds = nil
+        guard model.isEditingText else { return }
+        model.commitPendingText()
         inlineTextFocused = false
-        showingTextEntry = false
-        textEntryScale = 1
         textEntryDragStartScale = nil
         textEntryDragStartSize = nil
     }
 
     private func cancelInlineText() {
-        pendingText = ""
-        pendingWatermarkBounds = nil
+        model.cancelPendingText()
         inlineTextFocused = false
-        showingTextEntry = false
-        textEntryScale = 1
         textEntryDragStartScale = nil
         textEntryDragStartSize = nil
+    }
+
+    private func startSmartRedactionDetection(in selection: CGRect) {
+        let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let normalizedSelection = selection.standardized.intersection(unit)
+        guard normalizedSelection.width > 0.001, normalizedSelection.height > 0.001 else { return }
+        let generation = model.beginPrivacyDetection()
+        guard let cropped = SmartAnnotationRenderer.croppedImage(
+            image,
+            normalizedRect: normalizedSelection
+        ) else {
+            model.failPrivacyDetection(generation: generation)
+            return
+        }
+        Task { @MainActor in
+            do {
+                let detected = try await SmartPrivacyDetector.detect(in: cropped)
+                guard model.tool == .smartRedaction else { return }
+                let mapped = detected.compactMap { candidate -> SmartPrivacyCandidate? in
+                    let rect = candidate.normalizedRect.standardized
+                    let full = CGRect(
+                        x: normalizedSelection.minX + rect.minX * normalizedSelection.width,
+                        y: normalizedSelection.minY + rect.minY * normalizedSelection.height,
+                        width: rect.width * normalizedSelection.width,
+                        height: rect.height * normalizedSelection.height
+                    ).standardized.intersection(unit)
+                    guard full.width > 0.001, full.height > 0.001 else { return nil }
+                    return SmartPrivacyCandidate(
+                        kind: candidate.kind,
+                        normalizedRect: full,
+                        label: candidate.label
+                    )
+                }
+                model.finishPrivacyDetection(generation: generation, candidates: mapped)
+            } catch {
+                model.failPrivacyDetection(generation: generation)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func privacyPreviewOverlay(in fitted: CGRect) -> some View {
+        let preview = model.privacyPreview
+        if preview.isDetecting || !preview.candidates.isEmpty || preview.errorKey != nil {
+            ZStack(alignment: .topLeading) {
+                ForEach(Array(preview.candidates.enumerated()), id: \.offset) { _, candidate in
+                    let frame = denormalized(candidate.normalizedRect, in: fitted)
+                    Rectangle()
+                        .fill(Color.orange.opacity(0.16))
+                        .overlay {
+                            Rectangle()
+                                .stroke(
+                                    Color.orange,
+                                    style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])
+                                )
+                        }
+                        .frame(width: frame.width, height: frame.height)
+                        .offset(x: frame.minX, y: frame.minY)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    if preview.isDetecting {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(AppText.value("scAnnotationPrivacyDetecting", language: language))
+                                .font(.caption)
+                        }
+                    } else if let errorKey = preview.errorKey {
+                        HStack(spacing: 8) {
+                            Text(AppText.value(errorKey, language: language))
+                                .font(.caption)
+                            Button(AppText.value("scCancel", language: language)) {
+                                model.cancelPrivacyPreview()
+                            }
+                            .controlSize(.small)
+                        }
+                    } else if !preview.candidates.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Text(AppText.value(
+                                    "scAnnotationPrivacyFound",
+                                    language: language,
+                                    preview.candidates.count
+                                ))
+                                .font(.caption)
+                                Button(AppText.value("scAnnotationPrivacyApply", language: language)) {
+                                    model.applyPrivacyPreview()
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.borderedProminent)
+                                Button(AppText.value("scCancel", language: language)) {
+                                    model.cancelPrivacyPreview()
+                                }
+                                .controlSize(.small)
+                            }
+                            Text(AppText.value("scAnnotationPrivacyPendingHint", language: language))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(8)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .offset(x: fitted.minX + 8, y: fitted.minY + 8)
+            }
+        }
     }
 
     private func normalized(_ point: CGPoint, in rect: CGRect) -> CGPoint {
@@ -8361,14 +10000,83 @@ struct SmartAnnotationEditor: View {
                 in: rect
             )
         }
+        if let crop = model.effectiveCrop {
+            drawCropOverlay(crop, in: rect, context: &context)
+        }
         if let selectedIndex = model.selectedIndex,
            model.annotations.indices.contains(selectedIndex) {
+            let selected = model.annotations[selectedIndex]
+            let style = model.style(at: selectedIndex)
+            let imageSize = CGSize(width: image.width, height: image.height)
             drawSelectionOverlay(
-                for: model.annotations[selectedIndex].normalizedBounds,
+                for: SmartAnnotationGeometry.normalizedBounds(
+                    for: selected,
+                    style: style,
+                    imageSize: imageSize
+                ),
                 in: rect,
                 context: &context
             )
         }
+    }
+
+    private func drawCropOverlay(
+        _ crop: CGRect,
+        in rect: CGRect,
+        context: inout GraphicsContext
+    ) {
+        let target = denormalized(crop, in: rect)
+        var mask = Path()
+        mask.addRect(rect)
+        mask.addRect(target)
+        context.fill(mask, with: .color(.black.opacity(0.42)), style: FillStyle(eoFill: true))
+        context.stroke(
+            Path(target),
+            with: .color(.white),
+            style: StrokeStyle(lineWidth: 1.5, dash: [6, 3])
+        )
+    }
+
+    @ViewBuilder
+    private func cropSizeBadge(in fitted: CGRect) -> some View {
+        if let crop = activeCropRect(in: fitted) {
+            let pixelSize = SmartAnnotationRenderer.croppedPixelSize(
+                imageWidth: image.width,
+                imageHeight: image.height,
+                normalizedRect: crop
+            )
+            let frame = denormalized(crop, in: fitted)
+            Text("\(Int(pixelSize.width)) × \(Int(pixelSize.height)) px")
+                .font(.caption.monospacedDigit())
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .offset(
+                    x: min(max(fitted.minX + 4, frame.minX), max(fitted.minX + 4, fitted.maxX - 110)),
+                    y: frame.minY > fitted.minY + 30 ? frame.minY - 28 : frame.minY + 4
+                )
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func activeCropRect(in fitted: CGRect) -> CGRect? {
+        if model.tool == .crop,
+           editingIndex == nil,
+           let start = dragStart,
+           let end = dragCurrent,
+           hypot(end.x - start.x, end.y - start.y) > 3 {
+            let rect = CGRect(
+                x: min(start.x, end.x),
+                y: min(start.y, end.y),
+                width: abs(end.x - start.x),
+                height: abs(end.y - start.y)
+            )
+            let normalizedRect = normalized(rect, in: fitted).standardized
+            let clipped = normalizedRect.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+            if clipped.width > 0, clipped.height > 0 { return clipped }
+        }
+        return model.effectiveCrop
     }
 
     private func drawSelectionOverlay(
@@ -8403,7 +10111,7 @@ struct SmartAnnotationEditor: View {
         let lineWidth = previewLineWidth(for: style, in: rect)
         let annotationColor = style.color.swiftUIColor
         switch model.tool {
-        case .rectangle, .filledRectangle, .ellipse, .blur, .crop:
+        case .rectangle, .filledRectangle, .ellipse:
             let value = CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y))
             if model.tool == .ellipse {
                 if style.fillEnabled {
@@ -8430,12 +10138,41 @@ struct SmartAnnotationEditor: View {
                     style: strokeStyle(for: style, lineWidth: lineWidth)
                 )
             }
+        case .crop:
+            let value = CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y))
+            var mask = Path()
+            mask.addRect(rect)
+            mask.addRect(value)
+            context.fill(mask, with: .color(.black.opacity(0.35)), style: FillStyle(eoFill: true))
+            context.stroke(
+                Path(value),
+                with: .color(.white),
+                style: StrokeStyle(lineWidth: 1.5, dash: [6, 3])
+            )
+        case .blur:
+            let value = CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y))
+            drawBlurPreview(in: value, style: style, canvas: rect, context: &context)
+        case .redaction:
+            let value = CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y))
+            context.fill(Path(value), with: .color(.black))
+        case .smartRedaction:
+            let value = CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y))
+            context.fill(Path(value), with: .color(.black.opacity(0.10)))
+            context.stroke(
+                Path(value),
+                with: .color(.accentColor),
+                style: StrokeStyle(lineWidth: 1.5, dash: [5, 3])
+            )
         case .spotlight:
             let value = CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y))
             var mask = Path()
             mask.addRect(rect)
             mask.addRect(value)
-            context.fill(mask, with: .color(.black.opacity(0.35 * style.opacity)), style: FillStyle(eoFill: true))
+            context.fill(
+                mask,
+                with: .color(.black.opacity(SmartAnnotationRenderer.spotlightDimAlpha * style.opacity)),
+                style: FillStyle(eoFill: true)
+            )
             context.stroke(
                 Path(value),
                 with: .color(annotationColor.opacity(style.opacity)),
@@ -8447,6 +10184,7 @@ struct SmartAnnotationEditor: View {
                 to: end,
                 style: model.currentStyle,
                 lineWidth: lineWidth,
+                canvasWidth: rect.width,
                 context: &context
             )
         case .highlighter:
@@ -8471,7 +10209,13 @@ struct SmartAnnotationEditor: View {
                 context: &context
             )
         case .counter:
-            drawCounter(model.nextCounter, at: end, style: model.currentStyle, context: &context)
+            drawCounter(
+                model.nextCounter,
+                at: end,
+                style: model.currentStyle,
+                canvasWidth: rect.width,
+                context: &context
+            )
         case .text, .watermark:
             break
         case .eraser:
@@ -8532,6 +10276,7 @@ struct SmartAnnotationEditor: View {
                 to: denormalized(end, in: rect),
                 style: style,
                 lineWidth: lineWidth,
+                canvasWidth: rect.width,
                 context: &context
             )
         case .line(let start, let end):
@@ -8544,20 +10289,34 @@ struct SmartAnnotationEditor: View {
                 context: &context
             )
         case .blur(let value):
-            let denormalized = denormalized(value, in: rect)
-            context.fill(Path(denormalized), with: .color(.gray.opacity(0.35 * style.opacity)))
+            drawBlurPreview(
+                in: denormalized(value, in: rect),
+                style: style,
+                canvas: rect,
+                context: &context
+            )
         case .spotlight(let value):
             var mask = Path()
             mask.addRect(rect)
             mask.addRect(denormalized(value, in: rect))
-            context.fill(mask, with: .color(.black.opacity(0.35 * style.opacity)), style: FillStyle(eoFill: true))
+            context.fill(
+                mask,
+                with: .color(.black.opacity(SmartAnnotationRenderer.spotlightDimAlpha * style.opacity)),
+                style: FillStyle(eoFill: true)
+            )
             context.stroke(
                 Path(denormalized(value, in: rect)),
                 with: .color(style.color.swiftUIColor.opacity(style.opacity)),
                 style: strokeStyle(for: style, lineWidth: lineWidth)
             )
         case .counter(let value, let point):
-            drawCounter(value, at: denormalized(point, in: rect), style: style, context: &context)
+            drawCounter(
+                value,
+                at: denormalized(point, in: rect),
+                style: style,
+                canvasWidth: rect.width,
+                context: &context
+            )
         case .highlighter:
             var highlightContext = context
             highlightContext.blendMode = .multiply
@@ -8590,6 +10349,8 @@ struct SmartAnnotationEditor: View {
             )
         case .crop:
             break
+        case .redaction(let value):
+            context.fill(Path(denormalized(value, in: rect)), with: .color(.black))
         }
     }
 
@@ -8638,13 +10399,49 @@ struct SmartAnnotationEditor: View {
         var local = context
         local.clip(to: Path(bounds))
         local.translateBy(x: bounds.midX, y: bounds.midY)
-        local.rotate(by: .degrees(-24))
+        local.rotate(by: .degrees(SmartAnnotationRenderer.watermarkRotationDegrees))
+        let shadowRadius = SmartAnnotationRenderer.previewWatermarkShadowRadius(
+            style: style,
+            imageWidth: CGFloat(image.width),
+            displayWidth: canvasWidth
+        )
+        var shadowLayer = local
+        shadowLayer.addFilter(.blur(radius: shadowRadius))
+        shadowLayer.draw(
+            Text(text).font(.system(size: fontSize, weight: .medium))
+                .kerning(fontSize * SmartAnnotationRenderer.watermarkTrackingFactor)
+                .foregroundColor(Color.black.opacity(min(
+                    style.opacity * SmartAnnotationRenderer.watermarkShadowOpacityFactor,
+                    SmartAnnotationRenderer.watermarkShadowMaxOpacity
+                ))),
+            at: .zero,
+            anchor: .center
+        )
         local.draw(
             Text(text).font(.system(size: fontSize, weight: .medium))
+                .kerning(fontSize * SmartAnnotationRenderer.watermarkTrackingFactor)
                 .foregroundColor(style.color.swiftUIColor.opacity(style.opacity)),
             at: .zero,
             anchor: .center
         )
+    }
+
+    private func drawBlurPreview(
+        in target: CGRect,
+        style: SmartAnnotationStyle,
+        canvas: CGRect,
+        context: inout GraphicsContext
+    ) {
+        let radius = SmartAnnotationRenderer.previewBlurRadius(
+            style: style,
+            imageWidth: CGFloat(image.width),
+            displayWidth: canvas.width
+        )
+        var layer = context
+        layer.clip(to: Path(target))
+        layer.addFilter(.blur(radius: max(0.5, radius)))
+        layer.opacity = style.opacity
+        layer.draw(Image(decorative: image, scale: 1), in: canvas)
     }
 
     private func denormalized(_ point: CGPoint, in rect: CGRect) -> CGPoint {
@@ -8683,11 +10480,33 @@ struct SmartAnnotationEditor: View {
         )
     }
 
-    private func drawCounter(_ value: Int, at point: CGPoint, style: SmartAnnotationStyle, context: inout GraphicsContext) {
-        let radius: CGFloat = 14 * max(0.75, style.lineWidth / 3)
+    private func drawCounter(
+        _ value: Int,
+        at point: CGPoint,
+        style: SmartAnnotationStyle,
+        canvasWidth: CGFloat,
+        context: inout GraphicsContext
+    ) {
+        let radius = SmartAnnotationRenderer.previewCounterRadius(
+            style: style,
+            imageWidth: CGFloat(image.width),
+            displayWidth: canvasWidth
+        )
         let circle = CGRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2)
         context.fill(Path(ellipseIn: circle), with: .color(style.color.swiftUIColor.opacity(style.opacity)))
-        context.draw(Text(String(value)).font(.system(size: 13 * max(0.75, style.lineWidth / 3), weight: .bold)).foregroundColor(.white.opacity(style.opacity)), at: point, anchor: .center)
+        let fontSize = SmartAnnotationRenderer.previewFontSize(
+            style: style,
+            tool: .counter,
+            imageWidth: CGFloat(image.width),
+            displayWidth: canvasWidth
+        )
+        context.draw(
+            Text(String(value))
+                .font(.system(size: fontSize, weight: .bold))
+                .foregroundColor(.white.opacity(style.opacity)),
+            at: point,
+            anchor: .center
+        )
     }
 
     private func drawArrow(
@@ -8695,11 +10514,15 @@ struct SmartAnnotationEditor: View {
         to end: CGPoint,
         style: SmartAnnotationStyle,
         lineWidth: CGFloat,
+        canvasWidth: CGFloat,
         context: inout GraphicsContext
     ) {
         var path = Path(); path.move(to: start); path.addLine(to: end)
         let angle = atan2(end.y - start.y, end.x - start.x)
-        let head: CGFloat = 14
+        let head = SmartAnnotationRenderer.previewArrowHeadLength(
+            imageWidth: CGFloat(image.width),
+            displayWidth: canvasWidth
+        )
         path.move(to: end); path.addLine(to: CGPoint(x: end.x - head * cos(angle - .pi / 6), y: end.y - head * sin(angle - .pi / 6)))
         path.move(to: end); path.addLine(to: CGPoint(x: end.x - head * cos(angle + .pi / 6), y: end.y - head * sin(angle + .pi / 6)))
         context.stroke(
@@ -8740,25 +10563,30 @@ struct SmartAnnotationEditor: View {
 /// control surface.
 @MainActor
 private struct AnnotationScrollWheelMonitor: NSViewRepresentable {
-    let onScroll: (CGFloat, NSEvent.ModifierFlags) -> Void
+    let onScroll: (CGFloat, NSEvent.ModifierFlags, Bool) -> Void
+    let onWindowChange: (NSWindow?) -> Void
 
     func makeNSView(context: Context) -> MonitorView {
         let view = MonitorView()
         view.onScroll = onScroll
+        view.onWindowChange = onWindowChange
         return view
     }
 
     func updateNSView(_ nsView: MonitorView, context: Context) {
         nsView.onScroll = onScroll
+        nsView.onWindowChange = onWindowChange
     }
 
     @MainActor
     final class MonitorView: NSView {
-        var onScroll: ((CGFloat, NSEvent.ModifierFlags) -> Void)?
+        var onScroll: ((CGFloat, NSEvent.ModifierFlags, Bool) -> Void)?
+        var onWindowChange: ((NSWindow?) -> Void)?
         private var localMonitor: Any?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            onWindowChange?(window)
             if window == nil {
                 removeMonitor()
             } else {
@@ -8780,8 +10608,20 @@ private struct AnnotationScrollWheelMonitor: NSViewRepresentable {
                 let point = self.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
                 guard self.bounds.contains(point) else { return event }
                 let delta = event.scrollingDeltaY != 0 ? event.scrollingDeltaY : event.deltaY
-                guard delta != 0 else { return event }
-                self.onScroll?(delta, event.modifierFlags)
+                let phase = event.phase
+                let momentum = event.momentumPhase
+                let ended = phase.isEmpty
+                    || phase.contains(.ended)
+                    || phase.contains(.cancelled)
+                    || momentum.contains(.ended)
+                    || momentum.contains(.cancelled)
+                if delta == 0 {
+                    if ended, !phase.isEmpty || !momentum.isEmpty {
+                        self.onScroll?(0, event.modifierFlags, true)
+                    }
+                    return event
+                }
+                self.onScroll?(delta, event.modifierFlags, ended)
                 return nil
             }
         }
@@ -8797,6 +10637,25 @@ private struct AnnotationScrollWheelMonitor: NSViewRepresentable {
 }
 
 enum SmartAnnotationRenderer {
+    static let spotlightDimAlpha: CGFloat = 0.46
+    static let watermarkRotationDegrees: CGFloat = -24
+    static let watermarkTrackingFactor: CGFloat = 0.04
+    static let watermarkShadowOpacityFactor: CGFloat = 0.35
+    static let watermarkShadowMaxOpacity: CGFloat = 0.12
+    static let watermarkShadowRadiusFactor: CGFloat = 0.04
+    static let arrowHeadMinimum: CGFloat = 14
+    static let arrowHeadWidthDivisor: CGFloat = 45
+    static let counterRadiusMinimum: CGFloat = 14
+    static let counterWidthDivisor: CGFloat = 55
+    static let counterFontMinimum: CGFloat = 12
+    static let counterFontDivisor: CGFloat = 70
+    static let textFontMinimum: CGFloat = 18
+    static let textWidthDivisor: CGFloat = 35
+    static let watermarkFontMinimum: CGFloat = 24
+    static let watermarkWidthDivisor: CGFloat = 32
+    static let blurRadiusMinimum: CGFloat = 2
+    static let blurWidthDivisor: CGFloat = 240
+
     static func render(
         image: CGImage,
         annotations: [SmartAnnotation],
@@ -8819,15 +10678,19 @@ enum SmartAnnotationRenderer {
         let unitRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         let crop = items.reversed().compactMap { item -> CGRect? in
             guard case .crop(let rect) = item.annotation else { return nil }
-            return rect.standardized.intersection(unitRect)
+            return rect.standardized
         }.first
 
         let source: CGImage
         let normalizedCanvas: CGRect
-        if let crop, crop.width > 0, crop.height > 0,
-           let cropped = image.cropping(to: pixelRect(for: crop, width: width, height: height)) {
+        if let crop {
+            let clipped = crop.intersection(unitRect)
+            guard clipped.width > 0, clipped.height > 0,
+                  let cropped = image.cropping(
+                      to: pixelRect(for: clipped, width: width, height: height)
+                  ) else { return nil }
             source = cropped
-            normalizedCanvas = crop
+            normalizedCanvas = clipped
         } else {
             source = image
             normalizedCanvas = unitRect
@@ -8874,14 +10737,43 @@ enum SmartAnnotationRenderer {
         case .text: return .default(for: .text)
         case .watermark: return .default(for: .watermark)
         case .crop: return .default(for: .crop)
+        case .redaction: return .default(for: .redaction)
         }
+    }
+
+    static func croppedPixelSize(
+        imageWidth: Int,
+        imageHeight: Int,
+        normalizedRect: CGRect
+    ) -> CGSize {
+        let value = normalizedRect.standardized.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        let width = CGFloat(imageWidth)
+        let height = CGFloat(imageHeight)
+        let minX = (value.minX * width).rounded()
+        let minY = (value.minY * height).rounded()
+        let maxX = (value.maxX * width).rounded()
+        let maxY = (value.maxY * height).rounded()
+        return CGSize(
+            width: max(1, maxX - minX),
+            height: max(1, maxY - minY)
+        )
+    }
+
+    /// Crops the source image using the same normalized top-left geometry the
+    /// editor displays. CGImage cropping coordinates also use a top-left
+    /// origin, so no vertical inversion is applied here.
+    static func croppedImage(_ image: CGImage, normalizedRect: CGRect) -> CGImage? {
+        let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let value = normalizedRect.standardized.intersection(unit)
+        guard value.width > 0, value.height > 0 else { return nil }
+        return image.cropping(to: pixelRect(for: value, width: image.width, height: image.height))
     }
 
     private static func pixelRect(for normalized: CGRect, width: Int, height: Int) -> CGRect {
         let minX = (normalized.minX * CGFloat(width)).rounded()
-        let minY = ((1 - normalized.maxY) * CGFloat(height)).rounded()
+        let minY = (normalized.minY * CGFloat(height)).rounded()
         let maxX = (normalized.maxX * CGFloat(width)).rounded()
-        let maxY = ((1 - normalized.minY) * CGFloat(height)).rounded()
+        let maxY = (normalized.maxY * CGFloat(height)).rounded()
         return CGRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
     }
 
@@ -8909,6 +10801,88 @@ enum SmartAnnotationRenderer {
 
     static func renderedLineWidth(_ style: SmartAnnotationStyle, outputWidth: CGFloat) -> CGFloat {
         max(1, style.lineWidth * max(1, outputWidth / 350))
+    }
+
+    static func fontSize(
+        style: SmartAnnotationStyle,
+        tool: SmartAnnotationTool,
+        outputWidth: CGFloat
+    ) -> CGFloat {
+        let sizeScale = max(0.75, min(1.5, style.lineWidth / 3))
+        let base: CGFloat
+        switch tool {
+        case .counter:
+            base = max(counterFontMinimum, outputWidth / counterFontDivisor)
+        case .watermark:
+            base = max(watermarkFontMinimum, outputWidth / watermarkWidthDivisor)
+        default:
+            base = max(textFontMinimum, outputWidth / textWidthDivisor)
+        }
+        return base * sizeScale * style.textScale
+    }
+
+    static func previewFontSize(
+        style: SmartAnnotationStyle,
+        tool: SmartAnnotationTool,
+        imageWidth: CGFloat,
+        displayWidth: CGFloat
+    ) -> CGFloat {
+        let rendered = fontSize(style: style, tool: tool, outputWidth: imageWidth)
+        guard imageWidth > 0, displayWidth > 0 else { return rendered }
+        return rendered * displayWidth / imageWidth
+    }
+
+    static func arrowHeadLength(outputWidth: CGFloat) -> CGFloat {
+        max(arrowHeadMinimum, outputWidth / arrowHeadWidthDivisor)
+    }
+
+    static func previewArrowHeadLength(imageWidth: CGFloat, displayWidth: CGFloat) -> CGFloat {
+        let rendered = arrowHeadLength(outputWidth: imageWidth)
+        guard imageWidth > 0, displayWidth > 0 else { return rendered }
+        return rendered * displayWidth / imageWidth
+    }
+
+    static func counterRadius(style: SmartAnnotationStyle, outputWidth: CGFloat) -> CGFloat {
+        max(counterRadiusMinimum, outputWidth / counterWidthDivisor)
+            * max(0.75, style.lineWidth / 3)
+    }
+
+    static func previewCounterRadius(
+        style: SmartAnnotationStyle,
+        imageWidth: CGFloat,
+        displayWidth: CGFloat
+    ) -> CGFloat {
+        let rendered = counterRadius(style: style, outputWidth: imageWidth)
+        guard imageWidth > 0, displayWidth > 0 else { return rendered }
+        return rendered * displayWidth / imageWidth
+    }
+
+    static func blurRadius(style: SmartAnnotationStyle, outputWidth: CGFloat) -> CGFloat {
+        max(blurRadiusMinimum, outputWidth / blurWidthDivisor * style.lineWidth)
+    }
+
+    static func previewBlurRadius(
+        style: SmartAnnotationStyle,
+        imageWidth: CGFloat,
+        displayWidth: CGFloat
+    ) -> CGFloat {
+        let rendered = blurRadius(style: style, outputWidth: imageWidth)
+        guard imageWidth > 0, displayWidth > 0 else { return rendered }
+        return rendered * displayWidth / imageWidth
+    }
+
+    static func previewWatermarkShadowRadius(
+        style: SmartAnnotationStyle,
+        imageWidth: CGFloat,
+        displayWidth: CGFloat
+    ) -> CGFloat {
+        let output = max(
+            1,
+            fontSize(style: style, tool: .watermark, outputWidth: imageWidth)
+                * watermarkShadowRadiusFactor
+        )
+        guard imageWidth > 0, displayWidth > 0 else { return output }
+        return max(0.5, output * displayWidth / imageWidth)
     }
 
     static func previewLineWidth(
@@ -9015,7 +10989,7 @@ enum SmartAnnotationRenderer {
         case .spotlight(let value):
             let target = rect(value, in: bounds, canvas: canvas)
             context.saveGState()
-            context.setFillColor(color(NSColor.black, opacity: style.opacity * 0.46))
+            context.setFillColor(color(NSColor.black, opacity: style.opacity * spotlightDimAlpha))
             context.addRect(bounds)
             context.addRect(target)
             context.drawPath(using: .eoFill)
@@ -9066,6 +11040,12 @@ enum SmartAnnotationRenderer {
             )
         case .crop:
             break
+        case .redaction(let value):
+            let target = rect(value, in: bounds, canvas: canvas)
+            context.saveGState()
+            context.setFillColor(CGColor(gray: 0, alpha: 1))
+            context.fill(target)
+            context.restoreGState()
         }
     }
 
@@ -9094,7 +11074,7 @@ enum SmartAnnotationRenderer {
         lineWidth: CGFloat
     ) {
         let angle = atan2(end.y - start.y, end.x - start.x)
-        let head = max(14, width / 45)
+        let head = arrowHeadLength(outputWidth: width)
         context.saveGState()
         context.setStrokeColor(color(style.color, opacity: style.opacity))
         applyStrokeStyle(context, style: style, lineWidth: lineWidth)
@@ -9115,7 +11095,7 @@ enum SmartAnnotationRenderer {
         width: CGFloat,
         style: SmartAnnotationStyle
     ) {
-        let radius = max(14, width / 55) * max(0.75, style.lineWidth / 3)
+        let radius = counterRadius(style: style, outputWidth: width)
         context.saveGState()
         context.setFillColor(color(style.color, opacity: style.opacity))
         context.fillEllipse(in: CGRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2))
@@ -9135,9 +11115,11 @@ enum SmartAnnotationRenderer {
         let graphics = NSGraphicsContext(cgContext: context, flipped: false)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = graphics
-        let sizeScale = max(0.75, min(1.5, style.lineWidth / 3))
-        let baseFontSize = counter ? max(12, width / 70) : max(18, width / 35)
-        let fontSize = baseFontSize * sizeScale * style.textScale
+        let fontSize = SmartAnnotationRenderer.fontSize(
+            style: style,
+            tool: counter ? .counter : .text,
+            outputWidth: width
+        )
         let attributes: [NSAttributedString.Key: Any] = [
             .font: counter
                 ? NSFont.boldSystemFont(ofSize: fontSize)
@@ -9165,21 +11147,20 @@ enum SmartAnnotationRenderer {
         let graphics = NSGraphicsContext(cgContext: context, flipped: false)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = graphics
-        let sizeScale = max(0.75, min(1.5, style.lineWidth / 3))
-        let fontSize = max(24, width / 32) * sizeScale * style.textScale
+        let fontSize = SmartAnnotationRenderer.fontSize(style: style, tool: .watermark, outputWidth: width)
         let textColor = style.color.nsColor.withAlphaComponent(
             style.color.nsColor.alphaComponent * style.opacity
         )
         let shadow = NSShadow()
-        shadow.shadowBlurRadius = max(1, fontSize * 0.04)
+        shadow.shadowBlurRadius = max(1, fontSize * watermarkShadowRadiusFactor)
         shadow.shadowOffset = .zero
         shadow.shadowColor = NSColor.black.withAlphaComponent(
-            min(style.opacity * 0.35, 0.12)
+            min(style.opacity * watermarkShadowOpacityFactor, watermarkShadowMaxOpacity)
         )
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: fontSize, weight: .medium),
             .foregroundColor: textColor,
-            .kern: fontSize * 0.04,
+            .kern: fontSize * watermarkTrackingFactor,
             .shadow: shadow,
         ]
         let size = (trimmed as NSString).size(withAttributes: attributes)
@@ -9187,7 +11168,7 @@ enum SmartAnnotationRenderer {
         context.saveGState()
         context.clip(to: bounds)
         context.translateBy(x: bounds.midX, y: bounds.midY)
-        context.rotate(by: -24 * CGFloat.pi / 180)
+        context.rotate(by: watermarkRotationDegrees * CGFloat.pi / 180)
         (trimmed as NSString).draw(
             at: CGPoint(x: -size.width / 2, y: -size.height / 2),
             withAttributes: attributes
@@ -9206,7 +11187,7 @@ enum SmartAnnotationRenderer {
         let input = CIImage(cgImage: current)
         guard let filter = CIFilter(name: "CIGaussianBlur") else { return }
         filter.setValue(input, forKey: kCIInputImageKey)
-        let blurRadius = max(2, bounds.width / 240 * style.lineWidth)
+        let blurRadius = SmartAnnotationRenderer.blurRadius(style: style, outputWidth: bounds.width)
         filter.setValue(blurRadius, forKey: kCIInputRadiusKey)
         let ciContext = CIContext(options: [.cacheIntermediates: false])
         let extent = CGRect(x: 0, y: 0, width: current.width, height: current.height)

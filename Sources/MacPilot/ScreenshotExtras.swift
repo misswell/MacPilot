@@ -27,6 +27,7 @@ struct SmartCaptureHistoryItem: Codable, Equatable, Identifiable, Sendable {
     let byteCount: Int64
     let kind: SmartCaptureHistoryKind
     let duration: TimeInterval?
+    let fileIdentity: CaptureHistoryFileIdentity?
 
     init(
         id: UUID = UUID(),
@@ -36,7 +37,8 @@ struct SmartCaptureHistoryItem: Codable, Equatable, Identifiable, Sendable {
         height: Int,
         byteCount: Int64,
         kind: SmartCaptureHistoryKind = .screenshot,
-        duration: TimeInterval? = nil
+        duration: TimeInterval? = nil,
+        fileIdentity: CaptureHistoryFileIdentity? = nil
     ) {
         self.id = id
         self.path = url.path
@@ -46,24 +48,25 @@ struct SmartCaptureHistoryItem: Codable, Equatable, Identifiable, Sendable {
         self.byteCount = byteCount
         self.kind = kind
         self.duration = duration
+        self.fileIdentity = fileIdentity ?? CaptureHistoryFileIdentity(url)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, path, date, width, height, byteCount, kind, duration
+        case id, path, date, width, height, byteCount, kind, duration, fileIdentity
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(
-            id: try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
-            url: URL(fileURLWithPath: try container.decode(String.self, forKey: .path)),
-            date: try container.decodeIfPresent(Date.self, forKey: .date) ?? Date(),
-            width: try container.decodeIfPresent(Int.self, forKey: .width) ?? 0,
-            height: try container.decodeIfPresent(Int.self, forKey: .height) ?? 0,
-            byteCount: try container.decodeIfPresent(Int64.self, forKey: .byteCount) ?? 0,
-            kind: try container.decodeIfPresent(SmartCaptureHistoryKind.self, forKey: .kind) ?? .screenshot,
-            duration: try container.decodeIfPresent(TimeInterval.self, forKey: .duration)
-        )
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        path = try container.decode(String.self, forKey: .path)
+        date = try container.decodeIfPresent(Date.self, forKey: .date) ?? Date()
+        width = try container.decodeIfPresent(Int.self, forKey: .width) ?? 0
+        height = try container.decodeIfPresent(Int.self, forKey: .height) ?? 0
+        byteCount = try container.decodeIfPresent(Int64.self, forKey: .byteCount) ?? 0
+        kind = try container.decodeIfPresent(SmartCaptureHistoryKind.self, forKey: .kind) ?? .screenshot
+        duration = try container.decodeIfPresent(TimeInterval.self, forKey: .duration)
+        // A legacy row must not automatically trust whatever occupies its path now.
+        fileIdentity = try? container.decodeIfPresent(CaptureHistoryFileIdentity.self, forKey: .fileIdentity)
     }
 
     var url: URL { URL(fileURLWithPath: path) }
@@ -74,17 +77,20 @@ enum SmartCaptureHistoryStore {
     private static let maximumItems = 60
 
     static func load(defaults: UserDefaults = .standard) -> [SmartCaptureHistoryItem] {
+        entries(defaults: defaults).filter {
+            let status = CaptureHistoryFileStatus.check($0)
+            return status == .available || status == .unverified
+        }
+    }
+
+    /// Reading history must not erase offline volumes. The settings UI uses the
+    /// full list, and consumers that require a readable file call load instead.
+    static func entries(defaults: UserDefaults = .standard) -> [SmartCaptureHistoryItem] {
         guard let data = defaults.data(forKey: defaultsKey),
               let decoded = try? JSONDecoder().decode([SmartCaptureHistoryItem].self, from: data) else {
             return []
         }
-        let valid = decoded
-            .filter { FileManager.default.fileExists(atPath: $0.path) }
-            .sorted { $0.date > $1.date }
-            .prefix(maximumItems)
-            .map { $0 }
-        if valid.count != decoded.count { save(valid, defaults: defaults) }
-        return valid
+        return Array(decoded.sorted { $0.date > $1.date }.prefix(maximumItems))
     }
 
     static func save(_ items: [SmartCaptureHistoryItem], defaults: UserDefaults = .standard) {
@@ -104,12 +110,13 @@ enum SmartCaptureHistoryStore {
     static let externalChangeNotification = Notification.Name("MacPilot.smartCaptureHistoryDidChangeExternally")
 
     static func contains(path: String, defaults: UserDefaults = .standard) -> Bool {
-        load(defaults: defaults).contains { URL(fileURLWithPath: $0.path).path == URL(fileURLWithPath: path).path }
+        let target = URL(fileURLWithPath: path).standardizedFileURL
+        return entries(defaults: defaults).contains { $0.url.standardizedFileURL == target }
     }
 
     static func remove(path: String, defaults: UserDefaults = .standard) {
         let standardized = URL(fileURLWithPath: path).path
-        let remaining = load(defaults: defaults).filter {
+        let remaining = entries(defaults: defaults).filter {
             URL(fileURLWithPath: $0.path).path != standardized
         }
         save(remaining, defaults: defaults)
@@ -132,7 +139,7 @@ enum SmartCaptureHistoryStore {
     ) -> SmartCaptureHistoryItem {
         let standardizedURL = URL(fileURLWithPath: url.path)
         let previousStandardized = previousPath.map { URL(fileURLWithPath: $0).path }
-        var items = load(defaults: defaults).filter { item in
+        var items = entries(defaults: defaults).filter { item in
             let itemPath = URL(fileURLWithPath: item.path).path
             return itemPath != standardizedURL.path && itemPath != previousStandardized
         }

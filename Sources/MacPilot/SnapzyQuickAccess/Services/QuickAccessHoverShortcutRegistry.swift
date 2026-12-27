@@ -27,6 +27,8 @@ final class QuickAccessHoverShortcutRegistry {
   var onTrigger: ((QuickAccessActionKind) -> Void)?
 
   private let store: QuickAccessActionShortcutStore
+  private let actions: QuickAccessActionConfigurationStore
+  private var refreshQueued = false
   private var hotKeyRefs: [QuickAccessActionKind: EventHotKeyRef] = [:]
   private var eventHandler: EventHandlerRef?
   private var isHoverActive = false
@@ -38,19 +40,17 @@ final class QuickAccessHoverShortcutRegistry {
   /// (`ZSFx`) and the panel-scoped edit hotkey (`QuickAccessManager.editHotKeyID`).
   private static let hotKeySignature = OSType(0x5A51_4853)
 
-  /// Delay before bindings are physically unregistered after hover ends.
-  ///
-  /// Registering/unregistering Carbon hotkeys is a synchronous WindowServer IPC
-  /// on the main thread, and moving the pointer between cards produces an
-  /// exit+enter pair within milliseconds. Coalescing turns each card crossing
-  /// into a no-op instead of a full unregister+register round-trip; the cost is
-  /// that bindings stay live for this tail after the pointer leaves the last
-  /// card (triggers are still gated by `isHoverActive`, so nothing fires).
-  private static let disarmDelay: TimeInterval = 0.25
-
-  init(store: QuickAccessActionShortcutStore = .shared) {
+  init(
+    store: QuickAccessActionShortcutStore = .shared,
+    actions: QuickAccessActionConfigurationStore = .shared
+  ) {
     self.store = store
+    self.actions = actions
     observeStore()
+  }
+
+  var eligibleBindings: [(action: QuickAccessActionKind, shortcut: ShortcutConfig)] {
+    store.activeBindings.filter { actions.isEnabled($0.action) }
   }
 
   deinit {
@@ -91,7 +91,9 @@ final class QuickAccessHoverShortcutRegistry {
       }
     }
     pendingDisarm = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + Self.disarmDelay, execute: work)
+    // Coalesce enter/exit inside the same event. Waiting a quarter second
+    // here would let Carbon swallow the next app's Copy or Save command.
+    DispatchQueue.main.async(execute: work)
   }
 
   /// Re-applies the current bindings without changing hover state. Used when the
@@ -107,7 +109,7 @@ final class QuickAccessHoverShortcutRegistry {
   private func registerAll() {
     installEventHandlerIfNeeded()
 
-    for binding in store.activeBindings {
+    for binding in eligibleBindings {
       guard let id = Self.hotKeyID(for: binding.action) else { continue }
       var ref: EventHotKeyRef?
       let status = RegisterEventHotKey(
@@ -191,7 +193,7 @@ final class QuickAccessHoverShortcutRegistry {
   private func handleTrigger(_ action: QuickAccessActionKind) {
     // A hotkey press can land after the pointer left the card, since Carbon
     // delivery is async relative to the unregister call.
-    guard isHoverActive else { return }
+    guard isHoverActive, eligibleBindings.contains(where: { $0.action == action }) else { return }
     onTrigger?(action)
   }
 
@@ -214,12 +216,19 @@ final class QuickAccessHoverShortcutRegistry {
       .dropFirst()
       .sink { [weak self] _ in self?.scheduleRefresh() }
       .store(in: &storeObservers)
+
+    actions.$enabledActions
+      .dropFirst()
+      .sink { [weak self] _ in self?.scheduleRefresh() }
+      .store(in: &storeObservers)
   }
 
   private func scheduleRefresh() {
-    guard isHoverActive else { return }
+    guard isRegistered, !refreshQueued else { return }
+    refreshQueued = true
     DispatchQueue.main.async { [weak self] in
       MainActor.assumeIsolated {
+        self?.refreshQueued = false
         self?.refreshRegistration()
       }
     }

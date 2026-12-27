@@ -153,10 +153,12 @@ final class AreaSelectionActionBar: NSView {
   /// picked yet: tool buttons then start a session instead of switching tools.
   struct AnnotationBinding {
     weak var model: SmartAnnotationModel?
+    let language: AppLanguage?
     let commit: (AreaSelectionAction) -> Void
 
-    init(model: SmartAnnotationModel, commit: @escaping (AreaSelectionAction) -> Void) {
+    init(model: SmartAnnotationModel, language: AppLanguage? = nil, commit: @escaping (AreaSelectionAction) -> Void) {
       self.model = model
+      self.language = language
       self.commit = commit
     }
   }
@@ -170,6 +172,14 @@ final class AreaSelectionActionBar: NSView {
   var onMoveToolbar: ((CGSize) -> Void)?
 
   private let mode: Mode
+  private let scrolling: Bool
+  private(set) var saveControl: NSButton?
+  private(set) var copyControl: NSButton?
+  private let hostLanguage: AppLanguage
+  private var language: AppLanguage { annotationBinding?.language ?? hostLanguage }
+  private var chipTitleKeys: [ObjectIdentifier: String] = [:]
+  private(set) var opacityControl: NSSlider?
+  private(set) var opacityValueText: NSTextField?
   private let onAction: (AreaSelectionAction) -> Void
   private var annotationBinding: AnnotationBinding?
   private var modelCancellable: AnyCancellable?
@@ -239,10 +249,16 @@ final class AreaSelectionActionBar: NSView {
     static let moreRoundedCorners = 26
     static let moreShadow = 27
     static let moreScrolling = 28
+    static let moreComplete = 29
   }
 
-  init(mode: Mode = .tools, onAction: @escaping (AreaSelectionAction) -> Void) {
+  init(
+    mode: Mode = .tools, language: AppLanguage = .system, scrolling: Bool = false,
+    onAction: @escaping (AreaSelectionAction) -> Void
+  ) {
     self.mode = mode
+    self.scrolling = scrolling
+    self.hostLanguage = language
     self.onAction = onAction
     super.init(frame: .zero)
     wantsLayer = true
@@ -377,6 +393,12 @@ final class AreaSelectionActionBar: NSView {
     // a per-session choice, not a setting that leaks into the next capture.
     let wasAnnotating = isAnnotating
     annotationBinding = binding
+    for chip in chipButtons {
+      guard let key = chipTitleKeys[ObjectIdentifier(chip)] else { continue }
+      let title = AppText.value(key, language: language)
+      chip.toolTip = title
+      chip.setAccessibilityLabel(title)
+    }
     if binding != nil, !wasAnnotating {
       optionsRowCollapsed = false
     }
@@ -414,7 +436,7 @@ final class AreaSelectionActionBar: NSView {
     row.spacing = CaptureChromeStyle.barItemSpacing
     row.detachesHiddenViews = true
 
-    let dragTitle = AppText.value("scToolDragBar", language: .system)
+    let dragTitle = AppText.value("scToolDragBar", language: language)
     let grip = AreaSelectionToolbarDragHandle(frame: .zero)
     grip.image = NSImage(
       systemSymbolName: "line.3.horizontal",
@@ -447,8 +469,8 @@ final class AreaSelectionActionBar: NSView {
       [.rectangle, .filledRectangle, .ellipse],
       [.arrow, .line, .pencil, .highlighter],
       [.text, .watermark, .counter],
-      [.blur, .spotlight],
-      [.eraser],
+      [.blur, .spotlight, .redaction, .smartRedaction],
+      [.crop, .eraser],
     ]
     for (groupIndex, group) in groups.enumerated() {
       if groupIndex > 0 {
@@ -507,13 +529,17 @@ final class AreaSelectionActionBar: NSView {
     let finish = makeActionButton("checkmark", titleKey: "scToolFinish", tag: BarTag.finish)
     finish.isHidden = true
     completeButton = finish
+    let save = makeActionButton("square.and.arrow.down", titleKey: "scToolSave", tag: BarTag.save)
+    let copy = makeActionButton("doc.on.doc", titleKey: "scCopy", tag: BarTag.copy)
+    saveControl = save
+    copyControl = copy
 
     let actions: [NSButton] = [
       makeActionButton("text.viewfinder", titleKey: "scToolOCR", tag: BarTag.ocr),
       makeActionButton("pin", titleKey: "scPin", tag: BarTag.pin),
       makeActionButton("icloud.and.arrow.up", titleKey: "scImageHostingUpload", tag: BarTag.upload),
-      makeActionButton("square.and.arrow.down", titleKey: "scToolSave", tag: BarTag.save),
-      makeActionButton("doc.on.doc", titleKey: "scCopy", tag: BarTag.copy),
+      save,
+      copy,
       makeMoreButton(),
       copyAndClose,
       finish,
@@ -553,6 +579,15 @@ final class AreaSelectionActionBar: NSView {
     for view in primaryActionViews { view.isHidden = false }
     completeButton?.isHidden = !annotating
     copyAndCloseButton?.isHidden = !annotating
+    if scrolling, let saveControl, let copyControl {
+      saveControl.image = Self.chipGlyph(annotating ? "square.and.arrow.down" : "arrow.down.to.line.compact")
+      let saveTitle = AppText.value(annotating ? "scToolSave" : "scStartStitching", language: language)
+      let copyTitle = AppText.value(annotating ? "scCopy" : "scCopyCurrentFrame", language: language)
+      saveControl.toolTip = saveTitle
+      saveControl.setAccessibilityLabel(saveTitle)
+      copyControl.toolTip = copyTitle
+      copyControl.setAccessibilityLabel(copyTitle)
+    }
     invalidateIntrinsicContentSize()
     layoutDidChange?()
   }
@@ -706,7 +741,7 @@ final class AreaSelectionActionBar: NSView {
     button.isBordered = false
     button.imagePosition = .imageOnly
     button.imageScaling = .scaleProportionallyDown
-    let tooltip = AppText.value(tooltipKey, language: .system)
+    let tooltip = AppText.value(tooltipKey, language: language)
     button.toolTip = tooltip
     button.setAccessibilityLabel(tooltip)
     button.wantsLayer = true
@@ -715,6 +750,7 @@ final class AreaSelectionActionBar: NSView {
     button.translatesAutoresizingMaskIntoConstraints = false
     button.widthAnchor.constraint(equalToConstant: CaptureChromeStyle.chipSide).isActive = true
     button.heightAnchor.constraint(equalToConstant: CaptureChromeStyle.chipSide).isActive = true
+    chipTitleKeys[ObjectIdentifier(button)] = tooltipKey
     chipButtons.append(button)
     refreshChips()
   }
@@ -818,12 +854,16 @@ final class AreaSelectionActionBar: NSView {
     // The discarded row owned a chip: drop it from the list so it can be
     // released and a rebuilt row does not re-style a dead button.
     if let optionsCollapseButton {
+      chipTitleKeys[ObjectIdentifier(optionsCollapseButton)] = nil
       chipButtons.removeAll { $0 === optionsCollapseButton }
     }
     shapeSegmented = nil
     fillCheckbox = nil
     widthValueLabel = nil
     widthSlider = nil
+    opacityControl = nil
+    opacityValueText = nil
+    lineStyleButton = nil
     colorWell = nil
     optionsCollapseButton = nil
     swatchButtons.removeAll()
@@ -841,36 +881,18 @@ final class AreaSelectionActionBar: NSView {
     row.spacing = 8
     row.edgeInsets = NSEdgeInsets(top: 4, left: 0, bottom: 2, right: 0)
 
-    switch model.tool {
-    case .rectangle, .filledRectangle, .ellipse:
-      row.addArrangedSubview(makeShapeSwitch(model))
-      // A filled rectangle is always filled; its fill checkbox would be a
-      // control with no visible effect.
-      if model.tool != .filledRectangle {
-        row.addArrangedSubview(makeFillCheckbox(model))
-      }
-      row.addArrangedSubview(makeLineStylePopUp(model))
-      row.addArrangedSubview(makeWidthControl(model, titleKey: "scAnnotationLineWidth"))
-      row.addArrangedSubview(makeOpacityControl(model))
-      row.addArrangedSubview(makeColorControls(model))
-    case .arrow, .line:
-      row.addArrangedSubview(makeLineStylePopUp(model))
-      row.addArrangedSubview(makeWidthControl(model, titleKey: "scAnnotationLineWidth"))
-      row.addArrangedSubview(makeOpacityControl(model))
-      row.addArrangedSubview(makeColorControls(model))
-    case .pencil:
-      row.addArrangedSubview(makeWidthControl(model, titleKey: "scAnnotationLineWidth"))
-      row.addArrangedSubview(makeOpacityControl(model))
-      row.addArrangedSubview(makeColorControls(model))
-    case .highlighter:
-      row.addArrangedSubview(makeColorControls(model))
-    case .text, .watermark, .counter:
-      row.addArrangedSubview(makeWidthControl(model, titleKey: "scToolSize"))
-      row.addArrangedSubview(makeOpacityControl(model))
-      row.addArrangedSubview(makeColorControls(model))
-    case .eraser:
+    let properties = SmartAnnotationToolProperties.properties(for: model.tool)
+    if Self.shapeSwitchTools.contains(model.tool) { row.addArrangedSubview(makeShapeSwitch(model)) }
+    if properties.fill { row.addArrangedSubview(makeFillCheckbox(model)) }
+    if properties.lineStyle { row.addArrangedSubview(makeLineStylePopUp(model)) }
+    if properties.lineWidth {
+      row.addArrangedSubview(makeWidthControl(model, titleKey: properties.lineWidthTitleKey))
+    }
+    if properties.opacity { row.addArrangedSubview(makeOpacityControl(model)) }
+    if properties.color { row.addArrangedSubview(makeColorControls(model)) }
+    if properties.clearAll {
       let clear = NSButton(
-        title: AppText.value("scToolClearAll", language: .system),
+        title: AppText.value("scToolClearAll", language: language),
         target: self,
         action: #selector(clearAllPressed(_:))
       )
@@ -878,8 +900,6 @@ final class AreaSelectionActionBar: NSView {
       clear.contentTintColor = NSColor.systemRed
       clear.font = NSFont.systemFont(ofSize: 12, weight: .medium)
       row.addArrangedSubview(clear)
-    case .blur, .spotlight, .crop:
-      break
     }
 
     if !row.arrangedSubviews.isEmpty {
@@ -915,9 +935,9 @@ final class AreaSelectionActionBar: NSView {
     )
     control.segmentStyle = .roundRect
     control.selectedSegment = Self.shapeSwitchIndex(for: model.tool)
-    control.setToolTip(AppText.value("scAnnotationRectangle", language: .system), forSegment: 0)
-    control.setToolTip(AppText.value("scAnnotationFilledRectangle", language: .system), forSegment: 1)
-    control.setToolTip(AppText.value("scAnnotationEllipse", language: .system), forSegment: 2)
+    control.setToolTip(AppText.value("scAnnotationRectangle", language: language), forSegment: 0)
+    control.setToolTip(AppText.value("scAnnotationFilledRectangle", language: language), forSegment: 1)
+    control.setToolTip(AppText.value("scAnnotationEllipse", language: language), forSegment: 2)
     shapeSegmented = control
     return control
   }
@@ -932,7 +952,7 @@ final class AreaSelectionActionBar: NSView {
 
   private func makeFillCheckbox(_ model: SmartAnnotationModel) -> NSView {
     let checkbox = NSButton(
-      checkboxWithTitle: AppText.value("scAnnotationFill", language: .system),
+      checkboxWithTitle: AppText.value("scAnnotationFill", language: language),
       target: self,
       action: #selector(fillChanged(_:))
     )
@@ -964,8 +984,8 @@ final class AreaSelectionActionBar: NSView {
     button.imagePosition = .imageOnly
     button.imageScaling = .scaleProportionallyDown
     button.contentTintColor = CaptureChromeStyle.glyph
-    button.toolTip = AppText.value("scAnnotationLineStyle", language: .system)
-    button.setAccessibilityLabel(AppText.value("scAnnotationLineStyle", language: .system))
+    button.toolTip = AppText.value("scAnnotationLineStyle", language: language)
+    button.setAccessibilityLabel(AppText.value("scAnnotationLineStyle", language: language))
     button.translatesAutoresizingMaskIntoConstraints = false
     button.widthAnchor.constraint(equalToConstant: 40).isActive = true
     button.heightAnchor.constraint(equalToConstant: 24).isActive = true
@@ -978,7 +998,7 @@ final class AreaSelectionActionBar: NSView {
     let menu = NSMenu()
     for lineStyle in SmartAnnotationLineStyle.allCases {
       let item = NSMenuItem(
-        title: lineStyle.title(language: .system),
+        title: lineStyle.title(language: language),
         action: #selector(lineStyleMenuItemSelected(_:)),
         keyEquivalent: ""
       )
@@ -994,7 +1014,12 @@ final class AreaSelectionActionBar: NSView {
   }
 
   @objc private func lineStyleMenuItemSelected(_ sender: NSMenuItem) {
-    annotationBinding?.model?.setLineStyle(lineStyle(forIndex: sender.tag))
+    selectLineStyle(tag: sender.tag)
+  }
+
+  func selectLineStyle(tag: Int) {
+    annotationBinding?.model?.setLineStyle(lineStyle(forIndex: tag))
+    annotationBinding?.model?.endStyleEditing()
     if let style = annotationBinding?.model?.currentStyle.lineStyle {
       lineStyleButton?.image = Self.lineStylePreview(style)
     }
@@ -1012,7 +1037,7 @@ final class AreaSelectionActionBar: NSView {
     let icon = NSImageView(
       image: NSImage(
         systemSymbolName: "line.3.horizontal",
-        accessibilityDescription: AppText.value(titleKey, language: .system)
+        accessibilityDescription: AppText.value(titleKey, language: language)
       ) ?? NSImage()
     )
     icon.contentTintColor = CaptureChromeStyle.glyphMuted
@@ -1027,8 +1052,8 @@ final class AreaSelectionActionBar: NSView {
       self?.annotationBinding?.model?.endStyleEditing()
     }
     slider.controlSize = .small
-    slider.toolTip = AppText.value(titleKey, language: .system)
-    slider.setAccessibilityLabel(AppText.value(titleKey, language: .system))
+    slider.toolTip = AppText.value(titleKey, language: language)
+    slider.setAccessibilityLabel(AppText.value(titleKey, language: language))
     slider.translatesAutoresizingMaskIntoConstraints = false
     slider.widthAnchor.constraint(equalToConstant: 72).isActive = true
     widthSlider = slider
@@ -1036,7 +1061,7 @@ final class AreaSelectionActionBar: NSView {
     let value = NSTextField(labelWithString: "\(Int(model.currentStyle.lineWidth.rounded()))")
     value.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
     value.textColor = CaptureChromeStyle.glyph
-    value.toolTip = AppText.value(titleKey, language: .system)
+    value.toolTip = AppText.value(titleKey, language: language)
     widthValueLabel = value
 
     stack.addArrangedSubview(icon)
@@ -1058,9 +1083,14 @@ final class AreaSelectionActionBar: NSView {
   /// the next drag starts a fresh undo step.
   private final class StreakSlider: NSSlider {
     var onEditingEnded: (() -> Void)?
-    override func mouseUp(with event: NSEvent) {
-      super.mouseUp(with: event)
-      onEditingEnded?()
+    override func mouseDown(with event: NSEvent) {
+      // AppKit tracks the entire drag inside mouseDown, including release.
+      defer { onEditingEnded?() }
+      super.mouseDown(with: event)
+    }
+    override func keyDown(with event: NSEvent) {
+      defer { onEditingEnded?() }
+      super.keyDown(with: event)
     }
   }
 
@@ -1073,7 +1103,7 @@ final class AreaSelectionActionBar: NSView {
     let icon = NSImageView(
       image: NSImage(
         systemSymbolName: "circle.lefthalf.filled",
-        accessibilityDescription: AppText.value("scAnnotationOpacity", language: .system)
+        accessibilityDescription: AppText.value("scAnnotationOpacity", language: language)
       ) ?? NSImage()
     )
     icon.contentTintColor = CaptureChromeStyle.glyphMuted
@@ -1091,8 +1121,8 @@ final class AreaSelectionActionBar: NSView {
     )
     slider.isContinuous = true
     slider.controlSize = .small
-    slider.toolTip = AppText.value("scAnnotationOpacity", language: .system)
-    slider.setAccessibilityLabel(AppText.value("scAnnotationOpacity", language: .system))
+    slider.toolTip = AppText.value("scAnnotationOpacity", language: language)
+    slider.setAccessibilityLabel(AppText.value("scAnnotationOpacity", language: language))
     slider.translatesAutoresizingMaskIntoConstraints = false
     slider.widthAnchor.constraint(equalToConstant: 64).isActive = true
     slider.onEditingEnded = { [weak self] in
@@ -1102,7 +1132,9 @@ final class AreaSelectionActionBar: NSView {
     let value = NSTextField(labelWithString: "\(Int((model.currentStyle.opacity * 100).rounded()))%")
     value.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
     value.textColor = CaptureChromeStyle.glyph
-    value.toolTip = AppText.value("scAnnotationOpacity", language: .system)
+    value.toolTip = AppText.value("scAnnotationOpacity", language: language)
+    opacityControl = slider
+    opacityValueText = value
     stack.addArrangedSubview(icon)
     stack.addArrangedSubview(slider)
     stack.addArrangedSubview(value)
@@ -1119,8 +1151,8 @@ final class AreaSelectionActionBar: NSView {
     well.color = model.currentStyle.color.nsColor
     well.target = self
     well.action = #selector(customColorChanged(_:))
-    well.toolTip = AppText.value("scAnnotationColor", language: .system)
-    well.setAccessibilityLabel(AppText.value("scAnnotationColor", language: .system))
+    well.toolTip = AppText.value("scAnnotationColor", language: language)
+    well.setAccessibilityLabel(AppText.value("scAnnotationColor", language: language))
     well.translatesAutoresizingMaskIntoConstraints = false
     well.widthAnchor.constraint(equalToConstant: 22).isActive = true
     well.heightAnchor.constraint(equalToConstant: 22).isActive = true
@@ -1134,8 +1166,8 @@ final class AreaSelectionActionBar: NSView {
       button.layer?.backgroundColor = preset.nsColor.cgColor
       button.layer?.cornerRadius = 8
       button.tag = swatchTag(for: preset)
-      button.toolTip = AppText.value("scAnnotationColor", language: .system)
-      button.setAccessibilityLabel(AppText.value("scAnnotationColor", language: .system))
+      button.toolTip = AppText.value("scAnnotationColor", language: language)
+      button.setAccessibilityLabel(AppText.value("scAnnotationColor", language: language))
       button.translatesAutoresizingMaskIntoConstraints = false
       button.widthAnchor.constraint(equalToConstant: 16).isActive = true
       button.heightAnchor.constraint(equalToConstant: 16).isActive = true
@@ -1200,6 +1232,12 @@ final class AreaSelectionActionBar: NSView {
     guard mode == .tools else { return }
     guard let model = annotationBinding?.model else { return }
     let activeTool = model.tool
+    if activeTool != optionsRowTool, let previous = optionsRowTool,
+       SmartAnnotationToolProperties.properties(for: previous) == SmartAnnotationToolProperties.properties(for: activeTool),
+       Self.shapeSwitchTools.contains(previous) == Self.shapeSwitchTools.contains(activeTool) {
+      // Preserve focus (and the slider being dragged) for identical controls.
+      optionsRowTool = activeTool
+    }
     if activeTool != optionsRowTool {
       // The canvas can switch tools underneath the bar (selecting an existing
       // annotation swaps the tool); rebuild the contextual row for it.
@@ -1207,7 +1245,7 @@ final class AreaSelectionActionBar: NSView {
     }
 
     for (tool, button) in toolDisplayButtons {
-      let tooltip = AppText.value(tool.titleKey, language: .system)
+      let tooltip = AppText.value(tool.titleKey, language: language)
       button.toolTip = tooltip
       button.setAccessibilityLabel(tooltip)
     }
@@ -1215,6 +1253,8 @@ final class AreaSelectionActionBar: NSView {
     redoButton?.isEnabled = model.canRedo
     widthValueLabel?.stringValue = "\(Int(model.currentStyle.lineWidth.rounded()))"
     widthSlider?.doubleValue = Double(model.currentStyle.lineWidth)
+    opacityControl?.doubleValue = Double(model.currentStyle.opacity)
+    opacityValueText?.stringValue = "\(Int((model.currentStyle.opacity * 100).rounded()))%"
     lineStyleButton?.image = Self.lineStylePreview(model.currentStyle.lineStyle)
     shapeSegmented?.selectedSegment = Self.shapeSwitchIndex(for: activeTool)
     fillCheckbox?.state = model.currentStyle.fillEnabled ? .on : .off
@@ -1274,6 +1314,8 @@ final class AreaSelectionActionBar: NSView {
     case .spotlight: return .spotlight
     case .eraser: return .eraser
     case .crop: return .crop
+    case .redaction: return .redaction
+    case .smartRedaction: return .smartRedaction
     }
   }
 
@@ -1283,7 +1325,7 @@ final class AreaSelectionActionBar: NSView {
     case BarTag.ocr: action = .ocr
     case BarTag.pin: action = .pin
     case BarTag.upload: action = .upload
-    case BarTag.save: action = .save
+    case BarTag.save: action = scrolling && !isAnnotating ? .scrollingCapture : .save
     case BarTag.close: action = .cancel
     case BarTag.copy: action = .copy
     case BarTag.annotate: action = .annotate
@@ -1314,11 +1356,18 @@ final class AreaSelectionActionBar: NSView {
   func makeMoreMenu() -> NSMenu {
     let menu = NSMenu()
     if !isAnnotating {
-      menu.addItem(makeMoreItem(
-        "arrow.down.to.line.compact",
-        titleKey: "scScrollingCaptureNow",
-        tag: BarTag.moreScrolling
-      ))
+      if !scrolling {
+        menu.addItem(makeMoreItem(
+          "checkmark.circle",
+          titleKey: "scToolCompleteBySettings",
+          tag: BarTag.moreComplete
+        ))
+        menu.addItem(makeMoreItem(
+          "arrow.down.to.line.compact",
+          titleKey: "scScrollingCaptureNow",
+          tag: BarTag.moreScrolling
+        ))
+      }
       menu.addItem(makeMoreItem(
         "scissors",
         titleKey: "scAnnotationCrop",
@@ -1341,7 +1390,7 @@ final class AreaSelectionActionBar: NSView {
         tag: BarTag.moreReselect
       ))
     }
-    menu.addItem(.separator())
+    if !menu.items.isEmpty { menu.addItem(.separator()) }
     menu.addItem(makeMoreItem(
       "rectangle.dashed.inset.filled",
       titleKey: "scToolRoundedCorners",
@@ -1364,7 +1413,7 @@ final class AreaSelectionActionBar: NSView {
     isOn: Bool = false
   ) -> NSMenuItem {
     let item = NSMenuItem(
-      title: AppText.value(titleKey, language: .system),
+      title: AppText.value(titleKey, language: language),
       action: #selector(moreItemSelected(_:)),
       keyEquivalent: ""
     )
@@ -1385,6 +1434,7 @@ final class AreaSelectionActionBar: NSView {
   /// without popping a real menu on the non-activating panel.
   func handleMoreItem(tag: Int) {
     switch tag {
+    case BarTag.moreComplete: perform(.capture)
     case BarTag.moreCrop: perform(.annotateTool(.crop))
     case BarTag.moreRefresh: perform(.refreshCapture)
     case BarTag.moreScrolling: perform(.scrollingCapture)
@@ -1464,6 +1514,34 @@ nonisolated enum AreaSelectionBarLayout {
   static let edgeMargin: CGFloat = 8
   /// 全屏/近全屏时操作栏收进选区内侧的底边距。
   static let insideInset: CGFloat = 20
+
+  /// Resolve a user drag against the final size, including the properties row.
+  /// Pick the nearest legal side of the rail, preserving the other coordinate.
+  static func clampedDragOffset(
+    proposedOffset: CGSize,
+    baseFrame: CGRect,
+    barSize: CGSize,
+    bounds: CGSize,
+    avoiding rail: CGRect?
+  ) -> CGSize {
+    let maxX = max(edgeMargin, bounds.width - barSize.width - edgeMargin)
+    let maxY = max(edgeMargin, bounds.height - barSize.height - edgeMargin)
+    let x = min(maxX, max(edgeMargin, baseFrame.minX + proposedOffset.width))
+    let y = min(maxY, max(edgeMargin, baseFrame.minY + proposedOffset.height))
+    var target = CGPoint(x: x, y: y)
+    if let rail, !rail.isEmpty, CGRect(origin: target, size: barSize).intersects(rail) {
+      let choices = [
+        CGPoint(x: rail.minX - barSize.width - edgeMargin, y: y),
+        CGPoint(x: rail.maxX + edgeMargin, y: y),
+        CGPoint(x: x, y: rail.minY - barSize.height - edgeMargin),
+        CGPoint(x: x, y: rail.maxY + edgeMargin),
+      ].filter { $0.x >= edgeMargin && $0.x <= maxX && $0.y >= edgeMargin && $0.y <= maxY }
+      target = choices.min {
+        hypot($0.x - x, $0.y - y) < hypot($1.x - x, $1.y - y)
+      } ?? baseFrame.origin
+    }
+    return CGSize(width: target.x - baseFrame.minX, height: target.y - baseFrame.minY)
+  }
 
   static func resolve(
     selectionRect: CGRect,

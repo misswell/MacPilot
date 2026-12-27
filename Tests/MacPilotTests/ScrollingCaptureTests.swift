@@ -203,6 +203,47 @@ struct ScrollingCaptureTests {
         let output = try #require(stitcher.mergedImage())
         try expectRows(output, match: pageImage(start: 40, width: 320, height: 440))
     }
+
+    @Test @MainActor func downwardCaptureReportsLastAcceptedRowsAndRecoveryDirection() async {
+        let viewport = ScrollingTestViewport(start: 0)
+        let session = ScrollingCaptureSession(initialImage: pageImage(start: 0)) {
+            pageImage(start: viewport.start)
+        }
+        viewport.start = 40
+        await session.sample()
+        if case .appendFromBottom = session.mergeDirection {} else {
+            Issue.record("Expected downward capture to lock appendFromBottom")
+        }
+        #expect(session.lastAcceptedRowCount == 40)
+        #expect(session.retryHintKey == "scScrollingRetryDown")
+
+        viewport.start = 500
+        await session.sample()
+        #expect(session.needsSmallerScroll)
+        #expect(session.lastAcceptedRowCount == 40, "a rejected frame must keep reporting the last accepted rows")
+        #expect(session.retryHintKey == "scScrollingRetryDown")
+        session.cancel()
+    }
+
+    @Test @MainActor func upwardCaptureReportsUpwardRecoveryDirection() async {
+        let viewport = ScrollingTestViewport(start: 80)
+        let session = ScrollingCaptureSession(initialImage: pageImage(start: 80)) {
+            pageImage(start: viewport.start)
+        }
+        viewport.start = 40
+        await session.sample()
+        if case .appendFromTop = session.mergeDirection {} else {
+            Issue.record("Expected upward capture to lock appendFromTop")
+        }
+        #expect(session.lastAcceptedRowCount == 40)
+        #expect(session.retryHintKey == "scScrollingRetryUp")
+
+        viewport.start = 500
+        await session.sample()
+        #expect(session.needsSmallerScroll)
+        #expect(session.retryHintKey == "scScrollingRetryUp")
+        session.cancel()
+    }
 }
 
 @MainActor

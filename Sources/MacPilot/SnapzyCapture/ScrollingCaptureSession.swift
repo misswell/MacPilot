@@ -11,11 +11,24 @@ final class ScrollingCaptureSession {
     private(set) var reachedLimit = false
     private(set) var needsSmallerScroll = false
     private(set) var likelyReachedBoundary = false
+    /// Direction locked by the first accepted append, so a failed overlap can
+    /// tell the user which way to scroll back (B04).
+    private(set) var mergeDirection: ScrollingCaptureMergeDirection = .unresolved
+    /// Number of rows added by the most recent accepted frame.
+    private(set) var lastAcceptedRowCount = 0
     private(set) var isFinishing = false
     private(set) var isClosed = false
     var isCapturing: Bool { captureTask != nil }
     var onChange: () -> Void = {}
     var onError: (Error) -> Void = { _ in }
+    /// Recovery hint matching the locked scroll direction.
+    var retryHintKey: String {
+        switch mergeDirection {
+        case .appendFromTop: return "scScrollingRetryUp"
+        case .appendFromBottom: return "scScrollingRetryDown"
+        case .unresolved: return "scScrollingRetry"
+        }
+    }
     private var hasCaptureError = false
     private var captureTask: Task<Void, Never>?
     private var pendingSample = false
@@ -69,9 +82,19 @@ final class ScrollingCaptureSession {
                         self.acceptedFrameCount = update.acceptedFrameCount
                         self.outputHeight = update.outputHeight
                         self.likelyReachedBoundary = update.likelyReachedBoundary
-                        if case .ignoredAlignmentFailed = update.outcome {
+                        self.mergeDirection = update.mergeDirection
+                        switch update.outcome {
+                        case .appended(let deltaY):
+                            self.lastAcceptedRowCount = deltaY
+                            self.needsSmallerScroll = false
+                        case .reachedHeightLimit:
+                            if let deltaY = update.alignmentDebug?.appendDeltaY, deltaY > 0 {
+                                self.lastAcceptedRowCount = deltaY
+                            }
+                            self.needsSmallerScroll = false
+                        case .ignoredAlignmentFailed:
                             self.needsSmallerScroll = true
-                        } else {
+                        case .initialized, .ignoredNoMovement:
                             self.needsSmallerScroll = false
                         }
                     } else if !result.reachedLimit {

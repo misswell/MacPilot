@@ -175,7 +175,8 @@ struct ScreenCaptureSettings: Codable, Equatable, Sendable {
         self.scrollingCaptureShortcut = scrollingCaptureShortcut.isValid ? scrollingCaptureShortcut : ScreenCaptureShortcutKind.scrolling.defaultBinding
         self.objectCutoutShortcut = objectCutoutShortcut.isValid ? objectCutoutShortcut : ScreenCaptureShortcutKind.objectCutout.defaultBinding
         self.pinCaptureShortcut = pinCaptureShortcut.isValid ? pinCaptureShortcut : ScreenCaptureShortcutKind.pin.defaultBinding
-        self.postSelectionPinShortcut = postSelectionPinShortcut.isValid ? postSelectionPinShortcut : ScreenCaptureShortcutKind.postSelectionPin.defaultBinding
+        self.postSelectionPinShortcut = postSelectionPinShortcut.isValid && !postSelectionPinShortcut.conflictsWithSelectionAction
+            ? postSelectionPinShortcut : ScreenCaptureShortcutKind.postSelectionPin.defaultBinding
         self.saveAfterCapture = saveAfterCapture
         self.copyAfterCapture = copyAfterCapture
         self.showQuickAccess = showQuickAccess
@@ -288,28 +289,41 @@ struct SendableScreenCaptureImage: @unchecked Sendable {
     let value: CGImage
 }
 
-private struct ScreenCaptureSaveConfiguration: Sendable {
+struct ScreenCaptureSaveConfiguration: Sendable {
     let outputFolder: String
     let imageFormat: ScreenCaptureImageFormat
     let quality: Double
 }
 
-private struct ScreenCaptureSavedImage: Sendable {
+struct ScreenCaptureSavedImage: Sendable {
     let url: URL
     let size: Int64
 }
 
-private struct CapturedArtifactOutcome: Sendable {
+private struct ScreenCaptureScheduledBatch: Sendable {
+    let savedImages: [ScreenCaptureSavedImage]
+    let missingDisplayIDs: [CGDirectDisplayID]
+}
+
+struct CapturedArtifactOutcome: Sendable {
     let url: URL
     let byteCount: Int64
     let isTemporary: Bool
     /// Non-nil when the permanent write failed and a temporary file was kept.
     let warning: String?
+
+    func satisfiesDestination(for intent: CaptureDeliveryIntent) -> Bool {
+        switch intent {
+        case .explicitSave, .annotatedSave: return !isTemporary
+        case .automatic, .explicitCopy, .explicitPin: return true
+        }
+    }
 }
 
-private struct ScreenCaptureStorageStatistics: Sendable {
+struct ScreenCaptureStorageStatistics: Sendable {
     var bytes: Int64 = 0
     var count = 0
+    var deletedURLs: [URL] = []
 }
 
 private struct ScreenCaptureMediaMetadata: Sendable {
@@ -325,29 +339,70 @@ private struct ScreenCaptureMediaMetadata: Sendable {
 /// This is deliberately kept separate from ScreenCaptureKit so the image
 /// lifetime policy can be tested without requiring screen-recording access.
 struct ScreenCaptureImageCapturePipeline {
+    struct Batch<Saved: Sendable>: Sendable {
+        let savedImages: [Saved]
+        let missingDisplayIndices: [Int]
+    }
+
     @MainActor
     static func captureAndSave<Image: Sendable, Saved: Sendable>(
         displayIndices: Range<Int>,
         multiDisplay: Bool,
         capture: (Int) async throws -> Image?,
-        save: (Image, Int?) throws -> Saved
-    ) async throws -> [Saved] {
+        save: @escaping @Sendable (Image, Int?) throws -> Saved
+    ) async throws -> Batch<Saved> {
         var savedImages: [Saved] = []
+        var missingDisplayIndices: [Int] = []
         for index in displayIndices {
-            guard let image = try await capture(index) else { continue }
-            let savedImage = try autoreleasepool {
-                try save(image, multiDisplay ? index : nil)
+            guard let image = try await capture(index) else {
+                missingDisplayIndices.append(index)
+                continue
             }
+            let displayIndex = multiDisplay ? index : nil
+            let savedImage = try await Task.detached(priority: .utility) {
+                try autoreleasepool {
+                    try save(image, displayIndex)
+                }
+            }.value
             savedImages.append(savedImage)
         }
-        return savedImages
+        return Batch(savedImages: savedImages, missingDisplayIndices: missingDisplayIndices)
     }
+}
+
+enum ScreenCaptureDisplayPixelSizer {
+    static func pixelSize(
+        forDisplayID displayID: CGDirectDisplayID,
+        screens: [CaptureScreenInfo],
+        pointPixelScale: CGFloat? = nil
+    ) -> CGSize? {
+        guard let screen = screens.first(where: { $0.displayID == displayID }) else { return nil }
+        return CaptureDisplayResolver.pixelSize(for: screen, pointPixelScale: pointPixelScale)
+    }
+}
+
+enum ScreenCaptureChromeExclusion {
+    static func excludedWindowIDs(
+        available: [CGWindowID],
+        registered: Set<CGWindowID>
+    ) -> [CGWindowID] {
+        available.filter { registered.contains($0) }
+    }
+}
+
+enum ScreenCaptureRetentionPolicy: Sendable, Equatable {
+    case scheduled
+    case preserve
 }
 
 // Only scheduled captures created here are eligible for retention. A copy,
 // replacement, edit, or volume without xattr support defaults to preservation.
 enum ScheduledCaptureOwnership {
-    private static let key = "com.misswell.macpilot.scheduled-capture"
+    // Versioned ownership marker. The legacy key was written by every save
+    // (including manual ones), so it is never trusted for deletion; clearing
+    // removes both so an edited or re-saved file loses scheduled ownership.
+    private static let key = "com.misswell.macpilot.scheduled-capture.v2"
+    private static let legacyKey = "com.misswell.macpilot.scheduled-capture"
 
     private static func identity(_ url: URL) -> Data? {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -364,6 +419,11 @@ enum ScheduledCaptureOwnership {
         }
     }
 
+    static func clear(at url: URL) {
+        _ = removexattr(url.path, key, XATTR_NOFOLLOW)
+        _ = removexattr(url.path, legacyKey, XATTR_NOFOLLOW)
+    }
+
     static func matches(_ url: URL) -> Bool {
         guard let expected = identity(url) else { return false }
         var actual = Data(count: expected.count)
@@ -374,14 +434,15 @@ enum ScheduledCaptureOwnership {
     }
 }
 
-private enum ScreenCaptureStorage {
+enum ScreenCaptureStorage {
     private static let imageExtensions: Set<String> = ["heic", "jpg", "jpeg", "png"]
 
     static func save(
         image: SendableScreenCaptureImage,
         displayIndex: Int?,
         date: Date,
-        configuration: ScreenCaptureSaveConfiguration
+        configuration: ScreenCaptureSaveConfiguration,
+        retention: ScreenCaptureRetentionPolicy
     ) throws -> ScreenCaptureSavedImage {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(
@@ -423,7 +484,9 @@ private enum ScreenCaptureStorage {
         } catch {
             throw ScreenCaptureError.encodingFailed
         }
-        ScheduledCaptureOwnership.mark(artifact.url)
+        if retention == .scheduled {
+            ScheduledCaptureOwnership.mark(artifact.url)
+        }
         return ScreenCaptureSavedImage(url: artifact.url, size: artifact.byteCount)
     }
 
@@ -439,31 +502,53 @@ private enum ScreenCaptureStorage {
                 format: configuration.imageFormat,
                 quality: configuration.quality
             )
+            ScheduledCaptureOwnership.clear(at: url)
             return artifact.byteCount
         }
     }
 
     static func statistics(at folderURL: URL) -> ScreenCaptureStorageStatistics {
         var statistics = ScreenCaptureStorageStatistics()
-        let folder = folderURL.path
-        guard let enumerator = FileManager.default.enumerator(atPath: folder) else {
+        guard let enumerator = FileManager.default.enumerator(
+            at: folderURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+            options: [],
+            errorHandler: nil
+        ) else {
             return statistics
         }
 
-        while let path = enumerator.nextObject() as? String {
+        for case let fileURL as URL in enumerator {
             autoreleasepool {
-                guard imageExtensions.contains((path as NSString).pathExtension.lowercased()) else {
-                    return
+                guard let values = try? fileURL.resourceValues(
+                    forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+                ), values.isRegularFile == true, values.isSymbolicLink != true else { return }
+                statistics.bytes += Int64(values.fileSize ?? 0)
+                if isGeneratedScreenshot(fileURL) {
+                    statistics.count += 1
                 }
-                let fullPath = (folder as NSString).appendingPathComponent(path)
-                guard let attributes = try? FileManager.default.attributesOfItem(atPath: fullPath),
-                      let fileType = attributes[.type] as? FileAttributeType,
-                      fileType == .typeRegular else { return }
-                statistics.bytes += (attributes[.size] as? NSNumber)?.int64Value ?? 0
-                statistics.count += 1
             }
         }
         return statistics
+    }
+
+    private static func isGeneratedScreenshot(_ url: URL) -> Bool {
+        guard imageExtensions.contains(url.pathExtension.lowercased()) else { return false }
+        let name = url.lastPathComponent
+        return name.hasPrefix("MacPilot_") || name.hasPrefix("MacPilotCapture")
+    }
+
+    /// `/var` and `/private/var` (and user symlinks) must identify the same
+    /// file when cleanup syncs history and Quick Access cards. Resolve the
+    /// parent directory so the identity remains stable after the file is gone.
+    static func canonicalFileURL(_ url: URL) -> URL {
+        let standardized = url.standardizedFileURL
+        let parent = standardized.deletingLastPathComponent()
+        guard parent.path != standardized.path else {
+            return standardized.resolvingSymlinksInPath().standardizedFileURL
+        }
+        let resolvedParent = parent.resolvingSymlinksInPath().standardizedFileURL
+        return resolvedParent.appendingPathComponent(standardized.lastPathComponent)
     }
 
     static func cleanup(
@@ -500,10 +585,12 @@ private enum ScreenCaptureStorage {
                       await ClipboardArtifactLeaseManager.shared.canReclaim(url: file),
                       !Task.isCancelled, ScheduledCaptureOwnership.matches(file) else { continue }
                 let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                let canonicalURL = canonicalFileURL(file)
                 // unlink never recursively removes a directory, even if the path changed.
                 if unlink(file.path) == 0 {
                     deleted.count += 1
                     deleted.bytes += Int64(size)
+                    deleted.deletedURLs.append(canonicalURL)
                 }
             }
         }
@@ -556,16 +643,30 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     @Published private(set) var nextCaptureDate: Date?
     @Published private(set) var isLoopRunning = false
     @Published private(set) var captureHistory: [SmartCaptureHistoryItem] = []
-    var language: AppLanguage = .system
+    @Published private(set) var historyFileOperations: Set<UUID> = []
+    @Published var historyFileError: String?
+    var language: AppLanguage = .system {
+        didSet {
+            QuickAccessManager.shared.language = language
+        }
+    }
     /// Pasteboard used by the capture delivery pipeline. Production keeps the
     /// system pasteboard; tests inject an isolated one and never clear the
     /// user's clipboard while proving the close-after-copy rule.
     var clipboardPasteboard: NSPasteboard = .general
+    private var latestClipboardRequest: UUID?
     #if DEBUG
     /// Test seam: force the delivery clipboard result so the failure branch can
     /// be exercised without a rejecting pasteboard.
     var testFailClipboardWrite = false
     var testScheduledCapture: (() -> Void)?
+    var testCleanupOrphanedTempCaptures: (() -> Void)?
+    var testScreenPermission: (() -> Bool)?
+    var testNow: (() -> Date)?
+    var testDefaultOutputFolderURL: (() -> URL)?
+    var testAnnotationPresenter: ((CGImage, URL) -> Bool)?
+    var testPinScreenshot: ((URL) async -> Bool)?
+    var testOpenMediaEditor: ((URL) -> Void)?
     #endif
 
     var persist: (() -> Void)?
@@ -590,6 +691,8 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     private var diskUsageRevision = 0
     private let lastAreaDefaultsKey = "MacPilot.smartCapture.lastArea"
     private var smartCapture: SmartScreenshotController?
+    private var didPerformStartupTempCleanup = false
+    private var annotationControllers: [UUID: SmartAnnotationWindowController] = [:]
 
     private func makeSmartCaptureController() -> SmartScreenshotController {
         SmartScreenshotController(
@@ -601,7 +704,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             self?.handleSmartCapture(image, intent: intent, mode: mode, completion: completion)
         },
         onError: { [weak self] error in
-            Self.logger.error("Region capture failed: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Region capture failed: \(error.localizedDescription, privacy: .private)")
             guard let self else { return }
             if let captureError = error as? ScreenCaptureError,
                case .permissionRequired = captureError {
@@ -668,9 +771,31 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         )
     }
 
+    private func configureQuickAccessBridge() {
+        QuickAccessManager.shared.language = language
+        QuickAccessManager.shared.saveConfigurationProvider = { [weak self] in
+            guard let self else { return .default }
+            return QuickAccessSaveConfiguration(
+                outputDirectory: URL(
+                    fileURLWithPath: self.smartCaptureOutputFolder(),
+                    isDirectory: true
+                ),
+                format: self.settings.imageFormat,
+                quality: self.settings.quality,
+                requiresExistingDirectory: !self.settings.outputFolder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            )
+        }
+    }
+
     #if DEBUG
     func testMakeSmartCaptureController() -> SmartScreenshotController {
         makeSmartCaptureController()
+    }
+
+    var testSmartCaptureController: SmartScreenshotController? { smartCapture }
+
+    func testInstallSmartCaptureController(_ controller: SmartScreenshotController) {
+        smartCapture = controller
     }
     #endif
 
@@ -684,12 +809,15 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     }
 
     private func releaseSmartCaptureIfIdle() {
-        guard let controller = smartCapture,
-              !settings.screenshotEnabled || !settings.smartCaptureEnabled else {
+        guard let controller = smartCapture, !settings.screenshotEnabled else {
             return
         }
         controller.stop()
         smartCapture = nil
+    }
+
+    init() {
+        configureQuickAccessBridge()
     }
 
     deinit {
@@ -720,6 +848,8 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         isDelayedCaptureCounting = false
         smartCapture?.stop()
         smartCapture = nil
+        for controller in annotationControllers.values { controller.close() }
+        annotationControllers.removeAll()
     }
 
     // MARK: - Configuration lifecycle
@@ -749,17 +879,19 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             smartCapture = nil
         }
         diskUsageRevision += 1
-        hasScreenPermission = CGPreflightScreenCaptureAccess()
+        hasScreenPermission = preflightScreenPermission()
         isPermissionError = false
         isLoading = false
+        configureQuickAccessBridge()
     }
 
     func activateFromConfiguration() {
         isRunning = true
+        configureQuickAccessBridge()
         installPermissionRecovery()
         installHistoryChangeObserver()
         CloudManager.shared.apply(settings: settings.imageHosting)
-        captureHistory = SmartCaptureHistoryStore.load()
+        captureHistory = SmartCaptureHistoryStore.entries()
         updateSmartCaptureRuntime()
         // The disk-usage walk and the temp-capture sweep are pure filesystem
         // cost, so a switched-off capture feature skips them at launch and runs
@@ -777,25 +909,27 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     private func refreshCaptureHousekeeping() {
         Task { await refreshDiskUsage() }
         // Snapzy QuickAccess preview: clean orphaned temp captures from earlier
-        // sessions, and route the card's "标注" action to the annotation editor.
-        TempCaptureManager.shared.cleanupOrphanedFiles()
+        // sessions, once per app session. Re-enabling a feature must never
+        // sweep captures that an active card, editor, drag or pasteboard lease
+        // still uses.
+        if !didPerformStartupTempCleanup {
+            didPerformStartupTempCleanup = true
+            #if DEBUG
+            if let testCleanupOrphanedTempCaptures {
+                testCleanupOrphanedTempCaptures()
+            } else {
+                TempCaptureManager.shared.cleanupOrphanedFiles()
+            }
+            #else
+            TempCaptureManager.shared.cleanupOrphanedFiles()
+            #endif
+        }
+        // Route the card's "标注" action to the annotation editor.
         AnnotateManager.shared.onOpenAnnotation = { [weak self] item in
             guard let self else { return }
             _ = QuickAccessManager.shared.presentAnnotationEditor(
                 for: item,
                 language: self.language
-            )
-        }
-        // Quick Access holds only promoted files after a manual save; copy them
-        // to the clipboard only when the user's copy-after-capture setting asks
-        // for it, through the same lease-tracked path as every other copy.
-        PostCaptureActionHandler.shared.copyActionProvider = { [weak self] type, url in
-            guard let self, type == .screenshot, self.settings.copyAfterCapture else { return }
-            _ = SmartCaptureClipboard.copy(
-                imageURL: url,
-                artifactID: UUID(),
-                captureID: UUID(),
-                to: clipboardPasteboard
             )
         }
     }
@@ -811,7 +945,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.captureHistory = SmartCaptureHistoryStore.load()
+                self?.captureHistory = SmartCaptureHistoryStore.entries()
             }
         }
     }
@@ -836,6 +970,9 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         totalDiskUsage = 0
         screenshotCount = 0
         Task { await refreshDiskUsage() }
+        if isRunning, settings.isEnabled, settings.screenshotEnabled {
+            checkAndStartCapture()
+        }
     }
 
     func setBusyStartHour(_ hour: Int) {
@@ -946,7 +1083,6 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     func setSmartCaptureEnabled(_ value: Bool) {
         updateSettings { $0.smartCaptureEnabled = value }
         updateSmartCaptureRuntime()
-        if value { refreshCaptureHousekeeping() }
     }
 
     func setScreenshotEnabled(_ value: Bool) {
@@ -962,6 +1098,8 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             stopCaptureLoop()
             smartCapture?.stop()
             smartCapture = nil
+            for controller in annotationControllers.values { controller.close() }
+            annotationControllers.removeAll()
         }
     }
 
@@ -988,6 +1126,10 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             return false
         }
         if kind == .postSelectionPin {
+            guard !binding.conflictsWithSelectionAction else {
+                errorMessage = AppText.value("scSelectionShortcutReserved", language: language)
+                return false
+            }
             if binding == updated.smartCaptureShortcut
                 || [
                     updated.areaCaptureShortcut,
@@ -1013,6 +1155,11 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             smartCapture?.updatePostSelectionPinShortcut(binding)
             errorMessage = nil
             return true
+        }
+        if let action = QuickAccessActionShortcutStore.shared.action(matching: binding.cardShortcut),
+           QuickAccessActionConfigurationStore.shared.isEnabled(action) {
+            errorMessage = AppText.value("scQAKeyConflict", language: language)
+            return false
         }
         if kind != .smartElement, binding == updated.smartCaptureShortcut {
             errorMessage = AppText.value("scShortcutRegistrationFailed", language: language)
@@ -1213,7 +1360,17 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         Task { [weak self] in
             do {
                 let cutout = try await ScreenCaptureObjectCutout.removeBackground(from: image)
-                await MainActor.run { self?.handleCapturedImage(cutout, imageFormat: .png) }
+                await MainActor.run {
+                    self?.handleCapturedImage(
+                        cutout,
+                        imageFormat: .png,
+                        request: CaptureRequest(
+                            mode: .smartElement,
+                            trigger: .shortcut,
+                            intent: .automatic
+                        )
+                    )
+                }
             } catch {
                 await MainActor.run {
                     guard let self else { return }
@@ -1284,7 +1441,8 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             errorMessage = AppText.value("scScreenshotDisabled", language: language)
             return
         }
-        guard ensureCapturePermissions(), let stored = loadLastSmartCaptureArea(), stored.isValid else {
+        guard ensureCapturePermissions() else { return }
+        guard let stored = loadLastSmartCaptureArea(), stored.isValid else {
             errorMessage = AppText.value("scNoLastArea", language: language)
             return
         }
@@ -1302,22 +1460,67 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     }
 
     private func updateSmartCaptureRuntime() {
-        if settings.screenshotEnabled && settings.smartCaptureEnabled {
-            ensureSmartCapture().start()
-        } else {
+        guard settings.screenshotEnabled else {
             smartCapture?.stop()
             smartCapture = nil
+            return
+        }
+        if settings.smartCaptureEnabled {
+            ensureSmartCapture().resumeShortcut(register: true)
+        } else {
+            // Turning shortcuts off only unregisters hot keys. Pins, editors,
+            // scrolling sessions and other live windows stay with the controller.
+            smartCapture?.suspendShortcut()
         }
     }
 
     private func ensureCapturePermissions() -> Bool {
-        hasScreenPermission = CGPreflightScreenCaptureAccess()
+        hasScreenPermission = preflightScreenPermission()
         guard hasScreenPermission else {
             isPermissionError = true
             errorMessage = ScreenCaptureError.permissionRequired.errorDescription
             return false
         }
+        isPermissionError = false
         return true
+    }
+
+    private var currentDate: Date {
+        #if DEBUG
+        if let testNow { return testNow() }
+        #endif
+        return Date()
+    }
+
+    private func preflightScreenPermission() -> Bool {
+        #if DEBUG
+        if let testScreenPermission { return testScreenPermission() }
+        #endif
+        return CGPreflightScreenCaptureAccess()
+    }
+
+    private func defaultCaptureOutputFolderURL() -> URL {
+        #if DEBUG
+        if let testDefaultOutputFolderURL { return testDefaultOutputFolderURL() }
+        #endif
+        let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Pictures")
+        return pictures.appendingPathComponent("MacPilot Screenshots", isDirectory: true)
+    }
+
+    /// The folder whose statistics/retention the model should operate on.
+    /// An unset output folder falls back to the default capture folder; a
+    /// non-empty folder that is temporarily unavailable (e.g. offline volume)
+    /// returns nil so cleanup never touches the wrong directory.
+    private func effectiveCaptureFolderURL() -> URL? {
+        let trimmed = settings.outputFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return defaultCaptureOutputFolderURL()
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: trimmed, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return nil }
+        return URL(fileURLWithPath: trimmed, isDirectory: true)
     }
 
     private func handleSmartCapture(
@@ -1340,15 +1543,13 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         }
     }
 
-    /// Deletes a recorded video/GIF and drops it from the capture history.
+    /// The recording card and history use the same file identity checks.
     func deleteRecordedMedia(_ url: URL) {
-        try? FileManager.default.removeItem(at: url)
-        let kept = captureHistory.filter { $0.url != url }
-        if kept.count != captureHistory.count {
-            captureHistory = kept
-            SmartCaptureHistoryStore.save(kept)
+        guard let item = captureHistory.first(where: { $0.url == url && $0.kind.isMedia }) else {
+            historyFileError = AppText.value("scHistoryFileChanged", language: language)
+            return
         }
-        Task { await refreshDiskUsage() }
+        trashHistoryItem(item)
     }
 
     /// Adds a finished video or GIF to the same persistent history used by
@@ -1381,8 +1582,13 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             revealHistoryItem(item)
             return
         }
-        guard let smartCapture else { return }
-        smartCapture.openMediaEditor(url: item.url)
+        #if DEBUG
+        if let testOpenMediaEditor {
+            testOpenMediaEditor(item.url)
+            return
+        }
+        #endif
+        ensureSmartCapture().openMediaEditor(url: item.url)
     }
 
     private nonisolated static func mediaMetadata(for url: URL) async -> ScreenCaptureMediaMetadata {
@@ -1455,11 +1661,9 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             )?.id
         }
 
-        let wantsFallbackFile = actions.copyToClipboard || actions.pinToScreen || quickAccessItemID != nil
-        guard configuration != nil || wantsFallbackFile else {
-            completion?(false)
-            return
-        }
+        let retention: ScreenCaptureRetentionPolicy =
+            request.trigger == .scheduled ? .scheduled : .preserve
+        let fallbackURL = previewURL
 
         if let quickAccessItemID {
             QuickAccessManager.shared.setArtifactRetryHandler(for: quickAccessItemID) { [weak self] in
@@ -1470,8 +1674,9 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
                     imageHeight: imageHeight,
                     configuration: configuration,
                     temporaryURL: previewURL,
-                    fallbackURL: wantsFallbackFile ? previewURL : nil,
+                    fallbackURL: fallbackURL,
                     displayIndex: displayIndex,
+                    retention: retention,
                     actions: actions,
                     request: request,
                     artifactID: artifactID,
@@ -1488,8 +1693,9 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             imageHeight: imageHeight,
             configuration: configuration,
             temporaryURL: previewURL,
-            fallbackURL: wantsFallbackFile ? previewURL : nil,
+            fallbackURL: fallbackURL,
             displayIndex: displayIndex,
+            retention: retention,
             actions: actions,
             request: request,
             artifactID: artifactID,
@@ -1506,12 +1712,15 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         temporaryURL: URL,
         fallbackURL: URL?,
         displayIndex: Int?,
+        retention: ScreenCaptureRetentionPolicy,
         actions: PostCaptureActionSet,
         request: CaptureRequest,
         artifactID: UUID,
         quickAccessItemID: UUID?,
         completion: ((Bool) -> Void)? = nil
     ) {
+        let clipboardGeneration = actions.copyToClipboard ? clipboardPasteboard.changeCount : nil
+        if actions.copyToClipboard { latestClipboardRequest = artifactID }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let result = await Task.detached(priority: .utility) {
@@ -1521,12 +1730,15 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
                         configuration: configuration,
                         temporaryURL: temporaryURL,
                         fallbackURL: fallbackURL,
-                        displayIndex: displayIndex
+                        displayIndex: displayIndex,
+                        retention: retention
                     )
                 }
             }.value
-            self.finishCaptureDelivery(
+            await self.finishCaptureDelivery(
                 result,
+                clipboardGeneration: clipboardGeneration,
+                image: image,
                 actions: actions,
                 request: request,
                 artifactID: artifactID,
@@ -1538,12 +1750,13 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         }
     }
 
-    nonisolated private static func persistCapture(
+    nonisolated static func persistCapture(
         image: SendableScreenCaptureImage,
         configuration: ScreenCaptureSaveConfiguration?,
         temporaryURL: URL,
         fallbackURL: URL?,
-        displayIndex: Int?
+        displayIndex: Int?,
+        retention: ScreenCaptureRetentionPolicy
     ) -> Result<CapturedArtifactOutcome, Error> {
         do {
             if let configuration {
@@ -1552,7 +1765,8 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
                         image: image,
                         displayIndex: displayIndex,
                         date: Date(),
-                        configuration: configuration
+                        configuration: configuration,
+                        retention: retention
                     )
                 }
                 return .success(
@@ -1602,6 +1816,8 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
 
     private func finishCaptureDelivery(
         _ result: Result<CapturedArtifactOutcome, Error>,
+        clipboardGeneration: Int?,
+        image: SendableScreenCaptureImage,
         actions: PostCaptureActionSet,
         request: CaptureRequest,
         artifactID: UUID,
@@ -1609,12 +1825,13 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         imageWidth: Int,
         imageHeight: Int,
         completion: ((Bool) -> Void)? = nil
-    ) {
+    ) async {
         switch result {
         case .success(let artifact):
             let warning = artifact.warning == nil
                 ? nil
                 : AppText.value("qaArtifactFallback", language: language)
+            var deliveredQuickAccessItemID = quickAccessItemID
             if let quickAccessItemID {
                 QuickAccessManager.shared.artifactDidBecomeReady(
                     id: quickAccessItemID,
@@ -1622,6 +1839,29 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
                     isTemporary: artifact.isTemporary,
                     warning: warning
                 )
+            } else if artifact.isTemporary, artifact.warning != nil,
+                      let recoveryItem = QuickAccessManager.shared.addCaptureArtifactPlaceholder(
+                        artifactID: artifactID,
+                        captureID: request.captureID,
+                        url: artifact.url,
+                        thumbnail: QuickAccessManager.cgImageThumbnail(image.value),
+                        pixelWidth: imageWidth,
+                        pixelHeight: imageHeight
+                      ) {
+                deliveredQuickAccessItemID = recoveryItem.id
+                QuickAccessManager.shared.artifactDidBecomeReady(
+                    id: recoveryItem.id,
+                    url: artifact.url,
+                    isTemporary: true,
+                    warning: warning
+                )
+            }
+            // A recovery card is a second chance to export. It cannot satisfy
+            // an explicit save or consume the editor's only copy of its layers.
+            guard artifact.satisfiesDestination(for: request.intent) else {
+                errorMessage = warning ?? AppText.value("qaArtifactFailed", language: language)
+                completion?(false)
+                return
             }
             if !artifact.isTemporary {
                 recordPermanentCapture(
@@ -1631,40 +1871,85 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
                     imageHeight: imageHeight
                 )
             }
+            var deliveryError: String?
+            var copySucceeded = true
             if actions.copyToClipboard {
+                // A later screenshot or an unrelated Copy takes precedence
+                // while the file is still being encoded.
+                var canWrite = latestClipboardRequest == artifactID
+                    && clipboardGeneration == clipboardPasteboard.changeCount
                 #if DEBUG
-                let copied = testFailClipboardWrite ? false : SmartCaptureClipboard.copy(
-                    imageURL: artifact.url,
-                    artifactID: artifactID,
-                    captureID: request.captureID,
-                    to: clipboardPasteboard
-                )
-                #else
-                let copied = SmartCaptureClipboard.copy(
-                    imageURL: artifact.url,
-                    artifactID: artifactID,
-                    captureID: request.captureID,
-                    to: clipboardPasteboard
-                )
+                if testFailClipboardWrite { canWrite = false }
                 #endif
+                let copied = canWrite && SmartCaptureClipboard.copy(
+                    imageURL: artifact.url,
+                    artifactID: artifactID,
+                    captureID: request.captureID,
+                    to: clipboardPasteboard
+                )
                 if !copied {
-                    errorMessage = AppText.value("qaClipboardFailed", language: language)
-                    completion?(false)
-                    return
+                    copySucceeded = false
+                    deliveryError = AppText.value("qaClipboardFailed", language: language)
                 }
-                completion?(true)
-            } else {
-                completion?(true)
             }
-            if actions.openAnnotation,
-               let quickAccessItemID,
-               let item = QuickAccessManager.shared.items.first(where: { $0.id == quickAccessItemID }) {
-                _ = QuickAccessManager.shared.presentAnnotationEditor(for: item, language: language)
+            var annotationPresented = true
+            if actions.openAnnotation {
+                annotationPresented = false
+                if let deliveredQuickAccessItemID,
+                   let item = QuickAccessManager.shared.items.first(where: { $0.id == deliveredQuickAccessItemID }) {
+                    annotationPresented = QuickAccessManager.shared.presentAnnotationEditor(
+                        for: item,
+                        language: language
+                    )
+                }
+                if !annotationPresented {
+                    annotationPresented = presentIndependentAnnotation(
+                        image: image.value,
+                        artifact: artifact,
+                        mode: request.mode
+                    )
+                }
+                if !annotationPresented {
+                    deliveryError = AppText.value("scAnnotationOpenFailed", language: language)
+                }
             }
+            var pinSucceeded = true
             if actions.pinToScreen {
-                Task { _ = await QuickAccessManager.shared.pinScreenshot(url: artifact.url) }
+                let pinned: Bool
+                #if DEBUG
+                if let testPinScreenshot {
+                    pinned = await testPinScreenshot(artifact.url)
+                } else {
+                    pinned = await QuickAccessManager.shared.pinScreenshot(url: artifact.url) != nil
+                }
+                #else
+                pinned = await QuickAccessManager.shared.pinScreenshot(url: artifact.url) != nil
+                #endif
+                if !pinned {
+                    pinSucceeded = false
+                    if deliveryError == nil {
+                        deliveryError = AppText.value("scPinFailed", language: language)
+                    }
+                }
             }
-            errorMessage = warning
+            if let deliveryError, artifact.isTemporary, deliveredQuickAccessItemID == nil,
+               !(actions.openAnnotation && annotationPresented),
+               !(actions.pinToScreen && pinSucceeded),
+               !(actions.copyToClipboard && copySucceeded),
+               let recovery = QuickAccessManager.shared.addCaptureArtifactPlaceholder(
+                    artifactID: artifactID,
+                    captureID: request.captureID,
+                    url: artifact.url,
+                    thumbnail: QuickAccessManager.cgImageThumbnail(image.value),
+                    pixelWidth: imageWidth,
+                    pixelHeight: imageHeight
+               ) {
+                QuickAccessManager.shared.artifactDidBecomeReady(
+                    id: recovery.id, url: artifact.url, isTemporary: true, warning: deliveryError
+                )
+            }
+            errorMessage = deliveryError ?? warning
+            completion?(copySucceeded && annotationPresented && pinSucceeded)
 
         case .failure(let error):
             let message = AppText.value("qaArtifactFailed", language: language)
@@ -1674,8 +1959,67 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             errorMessage = message
             completion?(false)
             Self.logger.error(
-                "Smart capture artifact failed: \(error.localizedDescription, privacy: .public)"
+                "Smart capture artifact failed: \(error.localizedDescription, privacy: .private)"
             )
+        }
+    }
+
+    @discardableResult
+    private func presentIndependentAnnotation(
+        image: CGImage,
+        artifact: CapturedArtifactOutcome,
+        mode: CaptureMode
+    ) -> Bool {
+        #if DEBUG
+        if let testAnnotationPresenter {
+            return testAnnotationPresenter(image, artifact.url)
+        }
+        #endif
+        let id = UUID()
+        let language = self.language
+        let clipboard = clipboardPasteboard
+        let controller = SmartAnnotationWindowController(
+            image: image,
+            language: language,
+            onComplete: { _ in },
+            onClose: { [weak self] in
+                self?.annotationControllers.removeValue(forKey: id)
+            },
+            onCopyAndClose: { annotated in
+                SmartCaptureClipboard.copy(image: annotated, to: clipboard)
+            }
+        )
+        controller.onSaveRequest = { [weak self] annotated, completion in
+            guard let self else {
+                completion(false)
+                return
+            }
+            self.completeIndependentAnnotation(
+                annotated,
+                mode: mode,
+                completion: completion
+            )
+        }
+        annotationControllers[id] = controller
+        controller.show()
+        return true
+    }
+
+    /// A standalone editor is opened from a capture that may already be a
+    /// permanent file. Completing it therefore writes a new canonical copy
+    /// through the explicit-save path, never overwriting the source artifact.
+    func completeIndependentAnnotation(
+        _ image: CGImage,
+        mode: CaptureMode,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        let request = CaptureRequest(
+            mode: mode,
+            trigger: .menu,
+            intent: .annotatedSave
+        )
+        handleCapturedImage(image, request: request) { success in
+            completion?(success)
         }
     }
 
@@ -1726,7 +2070,8 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
                         image: sendableImage,
                         displayIndex: nil,
                         date: Date(),
-                        configuration: configuration
+                        configuration: configuration,
+                        retention: .preserve
                     )
                 }
                 await MainActor.run { [weak self] in
@@ -1741,7 +2086,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             } catch {
                 await MainActor.run { [weak self] in
                     Self.logger.error(
-                        "Quick copy auto save failed: \(error.localizedDescription, privacy: .public)"
+                        "Quick copy auto save failed: \(error.localizedDescription, privacy: .private)"
                     )
                     SmartCaptureToast.shared.showFailure(error: error, language: language)
                     self?.errorMessage = error.localizedDescription
@@ -1779,6 +2124,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     private func handleOCRCapture(_ image: CGImage) {
         let sendableImage = SendableScreenCaptureImage(value: image)
         let language = self.language
+        let generation = NSPasteboard.general.changeCount
         Task.detached(priority: .userInitiated) { [self] in
             do {
                 let request = VNRecognizeTextRequest()
@@ -1799,20 +2145,40 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
                         SmartCaptureToast.shared.showOCRNoText(language: language)
                         return
                     }
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(combined, forType: .string)
+                    guard Self.deliverOCRText(
+                        combined,
+                        expectedChangeCount: generation,
+                        to: .general
+                    ) else {
+                        SmartCaptureClipboard.showCopyFallback(combined, language: language)
+                        return
+                    }
                     SmartCaptureToast.shared.showOCRCopied(text: copied, language: language)
                 }
             } catch {
                 Task { @MainActor [weak self] in
                     Self.logger.error(
-                        "OCR recognition failed: \(error.localizedDescription, privacy: .public)"
+                        "OCR recognition failed: \(error.localizedDescription, privacy: .private)"
                     )
                     SmartCaptureToast.shared.showOCRFailed(error: error, language: language)
                     self?.errorMessage = error.localizedDescription
                 }
             }
         }
+    }
+
+    @MainActor
+    @discardableResult
+    static func deliverOCRText(
+        _ text: String,
+        expectedChangeCount: Int,
+        to pasteboard: NSPasteboard = .general
+    ) -> Bool {
+        SmartCaptureClipboard.copyText(
+            text,
+            expectedChangeCount: expectedChangeCount,
+            to: pasteboard
+        )
     }
 
     private func captureFullscreenAndHandleResult() async {
@@ -1823,18 +2189,31 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
                 guard let display = targetDisplay(from: content.displays) else {
                     throw ScreenCaptureError.noDisplayFound
                 }
-                image = try await captureDisplay(display, showsCursor: settings.showsCursor)
+                image = try await captureDisplay(
+                    display,
+                    showsCursor: settings.showsCursor,
+                    content: content
+                )
             } catch {
                 guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main,
                       let displayID = screen.displayID,
-                      let snapshot = SmartDisplaySnapshotCapture.capture(displayID: displayID) else {
+                      let snapshot = SmartDisplaySnapshotCapture.capture(
+                          displayID: displayID,
+                          on: screen,
+                          showsCursor: settings.showsCursor
+                      ) else {
                     throw error
                 }
                 image = snapshot
             }
             handleCapturedImage(
                 image,
-                request: CaptureRequest(mode: .fullscreen, trigger: .other, intent: .automatic)
+                request: CaptureRequest(
+                    mode: .fullscreen,
+                    trigger: .other,
+                    intent: .automatic,
+                    includesCursor: settings.showsCursor
+                )
             )
         } catch {
             errorMessage = error.localizedDescription
@@ -1942,7 +2321,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             pointPixelScale = CGFloat(filter.pointPixelScale)
         }
         return CaptureDisplayResolver.outputScale(
-            screenBackingScale: screen?.backingScaleFactor ?? 2,
+            screenBackingScale: screen?.backingScaleFactor ?? 1,
             pointPixelScale: pointPixelScale
         )
     }
@@ -1977,40 +2356,80 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         }
     }
 
-    private func deleteSmartCapture(at url: URL?, size: Int64) {
-        guard let url else { return }
-        do {
-            try FileManager.default.removeItem(at: url)
-            screenshotCount = max(0, screenshotCount - 1)
-            totalDiskUsage = max(0, totalDiskUsage - size)
-            diskUsageRevision += 1
-            if let item = captureHistory.first(where: { $0.url == url }) {
-                captureHistory = SmartCaptureHistoryStore.remove(item.id, from: captureHistory)
-                SmartCaptureHistoryStore.save(captureHistory)
+    func deleteHistoryItem(_ item: SmartCaptureHistoryItem) {
+        guard captureHistory.contains(item), !historyFileOperations.contains(item.id) else { return }
+        captureHistory = SmartCaptureHistoryStore.remove(item.id, from: captureHistory)
+        SmartCaptureHistoryStore.save(captureHistory)
+    }
+
+    func trashHistoryItem(_ item: SmartCaptureHistoryItem) {
+        guard captureHistory.contains(item), !historyFileOperations.contains(item.id) else { return }
+        let leaseManager = ClipboardArtifactLeaseManager.shared
+        leaseManager.synchronizeWithGeneralPasteboard()
+        guard !leaseManager.isReferencedByPasteboard(url: item.url),
+              QuickAccessManager.shared.canTrashFromHistory(item.url),
+              QuickAccessManager.shared.items.allSatisfy({
+                  $0.url.standardizedFileURL != item.url.standardizedFileURL ||
+                  ($0.fileOperationsAllowed && !$0.processingState.isProcessing && !$0.isWindowOpen)
+              }) else {
+            historyFileError = AppText.value("scHistoryFileBusy", language: language)
+            return
+        }
+        historyFileOperations.insert(item.id)
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try CaptureHistoryFile.trash(item) }
+            }.value
+            guard let self else { return }
+            self.historyFileOperations.remove(item.id)
+            switch result {
+            case .success:
+                guard self.captureHistory.contains(item) else { return }
+                self.deleteHistoryItem(item)
+                let cards = QuickAccessManager.shared
+                for card in cards.items where card.url.standardizedFileURL == item.url.standardizedFileURL {
+                    cards.dismissCard(id: card.id)
+                }
+                await self.refreshDiskUsage()
+            case .failure(let error):
+                self.historyFileError = error is CaptureHistoryFile.Failure
+                    ? AppText.value("scHistoryFileChanged", language: self.language)
+                    : AppText.value("scHistoryTrashFailed", language: self.language, error.localizedDescription)
             }
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
-    func deleteHistoryItem(_ item: SmartCaptureHistoryItem) {
-        if FileManager.default.fileExists(atPath: item.path) {
-            try? FileManager.default.removeItem(at: item.url)
+    func locateHistoryItem(_ item: SmartCaptureHistoryItem, at url: URL) {
+        guard captureHistory.contains(item), !historyFileOperations.contains(item.id) else { return }
+        historyFileOperations.insert(item.id)
+        Task { [weak self] in
+            let relocated = await Task.detached(priority: .userInitiated) {
+                try? CaptureHistoryFile.relocated(item, to: url)
+            }.value
+            guard let self else { return }
+            self.historyFileOperations.remove(item.id)
+            guard let index = self.captureHistory.firstIndex(of: item) else { return }
+            guard let relocated, !self.captureHistory.contains(where: {
+                $0.id != item.id && $0.url.standardizedFileURL == url.standardizedFileURL
+            }) else {
+                self.historyFileError = AppText.value("scHistoryRelocationFailed", language: self.language)
+                return
+            }
+            self.captureHistory[index] = relocated
+            SmartCaptureHistoryStore.save(self.captureHistory)
         }
-        captureHistory = SmartCaptureHistoryStore.remove(item.id, from: captureHistory)
-        SmartCaptureHistoryStore.save(captureHistory)
-        Task { await refreshDiskUsage() }
     }
 
     func revealHistoryItem(_ item: SmartCaptureHistoryItem) {
         NSWorkspace.shared.activateFileViewerSelecting([item.url])
     }
 
-    private func smartCaptureOutputFolder() -> String {
-        if settings.isOutputFolderValid { return settings.outputFolder }
-        let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Pictures")
-        let folder = pictures.appendingPathComponent("MacPilot Screenshots", isDirectory: true)
+    func smartCaptureOutputFolder() -> String {
+        // A missing user-selected volume is a failed save. Only a first-time
+        // user with no destination may implicitly use Pictures.
+        let selected = settings.outputFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !selected.isEmpty { return selected }
+        let folder = defaultCaptureOutputFolderURL()
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder.path
     }
@@ -2117,26 +2536,30 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
             return
         }
         if !hasScreenPermission {
-            hasScreenPermission = CGPreflightScreenCaptureAccess()
+            hasScreenPermission = preflightScreenPermission()
         }
         if !hasScreenPermission {
             isPermissionError = true
             errorMessage = ScreenCaptureError.permissionRequired.errorDescription
             return
         }
+        isPermissionError = false
+        guard !isLoopRunning else { return }
         startCaptureLoop()
     }
 
-    private func startCaptureLoop() {
+    private func startCaptureLoop(immediateCapture: Bool = true) {
         captureTask?.cancel()
         isLoopRunning = true
         captureTask = Task { [weak self] in
             guard let self, !Task.isCancelled, self.isRunning else { return }
-            // Immediate first capture when the loop starts.
-            await self.performCapture()
+            if immediateCapture {
+                // Immediate first capture only when the loop first starts.
+                await self.performCapture()
+            }
             while !Task.isCancelled {
-                let interval = self.settings.currentIntervalMinutes()
-                let next = Date().addingTimeInterval(TimeInterval(interval * 60))
+                let interval = self.settings.currentIntervalMinutes(at: self.currentDate)
+                let next = self.currentDate.addingTimeInterval(TimeInterval(interval * 60))
                 self.nextCaptureDate = next
                 do {
                     try await Task.sleep(for: .seconds(interval * 60))
@@ -2158,7 +2581,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
 
     private func restartLoopIfRunning() {
         guard isLoopRunning else { return }
-        startCaptureLoop()
+        startCaptureLoop(immediateCapture: false)
     }
 
     // MARK: - Manual capture
@@ -2166,7 +2589,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     func captureNow() {
         guard !isCapturing else { return }
         if !hasScreenPermission {
-            hasScreenPermission = CGPreflightScreenCaptureAccess()
+            hasScreenPermission = preflightScreenPermission()
             if !hasScreenPermission {
                 isPermissionError = true
                 errorMessage = ScreenCaptureError.permissionRequired.errorDescription
@@ -2196,17 +2619,24 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         defer { isCapturing = false }
 
         do {
-            let saved = try await captureAndSaveAllDisplays()
+            let batch = try await captureAndSaveAllDisplays()
+            let saved = batch.savedImages
             guard !Task.isCancelled else { return }
             if !saved.isEmpty {
-                lastCaptureDate = Date()
+                lastCaptureDate = currentDate
                 let savedBytes = saved.reduce(Int64(0)) { $0 + $1.size }
                 lastCaptureSize = savedBytes
                 captureCount += 1
                 screenshotCount += saved.count
                 totalDiskUsage += savedBytes
                 diskUsageRevision += 1
-                errorMessage = nil
+                errorMessage = batch.missingDisplayIDs.isEmpty
+                    ? nil
+                    : AppText.value("scCompositeMissingDisplays", language: language)
+                        .replacingOccurrences(
+                            of: "{displays}",
+                            with: batch.missingDisplayIDs.map(String.init).joined(separator: ", ")
+                        )
                 isPermissionError = false
             }
             await cleanupOldScreenshots()
@@ -2216,7 +2646,7 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         }
     }
 
-    private func captureAndSaveAllDisplays() async throws -> [ScreenCaptureSavedImage] {
+    private func captureAndSaveAllDisplays() async throws -> ScreenCaptureScheduledBatch {
         let saveConfiguration = ScreenCaptureSaveConfiguration(
             outputFolder: settings.outputFolder,
             imageFormat: settings.imageFormat,
@@ -2230,7 +2660,8 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         // after each display is written.
         let showsCursor = settings.showsCursor
         let screens = settings.captureAllDisplays ? NSScreen.screens : [NSScreen.main].compactMap { $0 }
-        let savedImages = try await ScreenCaptureImageCapturePipeline.captureAndSave(
+        let captureDate = currentDate
+        let batch = try await ScreenCaptureImageCapturePipeline.captureAndSave(
             displayIndices: screens.indices,
             multiDisplay: screens.count > 1,
             capture: { index in
@@ -2245,22 +2676,44 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
                 try ScreenCaptureStorage.save(
                     image: SendableScreenCaptureImage(value: image),
                     displayIndex: displayIndex,
-                    date: Date(),
-                    configuration: saveConfiguration
+                    date: captureDate,
+                    configuration: saveConfiguration,
+                    retention: .scheduled
                 )
             }
         )
-        guard !savedImages.isEmpty else { throw ScreenCaptureError.noDisplayFound }
-        return savedImages
+        let missingDisplayIDs = batch.missingDisplayIndices.compactMap { index in
+            screens.indices.contains(index) ? screens[index].displayID : nil
+        }
+        guard !batch.savedImages.isEmpty else {
+            if screens.count > 1, !missingDisplayIDs.isEmpty {
+                throw CaptureCompositeError.missingSnapshots(missingDisplayIDs.sorted())
+            }
+            throw ScreenCaptureError.noDisplayFound
+        }
+        return ScreenCaptureScheduledBatch(
+            savedImages: batch.savedImages,
+            missingDisplayIDs: missingDisplayIDs
+        )
     }
 
-    private func captureDisplay(_ display: SCDisplay, showsCursor: Bool) async throws -> CGImage {
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+    private func captureDisplay(
+        _ display: SCDisplay,
+        showsCursor: Bool,
+        content: SCShareableContent
+    ) async throws -> CGImage {
+        let chromeIDs = CaptureChromeWindowRegistry.shared.excludedWindowIDs()
+        let excludedWindows = content.windows.filter { chromeIDs.contains($0.windowID) }
+        let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
         let configuration = SCStreamConfiguration()
         configuration.queueDepth = SnapzyCaptureConfiguration.singleFrameQueueDepth
         configuration.showsCursor = showsCursor
         configuration.scalesToFit = true
-        let (width, height) = pixelSize(for: display)
+        var pointPixelScale: CGFloat?
+        if #available(macOS 14.0, *) {
+            pointPixelScale = CGFloat(filter.pointPixelScale)
+        }
+        let (width, height) = pixelSize(for: display, pointPixelScale: pointPixelScale)
         configuration.width = width
         configuration.height = height
         if #available(macOS 14.2, *) {
@@ -2277,34 +2730,42 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
         )
     }
 
-    /// Returns pixel dimensions for the given display, honouring the backing scale factor.
-    private func pixelSize(for display: SCDisplay) -> (width: Int, height: Int) {
-        for screen in NSScreen.screens {
-            let frame = screen.frame
-            if abs(frame.width - CGFloat(display.width)) < 2 && abs(frame.height - CGFloat(display.height)) < 2 {
-                let scale = screen.backingScaleFactor
-                return (Int(frame.width * scale), Int(frame.height * scale))
-            }
+    /// Returns pixel dimensions for the given display, matching by display ID
+    /// and preferring ScreenCaptureKit's point-to-pixel scale.
+    private func pixelSize(
+        for display: SCDisplay,
+        pointPixelScale: CGFloat? = nil
+    ) -> (width: Int, height: Int) {
+        guard let screen = NSScreen.screens.first(where: { $0.displayID == display.displayID }) else {
+            // SCDisplay dimensions are already in pixels; never assume Retina.
+            return (max(1, display.width), max(1, display.height))
         }
-        // Fallback: assume retina.
-        return (display.width * 2, display.height * 2)
+        let info = CaptureScreenInfo(
+            displayID: display.displayID,
+            frame: screen.frame,
+            backingScaleFactor: screen.backingScaleFactor,
+            pixelWidth: display.width,
+            pixelHeight: display.height
+        )
+        let size = CaptureDisplayResolver.pixelSize(for: info, pointPixelScale: pointPixelScale)
+        return (max(1, Int(size.width)), max(1, Int(size.height)))
     }
 
     // MARK: - Disk usage & cleanup
 
     func refreshDiskUsage() async {
         while !Task.isCancelled {
-            guard settings.isOutputFolderValid else {
+            let originalFolder = settings.outputFolder
+            guard let folder = effectiveCaptureFolderURL() else {
                 totalDiskUsage = 0
                 screenshotCount = 0
                 return
             }
-            let folder = settings.outputFolder
             let revision = diskUsageRevision
             let statistics = await Task.detached(priority: .utility) {
-                ScreenCaptureStorage.statistics(at: URL(fileURLWithPath: folder))
+                ScreenCaptureStorage.statistics(at: folder)
             }.value
-            guard settings.outputFolder == folder else { continue }
+            guard settings.outputFolder == originalFolder else { continue }
             guard diskUsageRevision == revision else { continue }
             totalDiskUsage = statistics.bytes
             screenshotCount = statistics.count
@@ -2314,14 +2775,27 @@ final class ScreenCaptureModel: ObservableObject, ManagedFeature {
     }
 
     func cleanupOldScreenshots() async {
-        guard settings.maxRetentionDays > 0, settings.isOutputFolderValid else { return }
-        let folder = settings.outputFolder
+        guard settings.maxRetentionDays > 0,
+              let folder = effectiveCaptureFolderURL() else { return }
+        let originalFolder = settings.outputFolder
         let cutoff = settings.maxRetentionDays
         let revision = diskUsageRevision
         let deleted = await Task.detached(priority: .utility) {
-            await ScreenCaptureStorage.cleanup(folder: folder, maximumAgeInDays: cutoff)
+            await ScreenCaptureStorage.cleanup(folder: folder.path, maximumAgeInDays: cutoff)
         }.value
-        guard settings.outputFolder == folder, deleted.count > 0 else { return }
+        guard settings.outputFolder == originalFolder, deleted.count > 0 else { return }
+        let deletedURLs = Set(deleted.deletedURLs.map(ScreenCaptureStorage.canonicalFileURL))
+        let deletedHistoryPaths = captureHistory
+            .filter { deletedURLs.contains(ScreenCaptureStorage.canonicalFileURL($0.url)) }
+            .map(\.path)
+        for path in deletedHistoryPaths {
+            SmartCaptureHistoryStore.remove(path: path)
+        }
+        captureHistory = SmartCaptureHistoryStore.entries()
+        for item in QuickAccessManager.shared.items
+        where deletedURLs.contains(ScreenCaptureStorage.canonicalFileURL(item.url)) {
+            QuickAccessManager.shared.removeItem(id: item.id)
+        }
         guard diskUsageRevision == revision else {
             await refreshDiskUsage()
             return
@@ -2356,6 +2830,10 @@ struct ScreenCaptureView: View {
     @State private var resetFailureMessage: String?
     @State private var imageHostingCredential: ImageHostingCredentialDraft?
     @State private var imageHostingCredentialMessage: String?
+    @State private var pendingCredentialRemoval: ImageHostingProvider?
+    @State private var showingQuickAccessSettings = false
+    @State private var storageRefreshID = UUID()
+    @State private var refreshingStorage = false
     @State private var postCaptureMode: CaptureMode = .area
 
     init(
@@ -2388,6 +2866,19 @@ struct ScreenCaptureView: View {
                     qualityCard
                     historyCard
                     statusCard
+                        .onReceive(NotificationCenter.default.publisher(for: SmartCaptureHistoryStore.externalChangeNotification)) { _ in
+                            storageRefreshID = UUID()
+                        }
+                        .task(id: storageRefreshID) {
+                            // Coalesce a burst of card saves while Settings is
+                            // visible. No background polling of the output folder.
+                            let request = storageRefreshID
+                            refreshingStorage = true
+                            defer { if request == storageRefreshID { refreshingStorage = false } }
+                            do { try await Task.sleep(for: .milliseconds(300)) }
+                            catch { return }
+                            await capture.refreshDiskUsage()
+                        }
                 }
                 .padding(.horizontal, 36)
                 .padding(.bottom, 30)
@@ -2406,6 +2897,9 @@ struct ScreenCaptureView: View {
         }
         .sheet(isPresented: $openShortcutEditor) {
             SmartCaptureShortcutListEditor(capture: capture)
+        }
+        .sheet(isPresented: $showingQuickAccessSettings) {
+            QuickAccessSettingsView(capture: capture, language: appModel.language)
         }
     }
 
@@ -2468,11 +2962,15 @@ struct ScreenCaptureView: View {
                 set: { capture.setCopyAfterCapture($0) }
             ))
             .toggleStyle(.checkbox)
-            Toggle(t("scShowQuickAccess"), isOn: Binding(
-                get: { capture.settings.showQuickAccess },
-                set: { capture.setShowQuickAccess($0) }
-            ))
-            .toggleStyle(.checkbox)
+            HStack {
+                Toggle(t("scShowQuickAccess"), isOn: Binding(
+                    get: { capture.settings.showQuickAccess },
+                    set: { capture.setShowQuickAccess($0) }
+                ))
+                .toggleStyle(.checkbox)
+                Spacer()
+                Button(t("scConfigureQuickAccess")) { showingQuickAccessSettings = true }
+            }
             Toggle(t("scPinAfterSmartCapture"), isOn: Binding(
                 get: { capture.settings.pinAfterCapture },
                 set: { capture.setPinAfterCapture($0) }
@@ -2602,7 +3100,17 @@ struct ScreenCaptureView: View {
             HStack {
                 Text(t("scPostCaptureModeLabel"))
                 Spacer()
-                Picker("", selection: $postCaptureMode) {
+                Menu(t("scActionPresets")) {
+                    ForEach(ScreenCaptureActionPreset.allCases, id: \.self) { preset in
+                        if let actions = preset.actions(for: postCaptureMode) {
+                            Button(t(preset.titleKey)) {
+                                capture.setPerModePostCaptureActions(actions, for: postCaptureMode)
+                            }
+                        }
+                    }
+                }
+                .fixedSize()
+                Picker(t("scPostCaptureModeLabel"), selection: $postCaptureMode) {
                     ForEach(Self.configurablePostCaptureModes, id: \.self) { mode in
                         Text(postCaptureModeLabel(mode)).tag(mode)
                     }
@@ -2611,6 +3119,16 @@ struct ScreenCaptureView: View {
                 .frame(width: 220)
             }
 
+            let summary = selectedPostCaptureActions().summaryKeys(for: postCaptureMode)
+            if summary.isEmpty {
+                Label(t("scActionsEmpty"), systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else {
+                Text(t("scActionSummary", summary.map { t($0) }.joined(separator: " · ")))
+                    .font(.callout.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Toggle(t("scPostCaptureFollowGlobal"), isOn: Binding(
                 get: {
                     capture.settings.postCaptureConfiguration
@@ -2824,11 +3342,26 @@ struct ScreenCaptureView: View {
                         .foregroundStyle(cloudManager.hasCredential ? .green : .secondary)
                         if cloudManager.hasCredential {
                             Button(t("scImageHostingTokenClear")) {
-                                if !cloudManager.clearCredential() {
-                                    imageHostingCredentialMessage = t("scImageHostingCredentialSaveFailed")
-                                }
+                                pendingCredentialRemoval = provider
                             }
                             .buttonStyle(.link)
+                            .confirmationDialog(
+                                t("scImageHostingClearQuestion", t(provider.titleKey)),
+                                isPresented: Binding(
+                                    get: { pendingCredentialRemoval != nil },
+                                    set: { if !$0 { pendingCredentialRemoval = nil } }
+                                ),
+                                titleVisibility: .visible,
+                                presenting: pendingCredentialRemoval
+                            ) { selectedProvider in
+                                Button(t("scImageHostingTokenClear"), role: .destructive) {
+                                    guard selectedProvider == cloudManager.settings.provider,
+                                          selectedProvider == capture.settings.imageHosting.provider else { return }
+                                    imageHostingCredentialMessage = cloudManager.clearCredential()
+                                        ? nil : t("scImageHostingCredentialClearFailed")
+                                }
+                                Button(t("cancel"), role: .cancel) {}
+                            }
                         }
                     }
                     if let imageHostingCredentialMessage {
@@ -2845,6 +3378,14 @@ struct ScreenCaptureView: View {
                     }
                 }
 
+                if capture.settings.imageHosting.isConfigured {
+                    let hosting = capture.settings.imageHosting
+                    Label(t("scImageHostingDestination", t(provider.titleKey),
+                            hosting.repositoryOwner, hosting.repositoryName, hosting.branch,
+                            hosting.normalizedDirectory), systemImage: "arrow.up.circle")
+                        .font(.caption)
+                        .textSelection(.enabled)
+                }
                 Text(t("scImageHostingConfiguredHint"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -3138,8 +3679,18 @@ struct ScreenCaptureView: View {
 
     private var statusCard: some View {
         SettingsCard {
-            Text(t("scStatus"))
-                .font(.headline)
+            HStack {
+                Text(t("scStatus")).font(.headline)
+                Spacer()
+                if refreshingStorage { ProgressView().controlSize(.small) }
+                Button {
+                    storageRefreshID = UUID()
+                } label: {
+                    Label(t("scStorageRefresh"), systemImage: "arrow.clockwise")
+                }
+                .disabled(refreshingStorage)
+                .help(t("scStorageScope"))
+            }
 
             if !capture.hasScreenPermission {
                 Label(t("scPermissionRequired"), systemImage: "exclamationmark.triangle.fill")
@@ -3182,6 +3733,7 @@ struct ScreenCaptureView: View {
                 statusItem(t("scStatusRunning"), value: capture.isLoopRunning ? t("scYes") : t("scNo"))
                 statusItem(t("scCaptureCount"), value: "\(capture.captureCount)")
                 statusItem(t("scScreenshotCount"), value: "\(capture.screenshotCount)")
+                    .help(t("scStorageScope"))
             }
 
             HStack(spacing: 24) {
@@ -3222,43 +3774,129 @@ struct ScreenCaptureView: View {
             } else {
                 LazyVStack(spacing: 8) {
                     ForEach(capture.captureHistory) { item in
-                        HStack(spacing: 10) {
-                            SmartCaptureHistoryThumbnail(url: item.url, kind: item.kind)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.url.lastPathComponent)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                HStack(spacing: 5) {
-                                    Text(historyKindLabel(item.kind))
-                                    if let duration = item.duration, duration > 0 {
-                                        Text("· \(formatMediaDuration(duration))")
-                                    }
-                                    Text("· \(item.width) × \(item.height) · \(ByteCountFormatter.string(fromByteCount: item.byteCount, countStyle: .file))")
-                                }
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                Text(item.date.formatted(.dateTime.month().day().hour().minute().locale(appModel.language.locale)))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if item.kind.isMedia {
-                                Button(t("scEditMedia")) { capture.editHistoryItem(item) }
-                                    .buttonStyle(.bordered)
-                            } else {
-                                Button(t("scReveal")) { capture.revealHistoryItem(item) }
-                                    .buttonStyle(.bordered)
-                            }
-                            Button(role: .destructive) { capture.deleteHistoryItem(item) } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                        .padding(.vertical, 4)
+                        ScreenCaptureHistoryRow(capture: capture, item: item, language: appModel.language)
                     }
                 }
             }
+        }
+        .alert(t("scHistoryActionFailed"), isPresented: Binding(
+            get: { capture.historyFileError != nil },
+            set: { if !$0 { capture.historyFileError = nil } }
+        )) {
+            Button(t("scShortcutDone"), role: .cancel) { capture.historyFileError = nil }
+        } message: {
+            Text(capture.historyFileError ?? "")
+        }
+    }
+
+    private func statusItem(_ label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(.body, design: .monospaced))
+        }
+    }
+}
+
+private struct ScreenCaptureHistoryRow: View {
+    @ObservedObject var capture: ScreenCaptureModel
+    let item: SmartCaptureHistoryItem
+    let language: AppLanguage
+    @State private var status: CaptureHistoryFileStatus?
+    @State private var locating = false
+    @State private var confirmingTrash = false
+    @State private var refreshID = UUID()
+
+    private var canRead: Bool { status == .available || status == .unverified }
+    private func t(_ key: String) -> String { AppText.value(key, language: language) }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if canRead {
+                SmartCaptureHistoryThumbnail(url: item.url, kind: item.kind)
+                    .id(item.fileIdentity)
+            } else {
+                Image(systemName: "photo.badge.exclamationmark")
+                    .frame(width: 100, height: 68)
+                    .foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.url.lastPathComponent)
+                    .font(.system(.caption, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                HStack(spacing: 5) {
+                    Text(historyKindLabel(item.kind))
+                    if let duration = item.duration, duration > 0 {
+                        Text("· \(formatMediaDuration(duration))")
+                    }
+                    Text("· \(item.width) × \(item.height) · \(ByteCountFormatter.string(fromByteCount: item.byteCount, countStyle: .file))")
+                }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if status == .unavailable || status == .changed {
+                    Text(t(status == .changed ? "scHistoryChanged" : "scHistoryUnavailable"))
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                Text(item.date.formatted(.dateTime.month().day().hour().minute().locale(language.locale)))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if canRead {
+                if item.kind.isMedia {
+                    Button(t("scEditMedia")) { capture.editHistoryItem(item) }
+                } else {
+                    Button(t("scReveal")) { capture.revealHistoryItem(item) }
+                }
+            } else if status != nil {
+                Button(t("scHistoryLocate")) { locating = true }
+            }
+            Menu {
+                Button(t("scHistoryRemoveOnly")) { capture.deleteHistoryItem(item) }
+                Button(t("scHistoryRefresh")) { refreshID = UUID() }
+                if status == .unverified {
+                    Button(t("scHistoryLocate")) { locating = true }
+                }
+                if status == .available {
+                    Divider()
+                    Button(t("scHistoryTrash"), role: .destructive) { confirmingTrash = true }
+                }
+            } label: {
+                Label(t("scHistoryOptions"), systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(t("scHistoryRemoveHint"))
+        }
+        .padding(.vertical, 4)
+        .disabled(capture.historyFileOperations.contains(item.id))
+        .confirmationDialog(
+            AppText.value("scHistoryTrashQuestion", language: language, item.url.lastPathComponent),
+            isPresented: $confirmingTrash, titleVisibility: .visible
+        ) {
+            Button(t("scHistoryTrash"), role: .destructive) { capture.trashHistoryItem(item) }
+            Button(t("cancel"), role: .cancel) {}
+        } message: {
+            Text(item.url.path)
+        }
+        .fileImporter(isPresented: $locating, allowedContentTypes: [item.kind == .video ? .movie : .image]) { result in
+            if case .success(let url) = result { capture.locateHistoryItem(item, at: url) }
+        }
+        .onChange(of: item) { _, _ in refreshID = UUID() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+            refreshID = UUID()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
+            refreshID = UUID()
+        }
+        .task(id: refreshID) {
+            let snapshot = item
+            let result = await Task.detached(priority: .utility) { CaptureHistoryFileStatus.check(snapshot) }.value
+            guard !Task.isCancelled else { return }
+            status = result
         }
     }
 
@@ -3271,18 +3909,8 @@ struct ScreenCaptureView: View {
     }
 
     private func formatMediaDuration(_ duration: TimeInterval) -> String {
-        let totalSeconds = max(0, Int(duration.rounded()))
+        let totalSeconds = max(0, Int(exactly: duration.rounded()) ?? 0)
         return String(format: "%d:%02d", totalSeconds / 60, totalSeconds % 60)
-    }
-
-    private func statusItem(_ label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(.body, design: .monospaced))
-        }
     }
 }
 
@@ -3308,7 +3936,9 @@ private struct SmartCaptureHistoryThumbnail: View {
         .frame(width: 100, height: 68)
         .clipShape(RoundedRectangle(cornerRadius: 7))
         .task(id: url) {
-            if let thumbnail = await SmartCaptureThumbnail.load(url: url) {
+            let thumbnail = await SmartCaptureThumbnail.load(url: url)
+            guard !Task.isCancelled else { return }
+            if let thumbnail {
                 image = NSImage(
                     cgImage: thumbnail,
                     size: NSSize(width: thumbnail.width, height: thumbnail.height)
@@ -3368,10 +3998,7 @@ private struct SmartCaptureShortcutListEditor: View {
 
             HStack {
                 Spacer()
-                Button(AppText.value("cancel", language: appModel.language), role: .cancel) {
-                    dismiss()
-                }
-                Button(AppText.value("scConfirm", language: appModel.language)) {
+                Button(AppText.value("scShortcutDone", language: appModel.language)) {
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -3454,6 +4081,15 @@ private struct SmartCaptureShortcutEditor: View {
                     .font(.caption)
                     .foregroundStyle(.red)
             }
+            if reservedBySelection {
+                Text(AppText.value("scSelectionShortcutReserved", language: appModel.language))
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if conflictsWithCard {
+                Text(AppText.value("scQAKeyConflict", language: appModel.language))
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
             if let conflict = candidateConflicts.first {
                 HStack(spacing: 8) {
                     Text(AppText.value(conflict.titleKey, language: appModel.language))
@@ -3484,6 +4120,8 @@ private struct SmartCaptureShortcutEditor: View {
                     .disabled(
                         recordedKeyCode == nil
                             || candidateBinding.validationError != nil
+                            || reservedBySelection
+                            || conflictsWithCard
                             || !candidateConflicts.isEmpty
                             || duplicateKind != nil
                     )
@@ -3513,6 +4151,18 @@ private struct SmartCaptureShortcutEditor: View {
 
     private var candidateConflicts: [SmartCaptureSystemShortcutConflict] {
         SmartCaptureSystemShortcutDetector.conflicts(for: candidateBinding)
+    }
+
+    private var reservedBySelection: Bool {
+        kind == .postSelectionPin && candidateBinding.conflictsWithSelectionAction
+    }
+
+    private var conflictsWithCard: Bool {
+        guard kind != .postSelectionPin,
+              let action = QuickAccessActionShortcutStore.shared.action(matching: candidateBinding.cardShortcut) else {
+            return false
+        }
+        return QuickAccessActionConfigurationStore.shared.isEnabled(action)
     }
 
     private var duplicateKind: ScreenCaptureShortcutKind? {

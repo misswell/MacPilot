@@ -79,7 +79,18 @@ struct PostCaptureActionSet: Codable, Equatable, Sendable {
     ) -> PostCaptureActionSet {
         switch intent {
         case .automatic:
-            return perMode[mode.rawValue] ?? global
+            let resolved = perMode[mode.rawValue] ?? global
+            guard resolved.isEmpty else { return resolved }
+            // Never discard a capture silently when every automatic action is
+            // off. Keep the result in a Quick Access card so it can be saved
+            // or copied after the fact.
+            return PostCaptureActionSet(
+                saveToDisk: false,
+                copyToClipboard: false,
+                showQuickAccess: true,
+                pinToScreen: false,
+                openAnnotation: false
+            )
         case .explicitSave, .annotatedSave:
             // An explicit save must always produce a canonical permanent file,
             // regardless of the automatic-save preference.

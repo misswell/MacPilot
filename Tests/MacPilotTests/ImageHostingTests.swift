@@ -101,6 +101,20 @@ private final class RecordingUploadURLProtocol: URLProtocol {
 }
 
 struct ImageHostingTests {
+    @Test func cancelledUploadStopsBeforeReadingOrSendingAnImage() async throws {
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await ImageHostingUploadClient().upload(
+                fileURL: URL(fileURLWithPath: "/unavailable-\(UUID().uuidString).dat"),
+                configuration: ImageHostingSettings(
+                    isEnabled: true, repositoryOwner: "example", repositoryName: "captures"
+                ),
+                credential: "fixture"
+            )
+        }
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+    }
+
     @Test func aDraftCannotBeSavedUnderAnotherProvider() {
         let draft = ImageHostingCredentialDraft(provider: .github, text: "  draft  ")
         #expect(draft.credential(for: .github) == "draft")

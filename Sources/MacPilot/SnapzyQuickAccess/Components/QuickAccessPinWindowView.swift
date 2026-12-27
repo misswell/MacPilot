@@ -141,7 +141,7 @@ struct QuickAccessPinWindowView: View {
     HStack(spacing: PinnedScreenshotChromeStyle.controlSpacing) {
       control(
         systemName: "lock.open",
-        help: L10n.QuickAccess.lockPinnedWindow,
+        help: AppText.value("qaPinLock", language: state.language),
         action: toggleLock
       )
 
@@ -149,7 +149,7 @@ struct QuickAccessPinWindowView: View {
         dragControl(fileURL: fileURL)
       }
 
-      control(systemName: "xmark", help: L10n.PreferencesQuickAccess.unpinAction, action: onClose)
+      control(systemName: "xmark", help: AppText.value("qaActionUnpin", language: state.language), action: onClose)
     }
     .modifier(PinCapsule())
   }
@@ -175,6 +175,8 @@ struct QuickAccessPinWindowView: View {
       fileURL: fileURL,
       image: state.image ?? state.thumbnail ?? NSImage(),
       thumbnail: state.thumbnail ?? state.image ?? NSImage(),
+      requiresImageExport: state.requiresImageExport,
+      language: state.language,
       onDragStateChanged: { isFileDragActive = $0 }
     )
     .frame(width: PinnedScreenshotChromeStyle.controlSide, height: PinnedScreenshotChromeStyle.controlSide)
@@ -184,8 +186,8 @@ struct QuickAccessPinWindowView: View {
         .foregroundStyle(PinnedScreenshotChromeStyle.capsuleGlyph)
         .allowsHitTesting(false)
     }
-    .help(L10n.AnnotateUI.dragToAppHelp)
-    .accessibilityLabel(L10n.AnnotateUI.dragToAppHelp)
+    .help(AppText.value("qaPinDragToApp", language: state.language))
+    .accessibilityLabel(AppText.value("qaPinDragToApp", language: state.language))
   }
 
   // MARK: - Locked chrome
@@ -199,7 +201,7 @@ struct QuickAccessPinWindowView: View {
       if state.isPointerInLockHotspot {
         control(
           systemName: "lock.fill",
-          help: L10n.QuickAccess.unlockPinnedWindow,
+          help: AppText.value("qaPinUnlock", language: state.language),
           action: toggleLock
         )
         .modifier(PinCapsule())
@@ -221,7 +223,7 @@ struct QuickAccessPinWindowView: View {
     Group {
       if showsZoomHUD {
         HStack(spacing: 0) {
-          hudControl(systemName: "minus", help: L10n.QuickAccess.zoomOutPinnedWindow) {
+          hudControl(systemName: "minus", help: AppText.value("qaPinZoomOut", language: state.language)) {
             stepZoom(-PinnedScreenshotChromeStyle.zoomHUDStep)
           }
 
@@ -235,10 +237,10 @@ struct QuickAccessPinWindowView: View {
               .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
-          .help(L10n.QuickAccess.fitPinnedWindow)
-          .accessibilityLabel(L10n.QuickAccess.zoomPinnedWindow)
+          .help(AppText.value("qaPinZoomFit", language: state.language))
+          .accessibilityLabel(AppText.value("qaPinZoom", language: state.language))
 
-          hudControl(systemName: "plus", help: L10n.QuickAccess.zoomInPinnedWindow) {
+          hudControl(systemName: "plus", help: AppText.value("qaPinZoomIn", language: state.language)) {
             stepZoom(PinnedScreenshotChromeStyle.zoomHUDStep)
           }
         }
