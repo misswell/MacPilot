@@ -36,38 +36,68 @@ final class DisplayRecoveryClient: DisplayRecoverySending {
     }
 
     func send(_ request: DisplayControlRequest) async throws -> DisplayControlResponse {
+        try Task.checkCancellation()
         let request = request.isMutation ? request.identifyingOperation(request.operationID ?? UUID()) : request
         let deadline = ContinuousClock.now + .seconds(90)
         let initial: DisplayControlResponse
-        do { initial = try await exchange(request) }
+        do {
+            initial = try await exchange(request)
+            try Task.checkCancellation()
+        }
         catch {
+            try Task.checkCancellation()
             guard request.isMutation, let id = request.operationID,
-                  (error as? DisplayRecoveryClientError) == .timeout else { throw error }
-            // An XPC timeout does not cancel the helper's operation. Query the
-            // same durable identity rather than retrying the mutation.
+                  let failure = error as? DisplayRecoveryClientError,
+                  failure == .timeout || failure == .unavailable else { throw error }
+            // Losing the reply does not cancel the helper's operation. Query
+            // its durable identity rather than resending the mutation.
             return try await poll(id, deadline: deadline)
         }
-        // Old helpers omit the optional fields and keep their synchronous reply.
-        guard initial.operationStatus == .accepted, let id = request.operationID else { return initial }
-        return try await poll(id, deadline: deadline)
+        guard let id = request.operationID, request.isMutation || request.command == .status else { return initial }
+        // Only an immediate mutation reply can be a legacy synchronous reply.
+        if request.isMutation, initial.operationID == nil, initial.operationStatus == nil { return initial }
+        try validate(initial, operationID: id)
+        if initial.operationStatus == .accepted { return try await poll(id, deadline: deadline) }
+        return initial
     }
 
     private func poll(_ id: UUID, deadline: ContinuousClock.Instant) async throws -> DisplayControlResponse {
+        var consecutiveFailures = 0
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
+            let response: DisplayControlResponse
             do {
-                let response = try await exchange(.init(command: .status, operationID: id))
-                guard response.operationID == id || response.operationStatus == nil else {
-                    throw DisplayRecoveryClientError.invalidResponse
-                }
-                if response.operationStatus != .accepted { return response }
-            } catch is CancellationError { throw CancellationError() }
-            catch {
-                if (error as? DisplayRecoveryClientError) == .invalidResponse { throw error }
+                response = try await exchange(.init(command: .status, operationID: id), deadline: deadline)
+            } catch {
+                try Task.checkCancellation()
+                guard let failure = error as? DisplayRecoveryClientError,
+                      failure == .timeout || failure == .unavailable else { throw error }
+                guard ContinuousClock.now < deadline else { throw DisplayRecoveryClientError.timeout }
+                consecutiveFailures += 1
+                guard consecutiveFailures < 3 else { throw failure }
+                try await pauseBeforePoll(consecutiveFailures == 1 ? .milliseconds(250) : .milliseconds(500),
+                                          deadline: deadline)
+                continue
             }
-            try await Task.sleep(for: .milliseconds(250))
+            try Task.checkCancellation()
+            try validate(response, operationID: id)
+            consecutiveFailures = 0
+            if response.operationStatus != .accepted { return response }
+            try await pauseBeforePoll(.milliseconds(250), deadline: deadline)
         }
         throw DisplayRecoveryClientError.timeout
+    }
+
+    private func validate(_ response: DisplayControlResponse, operationID: UUID) throws {
+        guard response.operationID == operationID, response.operationStatus != nil else {
+            throw DisplayRecoveryClientError.invalidResponse
+        }
+    }
+
+    private func pauseBeforePoll(_ duration: Duration, deadline: ContinuousClock.Instant) async throws {
+        let remaining = ContinuousClock.now.duration(to: deadline)
+        guard remaining > .zero else { throw DisplayRecoveryClientError.timeout }
+        try await Task.sleep(for: min(duration, remaining))
     }
 
     static func timeout(for command: DisplayControlCommand) -> Duration {
@@ -79,12 +109,25 @@ final class DisplayRecoveryClient: DisplayRecoverySending {
         }
     }
 
-    private func exchange(_ request: DisplayControlRequest) async throws -> DisplayControlResponse {
+    private func exchange(
+        _ request: DisplayControlRequest,
+        deadline: ContinuousClock.Instant? = nil
+    ) async throws -> DisplayControlResponse {
+        try Task.checkCancellation()
         if let exchangeOverride { return try await exchangeOverride(request) }
 
         let data = try JSONEncoder().encode(request)
-        let timeout = timeout ?? Self.timeout(for: request.command)
+        let configuredTimeout = timeout ?? Self.timeout(for: request.command)
+        let callTimeout: Duration
+        if let deadline {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { throw DisplayRecoveryClientError.timeout }
+            callTimeout = min(configuredTimeout, remaining)
+        } else {
+            callTimeout = configuredTimeout
+        }
         return try await withCheckedThrowingContinuation { continuation in
+            guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
             let connection = connectionFactory()
             connection.remoteObjectInterface = NSXPCInterface(with: DisplayRecoveryXPC.self)
             let call = PendingCall(connection: connection, continuation: continuation)
@@ -93,9 +136,10 @@ final class DisplayRecoveryClient: DisplayRecoverySending {
             connection.resume()
             let proxy = connection.remoteObjectProxyWithErrorHandler(Self.errorHandler(for: call)) as? DisplayRecoveryXPC
             guard let proxy else { call.finish(.failure(DisplayRecoveryClientError.unavailable)); return }
+            guard !Task.isCancelled else { call.finish(.failure(CancellationError())); return }
             proxy.execute(data, reply: Self.replyHandler(for: call))
             call.timeout = Task { @MainActor in
-                do { try await Task.sleep(for: timeout) } catch { return }
+                do { try await Task.sleep(for: callTimeout) } catch { return }
                 call.finish(.failure(DisplayRecoveryClientError.timeout))
             }
         }

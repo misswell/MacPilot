@@ -129,6 +129,311 @@ struct DisplayControlIntegrationTests {
         #expect(!client.requests.contains { $0.command == .heartbeat })
     }
 
+    @Test func failedReleaseRemainsAnExitBarrierAndRetriesWithoutRenewingTheOldLease() async {
+        let client = MockDisplayClient(ready: true)
+        client.state = .active
+        client.generation = UUID()
+        var now = Date(timeIntervalSince1970: 40_000)
+        let model = DisplayControlModel(client: client,
+            monitor: UUSessionMonitor(read: { .init(status: .disconnected) }),
+            showsConfirmation: false, prepareVisibleOutputs: { true }, controlStateChanged: { _ in },
+            clockNow: { now })
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        await model.refresh()
+        model.start()
+        defer { model.stop() }
+        client.restoreFailuresRemaining = 1
+        let start = client.requests.count
+        model.restore()
+        for _ in 0..<200 where model.isBusy { await Task.yield() }
+        await model.poll()
+        #expect(model.hasControl)
+        #expect(model.errorKey == "displayHelperUnavailable")
+        #expect(client.requests.dropFirst(start).filter { $0.command == .restore }.count == 1)
+        #expect(!client.requests.dropFirst(start).contains { $0.command == .heartbeat })
+
+        now = now.addingTimeInterval(3)
+        await model.poll()
+        for _ in 0..<200 where model.isBusy { await Task.yield() }
+        let attempts = client.requests.dropFirst(start).filter { $0.command == .restore }
+        #expect(attempts.count == 2)
+        #expect(Set(attempts.compactMap(\.operationID)).count == 1)
+        #expect(attempts.allSatisfy { $0.generation == nil })
+        #expect(!client.requests.dropFirst(start).contains { $0.command == .heartbeat })
+        #expect(!model.hasControl)
+    }
+
+    @Test func statusSettlesAnUnconfirmedReleaseWithoutReplayingIt() async {
+        let outcomes: [(DisplayControlState, String?)] = [(.idle, nil), (.idle, "recoveryIncomplete"),
+            (.recovering, "recoveryIncomplete"), (.recoveryRequired, "recoveryIncomplete")]
+        for (state, message) in outcomes {
+            let client = MockDisplayClient(ready: true)
+            client.state = .active
+            client.generation = UUID()
+            var now = Date(timeIntervalSince1970: 41_000)
+            let model = DisplayControlModel(client: client,
+                monitor: UUSessionMonitor(read: { .init(status: .disconnected) }),
+                showsConfirmation: false, prepareVisibleOutputs: { true }, controlStateChanged: { _ in },
+                clockNow: { now })
+            var settings = DisplayControlSettings()
+            settings.isEnabled = true
+            model.applyLoadedSettings(settings)
+            await model.refresh()
+            model.start()
+            client.restoreFailuresRemaining = 1
+            model.restore()
+            for _ in 0..<200 where model.isBusy { await Task.yield() }
+            client.statusResponse = .init(displays: [client.display], state: state,
+                message: message, generation: client.generation, helperReady: true)
+            now = now.addingTimeInterval(3)
+            await model.poll()
+            #expect(client.requests.filter { $0.command == .restore }.count == 1)
+            #expect(!client.requests.contains { $0.command == .heartbeat })
+            #expect(state == .idle && message == nil ? !model.hasControl : model.hasRecoveryObligation)
+            model.stop()
+            for _ in 0..<200 where model.isBusy { await Task.yield() }
+        }
+    }
+
+    @Test func idleSnapshotDoesNotPermitExitWhileReleaseAndStatusAreUnconfirmed() async {
+        let client = MockDisplayClient(ready: true)
+        let model = makeModel(client)
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        await model.refresh()
+        model.start()
+        client.fails = true
+        model.restore()
+        for _ in 0..<200 where model.isBusy { await Task.yield() }
+        #expect(model.snapshot?.state == .idle)
+        #expect(model.hasControl)
+        #expect(model.errorKey == "displayHelperUnavailable")
+        #expect(!(await model.restoreBeforeTermination()))
+        #expect(model.hasControl)
+        client.fails = false
+        model.stop()
+    }
+
+    @Test func aNewGenerationSupersedesAnUnconfirmedReleaseWithoutBeingRestored() async {
+        let client = MockDisplayClient(ready: true)
+        client.state = .active
+        client.generation = UUID()
+        let oldGeneration = client.generation
+        var now = Date(timeIntervalSince1970: 42_000)
+        let model = DisplayControlModel(client: client,
+            monitor: UUSessionMonitor(read: { .init(status: .disconnected) }),
+            showsConfirmation: false, prepareVisibleOutputs: { true }, controlStateChanged: { _ in },
+            clockNow: { now })
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        await model.refresh()
+        model.start()
+        defer { model.stop() }
+        client.restoreFailuresRemaining = 1
+        model.restore()
+        for _ in 0..<200 where model.isBusy { await Task.yield() }
+        client.generation = UUID()
+        now = now.addingTimeInterval(3)
+        await model.poll()
+        #expect(client.requests.filter { $0.command == .restore }.count == 1)
+        #expect(!client.requests.contains { $0.command == .heartbeat && $0.generation == oldGeneration })
+        #expect(model.canChange)
+        await model.poll()
+        #expect(client.requests.contains { $0.command == .heartbeat && $0.generation == client.generation })
+        #expect(client.requests.filter { $0.command == .restore }.count == 1)
+    }
+
+    @Test func cancelledCommandsDoNotSendAndSingleDisplayRestoreUsesItsGeneration() async {
+        let client = MockDisplayClient(ready: true)
+        client.generation = UUID()
+        let model = makeModel(client)
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        await model.refresh()
+        model.start()
+        defer { model.stop() }
+
+        model.keepOnly(client.display)
+        model.restore(targetUUID: client.display.uuid)
+        for _ in 0..<200 where model.isBusy { await Task.yield() }
+        #expect(!client.requests.contains { $0.command == .keepOnly })
+        let restore = client.requests.last { $0.command == .restore }
+        #expect(restore?.targetUUID == client.display.uuid)
+        #expect(restore?.generation == client.generation)
+    }
+
+    @Test func unconfirmedReleaseCannotConfirmAnOldAwaitingSnapshot() async {
+        let client = MockDisplayClient(ready: true)
+        client.state = .awaitingKeepConfirmation
+        client.generation = UUID()
+        client.confirmationDeadline = Date().addingTimeInterval(30)
+        let model = DisplayControlModel(client: client,
+            monitor: UUSessionMonitor(read: { .init(status: .disconnected) }),
+            showsConfirmation: false, prepareVisibleOutputs: { true }, controlStateChanged: { _ in },
+            clockNow: { Date(timeIntervalSince1970: 50_000) })
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        await model.refresh()
+        model.start()
+        defer { model.stop() }
+        client.restoreFailuresRemaining = 1
+        model.restore()
+        for _ in 0..<200 where model.isBusy { await Task.yield() }
+        await model.poll()
+        #expect(model.snapshot?.state == .awaitingKeepConfirmation)
+        #expect(model.snapshot?.confirmationDeadline != nil)
+        model.confirm()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(!client.requests.contains { $0.command == .confirmChange || $0.command == .confirmVirtual })
+        #expect(!client.requests.contains { $0.command == .heartbeat })
+        #expect(model.hasControl)
+    }
+
+    @Test func acknowledgedDisconnectedRecoveryUsesStatusAndAllowsExitWithoutRemovingHelper() async {
+        let client = MockDisplayClient(ready: true)
+        let pending = DisplayControlResponse(displays: [client.display], state: .idle,
+            message: "recoveryIncomplete", helperReady: true)
+        client.restoreResponse = pending
+        client.statusResponse = pending
+        let service = MockRecoveryService()
+        let model = DisplayControlModel(client: client,
+            monitor: UUSessionMonitor(read: { .init(status: .disconnected) }),
+            showsConfirmation: false, prepareVisibleOutputs: { true }, controlStateChanged: { _ in },
+            recoveryService: service)
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        model.start()
+        model.restore()
+        for _ in 0..<200 where model.isBusy { await Task.yield() }
+        for _ in 0..<3 { await model.poll() }
+        #expect(client.requests.filter { $0.command == .restore }.count == 1)
+        #expect(!client.requests.contains { $0.command == .heartbeat })
+        #expect(!model.hasControl)
+        #expect(model.hasRecoveryObligation)
+        #expect(model.errorKey == "displayError_recoveryIncomplete")
+        #expect(await model.restoreBeforeTermination())
+        #expect(service.unregisterCount == 0)
+        #expect(service.status == .enabled)
+    }
+
+    @Test func helperPreparationDoesNotRemoveAServiceWithPendingDisconnectedRecovery() async {
+        let client = MockDisplayClient(ready: true)
+        client.statusResponse = .init(displays: [client.display], state: .idle,
+            message: "recoveryIncomplete", helperReady: true)
+        let service = MockRecoveryService()
+        let model = DisplayControlModel(client: client, showsConfirmation: false,
+            prepareVisibleOutputs: { true }, controlStateChanged: { _ in }, recoveryService: service)
+        await model.refresh()
+        client.fails = true
+        await model.prepareHelperAndRefresh()
+        #expect(service.unregisterCount == 0)
+        #expect(service.registerCount == 0)
+        #expect(model.hasRecoveryObligation)
+        #expect(model.errorKey == "displayHelperUnavailable")
+    }
+
+    @Test func closedFeatureRetainsHelperUntilDisconnectedRecoveryCompletes() async {
+        let client = MockDisplayClient(ready: true)
+        client.restoreResponse = .init(displays: [client.display], state: .idle,
+            message: "recoveryIncomplete", helperReady: true)
+        let service = MockRecoveryService()
+        let model = DisplayControlModel(client: client, showsConfirmation: false,
+            prepareVisibleOutputs: { true }, controlStateChanged: { _ in }, recoveryService: service)
+        model.stop()
+        for _ in 0..<200 where model.isServiceCleanupPending { await Task.yield() }
+        #expect(service.unregisterCount == 0)
+        #expect(service.status == .enabled)
+        #expect(model.hasRecoveryObligation)
+
+        client.restoreResponse = nil
+        model.removeUnusedServiceRegistration()
+        for _ in 0..<200 where model.isServiceCleanupPending { await Task.yield() }
+        #expect(service.unregisterCount == 1)
+        #expect(service.status == .notRegistered)
+        #expect(model.snapshot == nil)
+    }
+
+    @Test func closedFeatureRetiresTheHelperWhenAReconnectedDisplayIsVerified() async {
+        let client = MockDisplayClient(ready: true)
+        client.restoreResponse = .init(displays: [client.display], state: .idle,
+            message: "recoveryIncomplete", helperReady: false, policy: .localPhysical)
+        client.holdStatus = true
+        let service = MockRecoveryService()
+        let model = DisplayControlModel(client: client, showsConfirmation: false,
+            prepareVisibleOutputs: { true }, controlStateChanged: { _ in }, recoveryService: service,
+            cleanupProbeDelay: .zero)
+        model.stop()
+        for _ in 0..<500 where client.pendingStatus == nil { await Task.yield() }
+        #expect(client.pendingStatus != nil)
+        #expect(service.unregisterCount == 0)
+        #expect(!model.isBusy)
+        client.holdStatus = false
+        client.releaseStatus()
+        for _ in 0..<500 where model.snapshot != nil { await Task.yield() }
+        #expect(service.unregisterCount == 1)
+        #expect(service.status == .notRegistered)
+        #expect(model.snapshot == nil)
+        #expect(client.requests.map(\.command) == [.restore, .status])
+    }
+
+    @Test func reenableSupersedesADeferredUnregisterProbe() async {
+        let client = MockDisplayClient(ready: true)
+        client.restoreResponse = .init(displays: [client.display], state: .idle,
+            message: "recoveryIncomplete", helperReady: false, policy: .localPhysical)
+        client.holdStatus = true
+        let service = MockRecoveryService()
+        let model = DisplayControlModel(client: client, showsConfirmation: false,
+            prepareVisibleOutputs: { true }, controlStateChanged: { _ in }, recoveryService: service,
+            cleanupProbeDelay: .zero)
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        model.stop()
+        for _ in 0..<500 where client.pendingStatus == nil { await Task.yield() }
+        #expect(client.pendingStatus != nil)
+        client.holdStatus = false
+        model.start()
+        client.releaseStatus()
+        for _ in 0..<500 where model.isBusy || !model.helperReady { await Task.yield() }
+        #expect(model.helperReady)
+        #expect(service.unregisterCount == 0)
+        #expect(service.status == .enabled)
+        client.restoreResponse = nil
+        model.stop()
+        for _ in 0..<500 where model.isServiceCleanupPending { await Task.yield() }
+        #expect(service.unregisterCount == 1)
+    }
+
+    @Test func reenableDuringOldCleanupDoesNotUnregisterOrApplyItsLateReply() async {
+        let client = MockDisplayClient(ready: true)
+        client.holdRestore = true
+        let service = MockRecoveryService()
+        let model = DisplayControlModel(client: client, showsConfirmation: false,
+            prepareVisibleOutputs: { true }, controlStateChanged: { _ in }, recoveryService: service)
+        var settings = DisplayControlSettings()
+        settings.isEnabled = true
+        model.applyLoadedSettings(settings)
+        model.stop()
+        for _ in 0..<200 where client.pendingRestore == nil { await Task.yield() }
+        #expect(client.pendingRestore != nil)
+        model.start()
+        client.holdRestore = false
+        client.releaseRestore()
+        for _ in 0..<200 where model.isBusy || !model.helperReady { await Task.yield() }
+        #expect(service.unregisterCount == 0)
+        #expect(service.registerCount == 0)
+        #expect(service.status == .enabled)
+        model.stop()
+        for _ in 0..<200 where model.isServiceCleanupPending { await Task.yield() }
+    }
+
     @Test func activeControlAndRecoveryHaveSeparateOwnershipStates() async {
         let client = MockDisplayClient(ready: true)
         let model = makeModel(client)
@@ -774,8 +1079,15 @@ struct DisplayControlIntegrationTests {
     private final class MockDisplayClient: DisplayRecoverySending {
         var requests: [DisplayControlRequest] = []
         var state: DisplayControlState = .idle
+        var generation: UUID?
+        var confirmationDeadline: Date?
         let ready: Bool
         var fails = false
+        var restoreFailuresRemaining = 0
+        var restoreResponse: DisplayControlResponse?
+        var statusResponse: DisplayControlResponse?
+        var holdRestore = false
+        var pendingRestore: CheckedContinuation<Void, Never>?
         var holdStatus = false
         var pendingStatus: CheckedContinuation<Void, Never>?
         var rejectRemotePolicy = false
@@ -793,12 +1105,27 @@ struct DisplayControlIntegrationTests {
             pending?.resume()
         }
 
+        func releaseRestore() {
+            let pending = pendingRestore
+            pendingRestore = nil
+            pending?.resume()
+        }
+
         func send(_ request: DisplayControlRequest) async throws -> DisplayControlResponse {
             requests.append(request)
             if holdStatus, request.command == .status {
                 await withCheckedContinuation { pendingStatus = $0 }
             }
+            if holdRestore, request.command == .restore {
+                await withCheckedContinuation { pendingRestore = $0 }
+            }
             if fails { throw NSError(domain: "test", code: 1) }
+            if request.command == .restore, restoreFailuresRemaining > 0 {
+                restoreFailuresRemaining -= 1
+                throw DisplayRecoveryClientError.unavailable
+            }
+            if request.command == .restore, let restoreResponse { return restoreResponse }
+            if request.command == .status, let statusResponse { return statusResponse }
             if rejectRemotePolicy, request.remoteSessionID != nil,
                (request.command == .prepareVirtual || request.command == .keepOnly) {
                 throw NSError(domain: "test.remote-policy", code: 1)
@@ -815,7 +1142,8 @@ struct DisplayControlIntegrationTests {
                 activeRemoteSessionID = nil
             }
             let responseState = state
-            return .init(displays: [display], state: responseState, helperReady: ready,
+            return .init(displays: [display], state: responseState, generation: generation,
+                         confirmationDeadline: confirmationDeadline, helperReady: ready,
                          policy: request.policy, remoteSessionID: responseState == .active ? activeRemoteSessionID : nil)
         }
     }

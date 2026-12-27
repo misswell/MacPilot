@@ -118,6 +118,253 @@ struct DisplayRecoveryClientTests {
         #expect(Set(requests.compactMap(\.operationID)).count == 1)
     }
 
+    @Test func interruptedMutationQueriesTheSameOperationWithoutReplayingIt() async throws {
+        for command in [DisplayControlCommand.disable, .restore] {
+            let id = UUID()
+            var requests: [DisplayControlRequest] = []
+            let client = DisplayRecoveryClient(testExchange: { request in
+                requests.append(request)
+                if request.isMutation { throw DisplayRecoveryClientError.unavailable }
+                return .init(displays: [], state: .idle, helperReady: true,
+                             operationID: request.operationID, operationStatus: .completed)
+            })
+
+            let response = try await client.send(.init(command: command, operationID: id))
+
+            #expect(response.operationID == id)
+            #expect(response.operationStatus == .completed)
+            #expect(requests.map(\.command) == [command, .status])
+            #expect(requests.allSatisfy { $0.operationID == id })
+        }
+    }
+
+    @Test func legacySynchronousMutationReplyDoesNotTriggerAStatusQuery() async throws {
+        for command in [DisplayControlCommand.disable, .restore] {
+            var requests: [DisplayControlRequest] = []
+            let client = DisplayRecoveryClient(testExchange: { request in
+                requests.append(request)
+                return .init(displays: [], state: .idle, helperReady: true)
+            })
+
+            let response = try await client.send(.init(command: command))
+
+            #expect(response.operationID == nil)
+            #expect(response.operationStatus == nil)
+            #expect(requests.map(\.command) == [command])
+            #expect(requests.first?.operationID != nil)
+        }
+    }
+
+    @Test func initialMutationReceiptRequiresTheMatchingOperationIDAndStatus() async {
+        let id = UUID()
+        let malformed: [(UUID?, DisplayOperationStatus?)] = [
+            (nil, .accepted), (UUID(), .accepted), (nil, .completed),
+            (UUID(), .completed), (id, nil), (UUID(), .interrupted)
+        ]
+        for (responseID, status) in malformed {
+            var requests: [DisplayControlRequest] = []
+            let client = DisplayRecoveryClient(testExchange: { request in
+                requests.append(request)
+                if request.isMutation {
+                    return .init(displays: [], state: .active, helperReady: true,
+                                 operationID: responseID, operationStatus: status)
+                }
+                return .init(displays: [], state: .active, helperReady: true,
+                             operationID: request.operationID, operationStatus: .completed)
+            })
+
+            var failure: Error?
+            do { _ = try await client.send(.init(command: .disable, operationID: id)) }
+            catch { failure = error }
+
+            #expect((failure as? DisplayRecoveryClientError) == .invalidResponse)
+            #expect(requests.map(\.command) == [.disable])
+        }
+    }
+
+    @Test func operationStatusQueryRejectsMissingOrMismatchedReceipts() async {
+        let id = UUID()
+        let malformed: [(UUID?, DisplayOperationStatus?)] = [
+            (nil, nil), (id, nil), (nil, .completed), (UUID(), .completed)
+        ]
+        for (responseID, status) in malformed {
+            var requests: [DisplayControlRequest] = []
+            let client = DisplayRecoveryClient(testExchange: { request in
+                requests.append(request)
+                if request.isMutation {
+                    return .init(displays: [], state: .managing, helperReady: true,
+                                 operationID: id, operationStatus: .accepted)
+                }
+                return .init(displays: [], state: .idle, helperReady: true,
+                             operationID: responseID, operationStatus: status)
+            })
+
+            var failure: Error?
+            do { _ = try await client.send(.init(command: .restore, operationID: id)) }
+            catch { failure = error }
+
+            #expect((failure as? DisplayRecoveryClientError) == .invalidResponse)
+            #expect(requests.map(\.command) == [.restore, .status])
+            #expect(requests.allSatisfy { $0.operationID == id })
+        }
+    }
+
+    @Test func explicitOperationStatusQueryAlsoRequiresAMatchingReceipt() async {
+        let client = DisplayRecoveryClient(testExchange: { _ in
+            .init(displays: [], state: .idle, helperReady: true)
+        })
+        var failure: Error?
+        do { _ = try await client.send(.init(command: .status, operationID: UUID())) }
+        catch { failure = error }
+        #expect((failure as? DisplayRecoveryClientError) == .invalidResponse)
+    }
+
+    @Test func unknownOperationPreservesTheHelpersInterruptedRecoveryResponse() async throws {
+        let id = UUID()
+        var requests: [DisplayControlRequest] = []
+        let client = DisplayRecoveryClient(testExchange: { request in
+            requests.append(request)
+            if request.isMutation { throw DisplayRecoveryClientError.timeout }
+            return .init(displays: [], state: .recoveryRequired, message: "operationUnknown", helperReady: false,
+                         operationID: request.operationID, operationStatus: .interrupted)
+        })
+
+        let response = try await client.send(.init(command: .restore, operationID: id))
+
+        #expect(response.operationID == id)
+        #expect(response.operationStatus == .interrupted)
+        #expect(response.state == .recoveryRequired)
+        #expect(response.message == "operationUnknown")
+        #expect(!response.helperReady)
+        #expect(requests.map(\.command) == [.restore, .status])
+        #expect(requests.allSatisfy { $0.operationID == id })
+    }
+
+    @Test func transientStatusInterruptionRetriesTheSameOperationWithoutReplayingIt() async throws {
+        let id = UUID()
+        var requests: [DisplayControlRequest] = []
+        let client = DisplayRecoveryClient(testExchange: { request in
+            requests.append(request)
+            if request.isMutation {
+                return .init(displays: [], state: .managing, helperReady: true,
+                             operationID: id, operationStatus: .accepted)
+            }
+            if requests.count == 2 { throw DisplayRecoveryClientError.unavailable }
+            return .init(displays: [], state: .idle, helperReady: true,
+                         operationID: id, operationStatus: .completed)
+        })
+
+        let response = try await client.send(.init(command: .restore, operationID: id))
+
+        #expect(response.operationStatus == .completed)
+        #expect(requests.map(\.command) == [.restore, .status, .status])
+        #expect(requests.allSatisfy { $0.operationID == id })
+    }
+
+    @Test func consecutiveStatusInterruptionsStopAfterThreeFailures() async {
+        let id = UUID()
+        var requests: [DisplayControlRequest] = []
+        let client = DisplayRecoveryClient(testExchange: { request in
+            requests.append(request)
+            if request.isMutation {
+                return .init(displays: [], state: .managing, helperReady: true,
+                             operationID: id, operationStatus: .accepted)
+            }
+            if requests.count <= 4 { throw DisplayRecoveryClientError.unavailable }
+            return .init(displays: [], state: .idle, helperReady: true,
+                         operationID: id, operationStatus: .completed)
+        })
+
+        var failure: Error?
+        do { _ = try await client.send(.init(command: .restore, operationID: id)) }
+        catch { failure = error }
+
+        #expect((failure as? DisplayRecoveryClientError) == .unavailable)
+        #expect(requests.map(\.command) == [.restore, .status, .status, .status])
+        #expect(requests.allSatisfy { $0.operationID == id })
+    }
+
+    @Test func acceptedStatusResetsTheConsecutiveInterruptionBudget() async throws {
+        let id = UUID()
+        var requests: [DisplayControlRequest] = []
+        let client = DisplayRecoveryClient(testExchange: { request in
+            requests.append(request)
+            if request.isMutation || requests.count == 4 {
+                return .init(displays: [], state: .managing, helperReady: true,
+                             operationID: id, operationStatus: .accepted)
+            }
+            if [2, 3, 5, 6].contains(requests.count) { throw DisplayRecoveryClientError.timeout }
+            return .init(displays: [], state: .idle, helperReady: true,
+                         operationID: id, operationStatus: .completed)
+        })
+
+        let response = try await client.send(.init(command: .disable, operationID: id))
+
+        #expect(response.operationStatus == .completed)
+        #expect(requests.map(\.command) == [.disable, .status, .status, .status, .status, .status, .status])
+        #expect(requests.allSatisfy { $0.operationID == id })
+    }
+
+    @Test func cancelledTaskDoesNotSendAnObsoleteMutation() async {
+        var requests: [DisplayControlRequest] = []
+        let client = DisplayRecoveryClient(testExchange: { request in
+            requests.append(request)
+            return .init(displays: [], state: .idle, helperReady: true)
+        })
+        let task = Task { @MainActor in try await client.send(.init(command: .disable)) }
+        task.cancel()
+
+        var cancelled = false
+        do { _ = try await task.value } catch is CancellationError { cancelled = true } catch { }
+
+        #expect(cancelled)
+        #expect(requests.isEmpty)
+    }
+
+    @Test func cancellationDuringAnEarlierRequestPreventsTheFollowingMutation() async {
+        let gate = SuspendedDisplayRecoveryExchange()
+        var requests: [DisplayControlRequest] = []
+        let client = DisplayRecoveryClient(testExchange: { request in
+            requests.append(request)
+            if request.command == .status { return try await gate.suspend() }
+            return .init(displays: [], state: .active, helperReady: true)
+        })
+        let task = Task { @MainActor in
+            _ = try? await client.send(.init(command: .status))
+            return try await client.send(.init(command: .disable))
+        }
+        await gate.waitUntilSuspended()
+        task.cancel()
+        gate.finish(.success(.init(displays: [], state: .idle, helperReady: true)))
+
+        var cancelled = false
+        do { _ = try await task.value } catch is CancellationError { cancelled = true } catch { }
+
+        #expect(cancelled)
+        #expect(requests.map(\.command) == [.status])
+    }
+
+    @Test func cancellationWhileMutationIsInFlightDoesNotQueryAfterInterruption() async {
+        let gate = SuspendedDisplayRecoveryExchange()
+        var requests: [DisplayControlRequest] = []
+        let client = DisplayRecoveryClient(testExchange: { request in
+            requests.append(request)
+            if request.isMutation { return try await gate.suspend() }
+            return .init(displays: [], state: .idle, helperReady: true,
+                         operationID: request.operationID, operationStatus: .completed)
+        })
+        let task = Task { @MainActor in try await client.send(.init(command: .restore)) }
+        await gate.waitUntilSuspended()
+        task.cancel()
+        gate.finish(.failure(DisplayRecoveryClientError.unavailable))
+
+        var cancelled = false
+        do { _ = try await task.value } catch is CancellationError { cancelled = true } catch { }
+
+        #expect(cancelled)
+        #expect(requests.map(\.command) == [.restore])
+    }
+
     @Test func commandTimeoutsMatchTheOperationCost() {
         #expect(DisplayRecoveryClient.timeout(for: .status) == .seconds(4))
         #expect(DisplayRecoveryClient.timeout(for: .heartbeat) == .seconds(4))
@@ -167,6 +414,31 @@ struct DisplayRecoveryClientTests {
             do { try await Task.sleep(for: .milliseconds(10)) } catch { return false }
         }
         return predicate()
+    }
+}
+
+@MainActor
+private final class SuspendedDisplayRecoveryExchange {
+    private var pending: CheckedContinuation<DisplayControlResponse, Error>?
+    private var started: CheckedContinuation<Void, Never>?
+
+    func suspend() async throws -> DisplayControlResponse {
+        try await withCheckedThrowingContinuation { continuation in
+            pending = continuation
+            started?.resume()
+            started = nil
+        }
+    }
+
+    func waitUntilSuspended() async {
+        guard pending == nil else { return }
+        await withCheckedContinuation { started = $0 }
+    }
+
+    func finish(_ result: Result<DisplayControlResponse, Error>) {
+        let continuation = pending
+        pending = nil
+        continuation?.resume(with: result)
     }
 }
 

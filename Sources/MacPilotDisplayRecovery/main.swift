@@ -8,45 +8,53 @@ private final class DisplayRestoreCLIResult: @unchecked Sendable {
     private let lock = NSLock()
     private let semaphore = DispatchSemaphore(value: 0)
     private var completed = false
-    private var restored = false
+    private var response: DisplayControlResponse?
 
-    func finish(restored: Bool) {
+    func finish(_ response: DisplayControlResponse?) {
         lock.lock()
         guard !completed else { lock.unlock(); return }
         completed = true
-        self.restored = restored
+        self.response = response
         lock.unlock()
         semaphore.signal()
     }
 
-    func wait() -> Bool {
-        guard semaphore.wait(timeout: .now() + 30) == .success else { return false }
+    func wait(until deadline: DispatchTime) -> DisplayControlResponse? {
+        guard semaphore.wait(timeout: deadline) == .success else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        return restored
+        return response
     }
 }
 
-if CommandLine.arguments.dropFirst().contains("--restore") {
+private func restoreFromCommandLine() -> Bool {
     let connection = NSXPCConnection(machServiceName: DisplayRecoveryService.serviceName, options: [])
     connection.remoteObjectInterface = NSXPCInterface(with: DisplayRecoveryXPC.self)
     connection.resume()
     defer { connection.invalidate() }
-    let result = DisplayRestoreCLIResult()
-    let errorHandler: @Sendable (any Error) -> Void = { _ in result.finish(restored: false) }
-    let proxy = connection.remoteObjectProxyWithErrorHandler(errorHandler) as? DisplayRecoveryXPC
-    let request = DisplayControlRequest(command: .restore)
-    if let proxy, let data = try? JSONEncoder.displayControlEncoder.encode(request) {
+    let deadline = DispatchTime.now() + 30
+    var command = DisplayControlCommand.restore
+    while DispatchTime.now() < deadline {
+        let result = DisplayRestoreCLIResult()
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in result.finish(nil) }) as? DisplayRecoveryXPC,
+              let data = try? JSONEncoder.displayControlEncoder.encode(DisplayControlRequest(command: command))
+        else { return false }
         proxy.execute(data) { payload in
-            if let response = try? JSONDecoder.displayControlDecoder.decode(DisplayControlResponse.self, from: payload) {
-                let restored = response.state == .idle
-                    && response.message != DisplayControlMessageCode.recoveryIncomplete.rawValue
-                    && response.virtualDisplayUUID == nil
-                result.finish(restored: restored)
-            } else { result.finish(restored: false) }
+            result.finish(try? JSONDecoder.displayControlDecoder.decode(DisplayControlResponse.self, from: payload))
         }
-    } else { result.finish(restored: false) }
-    exit(result.wait() ? 0 : 1)
+        guard let response = result.wait(until: deadline) else { return false }
+        if response.isRestorationComplete { return true }
+        // Let the helper verify the restored layout on its next tick. Never
+        // replay the release against a control session that started later.
+        guard [.recovering, .recoveryRequired, .managing].contains(response.state) else { return false }
+        command = .status
+        Thread.sleep(forTimeInterval: 0.25)
+    }
+    return false
+}
+
+if CommandLine.arguments.dropFirst().contains("--restore") {
+    exit(restoreFromCommandLine() ? 0 : 1)
 }
 
 DisplayRecoveryAgent.shared.run()

@@ -4,6 +4,29 @@ import Testing
 
 @MainActor
 struct MenuBarStatusItemVisibilityTests {
+    @Test func watchdogRepairsADetachedMenuInPlaceOnlyAfterTrackingEnds() throws {
+        let bar = StatusBar()
+        let center = NotificationCenter()
+        let controller = MenuBarDisplayController(notificationCenter: center, screens: { [] },
+            menuFactory: { _ in NSMenu() }, makeStatusItem: { bar.makeItem() },
+            removeItem: { bar.remove($0) })
+        defer { controller.setEnabled(false); controller.stop() }
+        center.post(name: NSApplication.didFinishLaunchingNotification, object: nil)
+        let item = try #require(bar.items.first)
+        let menu = try #require(item.menu)
+        center.post(name: NSMenu.didBeginTrackingNotification, object: menu)
+        item.menu = nil
+        controller.selfHeal()
+        #expect(item.menu == nil)
+        center.post(name: NSMenu.didEndTrackingNotification, object: menu)
+        controller.selfHeal()
+        #expect(item.menu === menu)
+        #expect(bar.items.count == 1)
+        item.isVisible = false
+        controller.selfHeal()
+        #expect(!item.isVisible)
+    }
+
     @Test func switchingOffAndOnOverridesRestoredHiddenStatus() {
         let bar = StatusBar()
         let center = NotificationCenter()

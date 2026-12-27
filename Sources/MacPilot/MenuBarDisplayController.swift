@@ -144,6 +144,7 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
     }
 
     func stop() {
+        stopWatchdog()
         revision += 1
         reinsertTask?.cancel()
         reinsertTask = nil
@@ -155,17 +156,15 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
         targetUUID = nil
     }
 
-    /// Re-asserts the item on a slow tick, for the one failure that leaves no
-    /// notification behind: our own reattachment removes the item, waits, then
-    /// reinstalls, and a cancelled task can leave `reinserting` set with
-    /// nothing scheduled. Nothing else produces that pair, so recovering it
-    /// cannot fight a user who hid the icon on purpose.
+    /// An interrupted reattachment or a lost menu/image can go unnoticed
+    /// while both the process and the status item are still registered.
     func startWatchdog(interval: Duration = .seconds(60)) {
         watchdogTask?.cancel()
         watchdogTask = Task { @MainActor [weak self, interval] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: interval) } catch { return }
-                self?.selfHeal()
+                guard let self else { return }
+                self.selfHeal()
             }
         }
     }
@@ -175,13 +174,22 @@ final class MenuBarDisplayController: NSObject, NSMenuDelegate, ObservableObject
         watchdogTask = nil
     }
 
-    /// Recovers a reattachment this controller started and never finished.
-    ///
-    /// Skipped while a menu is open so a reinstall never fights the menu the
-    /// user is looking at, and skipped unless both halves of the interrupted
-    /// state are present — an item the user hid elsewhere is left alone.
+    /// Never replace a tracking menu or undo a system visibility choice.
     func selfHeal() {
-        guard isEnabled, trackingMenus.isEmpty else { return }
+        guard isEnabled, trackingMenus.isEmpty, !isOwnedMenuOpen else { return }
+        if let item = statusItem {
+            guard item.isVisible else { return }
+            if let ownedMenu, item.menu !== ownedMenu {
+                item.menu = ownedMenu
+                DiagnosticLog.write("MenuBar", "Reattached missing status menu", level: .warning)
+            }
+            if let button = item.button, button.image == nil {
+                lastIcon = nil
+                applyIcon(iconSource(telemetry))
+                DiagnosticLog.write("MenuBar", "Restored missing status icon", level: .warning)
+            }
+            return
+        }
         guard reinserting, statusItem == nil else { return }
         reinserting = false
         isInserted = true

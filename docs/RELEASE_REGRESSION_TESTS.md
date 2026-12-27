@@ -16,6 +16,7 @@
 | `CGDisplayCreateUUIDFromDisplayID` 在当前 macOS 不导出，导致手机点击黑屏获取显示 UUID 失败并提前退出 | `DisplayBlankRecoveryTests.onlineDisplaysHaveRecoverableIdentities`（只读在线显示身份检查）、`sessionBoundFallbackRequiresWindowServerAndDisplayIdentity`、`sessionBoundRecoveryRejectsAnotherWindowServerOrDisplay`；验证 native identity 优先，fallback identity 绑定当前 WindowServer 会话并在恢复时重新核对。真实黑屏/恢复须另行授权及安全环境。 |
 | 手机黑屏后外接屏 DDC 开机失败、记录被丢弃；不可读或断连后恢复 | `DisplayBlankRecoveryTests`、`DisplayPowerTests`、`KeyboardBacklightTests`；现有测试覆盖恢复记录和输入判断。自动化缺口：恢复定时重试、显示连接变化和后续输入触发重试的完整调度链路尚需测试。实机覆盖内屏及外屏、长时间黑屏、键盘唤醒、断连重连和恢复，须明确授权及安全环境。 |
 | 显示拓扑控制丢失后未恢复、最后一块屏幕被关 | 项目显示控制/恢复相关安全测试，验证事务日志、控制失效恢复、最后可用输出和紧急恢复；物理拓扑验证须授权、隔离及可逆恢复。 |
+| 「当前屏幕」操作中热插拔、解除时失联或提前注销助手 | `DisplayControlMenuTests`、`DisplayControlIntegrationTests`、`DisplayTopologyLifecycleTests`、`DisplayControlSafetyTests`、`DisplayRecoveryClientTests`、`MenuBarStatusItemVisibilityTests`。核对旧菜单失效后解除仍可执行，系统延迟回读时不重复提交，解除后不再续租，断开待恢复时保留助手，接回并核验后才清理。隔离实机步骤见 `docs/DISPLAY_CONTROL_MANUAL_TESTS.md`。 |
 | 手动锁屏后 BLE 意外解锁、睡眠唤醒后无法恢复或反复断连 | `BLEManualLockSuppressionTests`、项目 BLE 恢复套件；覆盖真实睡眠/唤醒信号顺序、旧信号丢弃、重连和超时。真实锁屏与手机蓝牙行为另行授权验证。 |
 | FinderSync 更新后被留在禁用状态、后台心跳未恢复 | `FinderSyncRegistrationTests`、`FinderSyncRecoveryJournalTests`、`FinderSyncHeartbeatLifecycleTests`；只读安装状态可用 `zsh Scripts/verify-findersync.sh`，不自动重启 Finder 或重置权限。 |
 | 配置字段变化导致降级解码失败并丢配置 | `ConfigurationSchemaContractTests` 与配置加载/隔离相关测试；旧版升级、降级和真实用户配置迁移分别记录是否实测。 |

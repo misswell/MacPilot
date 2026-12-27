@@ -40,7 +40,10 @@ public final class DisplayTopologyController: @unchecked Sendable {
     private(set) var messageCode: DisplayControlMessageCode?
     private(set) var generation = UUID()
     private var controlHeartbeatAt: Date?
-    private var controlRevocationPersistenceFailed = false
+    // A keep-only lease belongs to the chosen panel. Startup always restores
+    // the journal instead of reviving a lease, so this is session-local.
+    private var retainedPhysicalUUID: String?
+    private var pendingOverrideSessionID: String?
     private var emergencyHotKeyReady = false
     private var authenticationReady = false
     // A failed UUID commit must not let subsequent commands replace its intent.
@@ -108,7 +111,7 @@ public final class DisplayTopologyController: @unchecked Sendable {
             switch restore(journal: journal) {
             case .complete:
                 break
-            case .pendingPhysicalDisplays where journal.manualOverride:
+            case .pendingPhysicalDisplays where journal.manualOverride && hasUsablePhysicalDisplay():
                 state = .idle
                 messageCode = .recoveryIncomplete
                 return
@@ -161,13 +164,13 @@ public final class DisplayTopologyController: @unchecked Sendable {
         case .heartbeat:
             handleHeartbeat(request, now: now)
         case .restore:
+            if let requested = request.generation, let current = activeJournalGeneration(), current != requested {
+                messageCode = .staleGeneration
+                return
+            }
             if let targetUUID = request.targetUUID {
-                restoreOne(targetUUID: targetUUID)
+                restoreOne(targetUUID: targetUUID, now: now)
             } else {
-                if request.generation != nil, let current = activeJournalGeneration(), current != request.generation {
-                    messageCode = .staleGeneration
-                    return
-                }
                 releaseControl()
             }
         case .disable:
@@ -184,7 +187,12 @@ public final class DisplayTopologyController: @unchecked Sendable {
     }
 
     public func expireLeases(now: Date = Date()) {
-        guard let journal = loadJournal() else { return }
+        guard let journal = loadJournal() else {
+            // The initial journal write itself may have failed. A subsequent
+            // failed override write still needs a retry after storage recovers.
+            if !journalReadFailed, pendingOverrideSessionID != nil { restoreAll() }
+            return
+        }
         if journal.isComplete && journal.systemSessionID == DisplayRecoverySession.identifier {
             _ = revokeControl(for: journal.remoteSessionID)
             _ = finalizeRestorationIfStable(journal, now: now)
@@ -232,10 +240,18 @@ public final class DisplayTopologyController: @unchecked Sendable {
     private func restoreAll(releasingControl: Bool) {
         do {
             guard var journal = try uncommittedRecovery ?? store.load() else {
-                _ = revokeControl(for: lease.sessionID)
+                // A transient store error must not strand a healthy helper
+                // after the journal is readable again. Reverify both stores.
+                guard revokeControl(for: lease.sessionID) else {
+                    state = .recoveryRequired
+                    messageCode = .recoveryIncomplete
+                    return
+                }
+                lease.restoreOverride(try overrideStore.load())
+                journalReadFailed = false
                 state = .idle
                 generation = UUID()
-                if messageCode != .recoveryIncomplete { messageCode = .userOverride }
+                messageCode = .userOverride
                 return
             }
             if releasingControl && !journal.isComplete && !journal.manualOverride {
@@ -253,7 +269,7 @@ public final class DisplayTopologyController: @unchecked Sendable {
             case .complete:
                 break
             case .pendingPhysicalDisplays:
-                state = releasingControl || journal.manualOverride ? .idle : .recoveryRequired
+                state = journal.manualOverride && hasUsablePhysicalDisplay() ? .idle : .recoveryRequired
                 messageCode = .recoveryIncomplete
                 return
             case .pendingPhysicalDisplaysWithVirtualRetained, .failed:
@@ -363,6 +379,7 @@ public final class DisplayTopologyController: @unchecked Sendable {
         }
         guard var journal = prepareJournal(request: request, policy: policy, now: now) else { return }
         guard disable(target, journal: &journal, now: now) else { restoreAfterFailure(); return }
+        retainedPhysicalUUID = nil
         state = .awaitingKeepConfirmation
         journal.confirmationDeadline = now.addingTimeInterval(15)
         journal.phase = .active
@@ -401,19 +418,19 @@ public final class DisplayTopologyController: @unchecked Sendable {
         }
 
         state = .managing
-        if !target.isMain {
-            guard driver.setMain(target),
-                  snapshot().contains(where: { $0.uuid == targetUUID && $0.isMain && $0.isUsable }) else {
-                messageCode = .transactionFailed
-                restoreAfterFailure()
-                return
-            }
+        guard makeMainIfNeeded(target) else {
+            messageCode = .transactionFailed
+            restoreAfterFailure()
+            return
         }
 
-        let targets = displays.filter { $0.uuid != targetUUID && $0.isUsable }
+        // Only physical outputs belong to this operation. An unrelated
+        // Sidecar or virtual desktop has its own owner and recovery path.
+        let targets = displays.filter { $0.uuid != targetUUID && !$0.isVirtual && $0.isUsable }
         for display in targets {
             let remaining = snapshot()
-            guard DisplayControlSafety.canDisable(
+            guard DisplayControlSafety.usableTarget(targetUUID, in: remaining)?.isMain == true,
+                  DisplayControlSafety.canDisable(
                 targetUUID: display.uuid,
                 displays: remaining,
                 policy: policy,
@@ -425,12 +442,20 @@ public final class DisplayTopologyController: @unchecked Sendable {
                 restoreAfterFailure()
                 return
             }
-            guard disable(display, journal: &journal, now: Date()) else {
+            guard disable(display, journal: &journal, now: Date(), keeping: targetUUID) else {
                 restoreAfterFailure()
                 return
             }
         }
 
+        let final = driver.displays()
+        guard DisplayControlSafety.usableTarget(targetUUID, in: final)?.isMain == true,
+              !final.contains(where: { !$0.isVirtual && $0.uuid != targetUUID && $0.isUsable }) else {
+            messageCode = .transactionFailed
+            restoreAfterFailure()
+            return
+        }
+        retainedPhysicalUUID = target.isVirtual ? nil : target.uuid
         state = .awaitingKeepConfirmation
         journal.phase = .active
         journal.confirmationDeadline = now.addingTimeInterval(15)
@@ -576,13 +601,10 @@ public final class DisplayTopologyController: @unchecked Sendable {
         }
 
         guard journal.policy == .remoteVirtualOnly else { messageCode = .virtualNotReady; return }
-        if !virtual.isMain {
-            guard driver.setMain(virtual),
-                  snapshot().contains(where: { $0.uuid == virtual.uuid && $0.isMain && $0.isUsable }) else {
-                messageCode = .transactionFailed
-                restoreAfterFailure()
-                return
-            }
+        guard virtual.isOwned, makeMainIfNeeded(virtual) else {
+            messageCode = .transactionFailed
+            restoreAfterFailure()
+            return
         }
         for physical in snapshot().filter({ !$0.isVirtual && $0.isUsable }) {
             guard DisplayControlSafety.canDisable(
@@ -592,7 +614,7 @@ public final class DisplayTopologyController: @unchecked Sendable {
                 remoteSessionIsFresh: lease.isFresh(now: Date()),
                 virtualSelectionConfirmed: true,
                 confirmedVirtualUUID: journal.virtualDisplayUUID
-            ), disable(physical, journal: &journal, now: Date()) else {
+            ), disable(physical, journal: &journal, now: Date(), keeping: virtual.uuid) else {
                 messageCode = .lastPhysicalDisplay
                 restoreAfterFailure()
                 return
@@ -637,22 +659,43 @@ public final class DisplayTopologyController: @unchecked Sendable {
         }
     }
 
-    private func disable(_ target: DisplayControlDisplay, journal: inout DisplayRecoveryJournal, now: Date) -> Bool {
-        guard target.isUsable else {
-            messageCode = .lastPhysicalDisplay
+    /// WindowServer may still return the old layout immediately after a
+    /// successful commit. Read back briefly on the helper's serial queue,
+    /// without replaying the mutation or waiting out the control lease.
+    private func readUntil(_ matches: ([DisplayControlDisplay]) -> Bool) -> [DisplayControlDisplay] {
+        var displays = driver.displays()
+        for _ in 0..<10 {
+            if matches(displays) { break }
+            Thread.sleep(forTimeInterval: 0.05)
+            displays = driver.displays()
+        }
+        return displays
+    }
+
+    private func makeMainIfNeeded(_ target: DisplayControlDisplay) -> Bool {
+        guard let current = DisplayControlSafety.usableTarget(target.uuid, in: driver.displays()),
+              current.mirrorMasterUUID == nil else { return false }
+        if current.isMain { return true }
+        guard driver.setMain(current) else { return false }
+        let after = readUntil { DisplayControlSafety.usableTarget(target.uuid, in: $0)?.isMain == true }
+        return DisplayControlSafety.usableTarget(target.uuid, in: after)?.isMain == true
+    }
+
+    private func disable(_ requested: DisplayControlDisplay, journal: inout DisplayRecoveryJournal,
+                         now: Date, keeping chosenUUID: String? = nil) -> Bool {
+        let current = driver.displays()
+        guard let target = DisplayControlSafety.usableTarget(requested.uuid, in: current),
+              !target.isVirtual, journal.originalDisplays.contains(where: { $0.uuid == target.uuid && $0.isActive }) else {
+            messageCode = .invalidTarget
             return false
         }
         if target.isMain {
-            let replacement = snapshot().first { candidate in
-                guard candidate.uuid != target.uuid, candidate.isUsable else { return false }
-                if journal.policy == .remoteVirtualOnly && journal.virtualSelectionConfirmed {
-                    return true
-                }
-                return !candidate.isVirtual
+            let replacement = current.first { candidate in
+                candidate.uuid != target.uuid && candidate.isUsable && !candidate.isVirtual
+                    && candidate.mirrorMasterUUID == nil
             }
-            guard let replacement else { messageCode = .lastPhysicalDisplay; return false }
-            guard driver.setMain(replacement),
-                  snapshot().contains(where: { $0.uuid == replacement.uuid && $0.isMain && $0.isUsable }) else {
+            guard chosenUUID == nil, let replacement else { messageCode = .lastPhysicalDisplay; return false }
+            guard makeMainIfNeeded(replacement) else {
                 messageCode = .transactionFailed
                 return false
             }
@@ -664,10 +707,24 @@ public final class DisplayTopologyController: @unchecked Sendable {
         do { try store.save(journal) }
         catch { messageCode = .recoveryIncomplete; return false }
 
-        let configured = driver.setEnabled(target, enabled: false)
-        let after = snapshot()
-        let remainsUsable = after.contains(where: { $0.uuid == target.uuid && $0.isUsable })
-        let usableSurvivors = after.filter { $0.uuid != target.uuid && $0.isUsable }
+        // Saving the journal and switching the main screen can both cross
+        // a hot-plug. Resolve the handle and re-check survivors at the write.
+        let live = driver.displays()
+        guard let bound = DisplayControlSafety.usableTarget(target.uuid, in: live), !bound.isMain,
+              chosenUUID.map({ DisplayControlSafety.usableTarget($0, in: live)?.isMain == true }) ?? true,
+              DisplayControlSafety.canDisable(targetUUID: target.uuid, displays: live, policy: journal.policy,
+                remoteSessionIsFresh: lease.isFresh(now: Date()),
+                virtualSelectionConfirmed: journal.virtualSelectionConfirmed,
+                confirmedVirtualUUID: journal.virtualDisplayUUID) else {
+            messageCode = .lastPhysicalDisplay
+            return false
+        }
+        let configured = driver.setEnabled(bound, enabled: false)
+        let after = readUntil { displays in
+            !configured || !displays.contains { $0.uuid == target.uuid && $0.isActive }
+        }
+        let stillActive = after.contains { $0.uuid == target.uuid && $0.isActive }
+        let usableSurvivors = after.filter { $0.uuid != target.uuid && $0.isUsable && $0.mirrorMasterUUID == nil }
         let survivingPhysical = usableSurvivors.contains { !$0.isVirtual }
         let selectedVirtualSurvives = journal.policy == .remoteVirtualOnly
             && journal.virtualSelectionConfirmed
@@ -675,17 +732,12 @@ public final class DisplayTopologyController: @unchecked Sendable {
             && journal.virtualDisplayUUID.map { uuid in
                 usableSurvivors.contains { $0.uuid == uuid && $0.isVirtual && $0.isOwned }
             } == true
-        guard configured, !remainsUsable else {
+        guard configured, !stillActive else {
             messageCode = .transactionFailed
-            if remainsUsable {
-                journal.disabledDisplayUUIDs.removeAll { $0 == target.uuid }
-                journal.pendingRestoreUUIDs.removeAll { $0 == target.uuid }
-                journal.updatedAt = Date()
-                try? store.save(journal)
-            }
             return false
         }
-        guard survivingPhysical || selectedVirtualSurvives else {
+        guard survivingPhysical || selectedVirtualSurvives,
+              chosenUUID.map({ chosen in usableSurvivors.contains { $0.uuid == chosen && $0.isMain } }) ?? true else {
             messageCode = .lastPhysicalDisplay
             return false
         }
@@ -857,33 +909,46 @@ public final class DisplayTopologyController: @unchecked Sendable {
 
     @discardableResult
     private func revokeControl(for sessionID: String?) -> Bool {
+        retainedPhysicalUUID = nil
         controlHeartbeatAt = nil
-        let sessionToOverride = sessionID ?? lease.sessionID
+        let sessionToOverride = sessionID ?? lease.sessionID ?? pendingOverrideSessionID
         guard let sessionToOverride else {
             lease.clearLease()
-            return !controlRevocationPersistenceFailed
+            return true
         }
         do {
             try persistOverride(for: sessionToOverride)
-            controlRevocationPersistenceFailed = false
+            pendingOverrideSessionID = nil
             return true
         }
         catch {
             lease.clearLease()
-            controlRevocationPersistenceFailed = true
+            pendingOverrideSessionID = sessionToOverride
             messageCode = .recoveryIncomplete
             return false
         }
     }
 
-    private func restoreOne(targetUUID: String) {
+    private func restoreOne(targetUUID: String, now: Date) {
         do {
-            guard var journal = try store.load(),
+            guard var journal = try uncommittedRecovery ?? store.load(),
                   journal.disabledDisplayUUIDs.contains(targetUUID),
                   let original = journal.originalDisplays.first(where: { $0.uuid == targetUUID }) else {
                 messageCode = .invalidTarget
                 return
             }
+            // A retry from a stale row must never re-arm an expired lease,
+            // resume a released transaction, or discard the remaining debt.
+            guard !journal.manualOverride, journal.phase == .active,
+                  state == .active || state == .awaitingKeepConfirmation,
+                  journal.disabledDisplayUUIDs.count > 1 || journal.virtualDisplayUUID != nil else {
+                releaseControl()
+                return
+            }
+            // The row may arrive just ahead of the lease timer. Expiry owns
+            // the entire rollback, never write the old active journal over it.
+            expireLeases(now: now)
+            guard state == .active || state == .awaitingKeepConfirmation else { return }
             journal.pendingRestoreUUIDs = Array(Set(journal.pendingRestoreUUIDs + [targetUUID])).sorted()
             journal.phase = .restoringDisplays
             journal.updatedAt = Date()
@@ -896,17 +961,9 @@ public final class DisplayTopologyController: @unchecked Sendable {
             journal.pendingRestoreUUIDs.removeAll { $0 == targetUUID }
             journal.disabledDisplayUUIDs.removeAll { $0 == targetUUID }
             journal.updatedAt = Date()
-            if journal.disabledDisplayUUIDs.isEmpty && journal.virtualDisplayUUID == nil {
-                journal.phase = .restoringDisplays
-                try store.save(journal)
-                _ = revokeControl(for: journal.remoteSessionID)
-                state = .recovering
-                restoreAll()
-            } else {
-                journal.phase = .active
-                try store.save(journal)
-                state = .active
-            }
+            journal.phase = .active
+            try store.save(journal)
+            state = journal.confirmationDeadline == nil ? .active : .awaitingKeepConfirmation
             messageCode = nil
         } catch {
             state = .recoveryRequired
@@ -916,15 +973,17 @@ public final class DisplayTopologyController: @unchecked Sendable {
 
     private func restore(journal originalJournal: DisplayRecoveryJournal) -> DisplayRestorationOutcome {
         var journal = originalJournal
-        journal.phase = .restoringDisplays
-        journal.confirmationDeadline = nil
-        journal.updatedAt = Date()
-        do {
-            try store.save(journal)
-            uncommittedRecovery = nil
-            journalReadFailed = false
+        if journal.phase != .restoringDisplays || journal.confirmationDeadline != nil || uncommittedRecovery != nil {
+            journal.phase = .restoringDisplays
+            journal.confirmationDeadline = nil
+            journal.updatedAt = Date()
+            do {
+                try store.save(journal)
+                uncommittedRecovery = nil
+                journalReadFailed = false
+            }
+            catch { messageCode = .recoveryIncomplete; return .failed }
         }
-        catch { messageCode = .recoveryIncomplete; return .failed }
 
         // A prior attempt may have successfully re-enabled a display, removed
         // it from the journal, and then failed while restoring the main screen
@@ -1027,15 +1086,21 @@ public final class DisplayTopologyController: @unchecked Sendable {
             state = .recovering
             return false
         }
-        guard !controlRevocationPersistenceFailed else {
+        guard pendingOverrideSessionID == nil else {
             state = .recoveryRequired
             messageCode = .recoveryIncomplete
             return false
         }
         let current = driver.displays()
-        let expected = journal.originalDisplays.filter(\.isActive)
+        // A third-party virtual desktop may have been closed by its owner.
+        // It was never a target. Still require the original main display,
+        // every physical display, and all outputs we actually owned.
+        let expected = journal.originalDisplays.filter { original in
+            original.isActive && (!original.isVirtual || original.isOwned || original.isMain
+                || current.contains { $0.uuid == original.uuid })
+        }
         let identitiesMatch = expected.allSatisfy { original in
-            current.contains(where: { $0.uuid == original.uuid && $0.isUsable })
+            DisplayControlSafety.usableTarget(original.uuid, in: current) != nil
         }
         let mainMatches = journal.originalMainDisplayUUID.map { mainUUID in
             current.contains(where: { $0.uuid == mainUUID && $0.isMain && $0.isUsable })
@@ -1071,41 +1136,28 @@ public final class DisplayTopologyController: @unchecked Sendable {
 
     private func restoreDisplay(_ original: DisplayControlDisplay, journal: DisplayRecoveryJournal) -> DisplayEnableOutcome {
         guard identityCanCrossSession(original.uuid, journal: journal) else { return .failed }
+        guard original.isActive else { return .restored }
         let online = driver.displays()
-        if let existing = online.first(where: { $0.uuid == original.uuid }) {
-            guard original.isActive else { return .restored }
-            if existing.isUsable { return .restored }
-            // Resolve the current numeric ID from the stable UUID.
-            guard driver.setEnabled(existing, enabled: true) else { return .pending }
-            for _ in 0..<20 {
-                Thread.sleep(forTimeInterval: 0.25)
-                if let restored = snapshot().first(where: { $0.uuid == original.uuid }) {
-                    if restored.isUsable { return .restored }
-                } else if snapshot().contains(where: { $0.displayID == original.displayID && $0.uuid != original.uuid }) {
-                    return .failed
-                }
-            }
+        let matches = online.filter { $0.uuid == original.uuid }
+        guard matches.count <= 1 else { return .failed }
+        let target = matches.first ?? original
+        guard !online.contains(where: { $0.displayID == target.displayID && $0.uuid != target.uuid }) else {
             return .pending
         }
-        if online.contains(where: { $0.displayID == original.displayID && $0.uuid != original.uuid }) {
-            return .failed
+        if let existing = matches.first {
+            if existing.isUsable { return .restored }
+            // System sleep is not a request to wake or reconfigure a display.
+            if existing.isActive && existing.isAsleep { return .pending }
+        } else if journal.systemSessionID != DisplayRecoverySession.identifier {
+            // A stable UUID may come back with a different ID after login.
+            // Never issue a command to the previous session's numeric ID.
+            return .pending
         }
-        guard original.isActive else { return .restored }
-        // A numeric display ID from a previous login may belong to a different
-        // device. An absent UUID must wait for reconnection in that session.
-        guard journal.systemSessionID == DisplayRecoverySession.identifier else { return .failed }
-        let configured = driver.setEnabled(original, enabled: true)
-        guard configured else { return .pending }
-        for _ in 0..<20 {
-            Thread.sleep(forTimeInterval: 0.25)
-            if let restored = snapshot().first(where: { $0.uuid == original.uuid }) {
-                return restored.isUsable ? .restored : .pending
-            }
-            if snapshot().contains(where: { $0.displayID == original.displayID && $0.uuid != original.uuid }) {
-                return .failed
-            }
-        }
-        return .pending
+        guard driver.setEnabled(target, enabled: true) else { return .pending }
+        // Read the driver, not snapshot(): that includes a synthetic offline
+        // row from this very journal. Let the next timer tick retry if needed.
+        let after = readUntil { DisplayControlSafety.usableTarget(original.uuid, in: $0) != nil }
+        return DisplayControlSafety.usableTarget(original.uuid, in: after) == nil ? .pending : .restored
     }
 
     private func restoreOriginalMainAndLayout(
@@ -1127,13 +1179,22 @@ public final class DisplayTopologyController: @unchecked Sendable {
         if let mainUUID = journal.originalMainDisplayUUID,
            identityCanCrossSession(mainUUID, journal: journal),
            let main = current.first(where: { $0.uuid == mainUUID && $0.isUsable }) {
-            mainRestored = (main.isMain || driver.setMain(main))
-                && driver.displays().contains { $0.uuid == mainUUID && $0.isMain && $0.isUsable }
+            mainRestored = makeMainIfNeeded(main)
         } else if let mainUUID = journal.originalMainDisplayUUID {
             mainRestored = deferredUUIDs.contains(mainUUID)
         }
-        let layoutRestored = driver.restoreLayout(usableOriginals)
-        return mainRestored && layoutRestored
+        guard mainRestored else { return false }
+        // Restore the connected subset even while another screen is missing.
+        // A main-screen switch can shift every origin, so read it back first.
+        let live = driver.displays()
+        var needsLayout = false
+        for original in usableOriginals where original.isUsable {
+            guard let actual = DisplayControlSafety.usableTarget(original.uuid, in: live) else { return false }
+            if abs(actual.originX - original.originX) > 1 || abs(actual.originY - original.originY) > 1 {
+                needsLayout = true
+            }
+        }
+        return !needsLayout || driver.restoreLayout(usableOriginals)
     }
 
     private func identityCanCrossSession(_ uuid: String, journal: DisplayRecoveryJournal) -> Bool {
@@ -1204,7 +1265,12 @@ public final class DisplayTopologyController: @unchecked Sendable {
                 $0.uuid == selectedUUID && $0.isVirtual && $0.isOwned
             }
         }
-        return onlineActive.contains { !$0.isVirtual }
+        if let retainedPhysicalUUID {
+            return onlineActive.contains {
+                $0.uuid == retainedPhysicalUUID && !$0.isVirtual && $0.mirrorMasterUUID == nil
+            }
+        }
+        return onlineActive.contains { !$0.isVirtual && $0.mirrorMasterUUID == nil }
     }
 }
 
@@ -1238,15 +1304,19 @@ public final class MacDisplayTopologyDriver: DisplayTopologyDriving, @unchecked 
         if let sameID = current.first(where: { $0.displayID == display.displayID }), sameID.uuid != display.uuid {
             return false
         }
-        if let sameUUID = current.first(where: { $0.uuid == display.uuid }) {
+        let matches = current.filter { $0.uuid == display.uuid }
+        guard matches.count <= 1 else { return false }
+        if let sameUUID = matches.first {
             if enabled && sameUUID.isUsable { return true }
-            guard enabled || sameUUID.isActive else { return false }
-            guard enabled || current.contains(where: { $0.uuid != sameUUID.uuid && $0.isUsable }) else { return false }
+            guard enabled || (sameUUID.isUsable && !sameUUID.isMain && !sameUUID.isVirtual) else { return false }
+            guard enabled || current.contains(where: {
+                $0.uuid != sameUUID.uuid && $0.isUsable && $0.mirrorMasterUUID == nil && (!$0.isVirtual || $0.isOwned)
+            }) else { return false }
         } else if !enabled {
             return false
         }
         var errorCode: Int32 = 0
-        return MDDisplaySetEnabled(display.displayID, enabled, &errorCode)
+        return MDDisplaySetEnabled(matches.first?.displayID ?? display.displayID, enabled, &errorCode)
     }
 
     public func setMain(_ display: DisplayControlDisplay) -> Bool {

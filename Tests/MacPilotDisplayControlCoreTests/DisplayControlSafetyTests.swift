@@ -3,6 +3,23 @@ import Testing
 @testable import MacPilotDisplayControlCore
 
 struct DisplayControlSafetyTests {
+    @Test func onlyAVerifiedIdleResponseAllowsHelperRetirement() {
+        let panel = display("panel", id: 1, main: true)
+        let idle = DisplayControlResponse(displays: [panel], state: .idle, helperReady: false)
+        #expect(idle.isRestorationComplete)
+        #expect(!idle.operation(UUID(), status: .accepted).isRestorationComplete)
+        #expect(!idle.operation(UUID(), status: .interrupted).isRestorationComplete)
+        for reason in ["recoveryIncomplete", "orphanVirtualDisplay", "operationRejected", "unknownFutureError"] {
+            let pending = DisplayControlResponse(displays: [panel], state: .idle, message: reason, helperReady: false)
+            #expect(!pending.isRestorationComplete)
+        }
+        #expect(!DisplayControlResponse(displays: [panel], state: .idle,
+            helperReady: true, virtualDisplayUUID: "outstanding").isRestorationComplete)
+        #expect(!DisplayControlResponse(displays: [panel], state: .idle,
+            helperReady: true, policy: .localPhysical).isRestorationComplete)
+        #expect(!DisplayControlResponse(displays: [panel], state: .recovering, helperReady: true).isRestorationComplete)
+    }
+
     private func display(
         _ uuid: String,
         id: UInt32,

@@ -16,7 +16,8 @@ struct DisplayControlSettingsView: View {
                 // Failures used to appear at the bottom of the page only, below
                 // the recovery card — after a UU confirmation timeout the page
                 // looked normal even though nothing had been applied.
-                if let key = control.errorKey {
+                if let key = control.errorKey,
+                   key != "displayError_userOverride" || control.uuObservation.status == .connected {
                     InlineWarningBox {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(translatedError(key))
@@ -25,14 +26,14 @@ struct DisplayControlSettingsView: View {
                                     control.applyRemotePolicy(userInitiated: true)
                                 }
                                 .controlSize(.small)
-                                .disabled(!control.canChange)
+                                .disabled(!canApplyRemoteRule)
                             }
                         }
                     }
                 }
                 SettingsCard {
                     Text(model.t("displayCurrentScreens")).font(.headline)
-                    Text(model.t("displayState_" + (control.snapshot?.state.rawValue ?? "unavailable")))
+                    Text(model.t(stateKey))
                         .font(.subheadline).foregroundStyle(.secondary)
                     if control.displays.isEmpty {
                         Text(model.t("displayNoInventory")).font(.caption).foregroundStyle(.secondary)
@@ -45,7 +46,7 @@ struct DisplayControlSettingsView: View {
                             .macPilotProminentButtonStyle()
                     }
                     Text(model.t("displayTopologyHint")).font(.caption).foregroundStyle(.secondary)
-                    if let deadline = control.snapshot?.confirmationDeadline {
+                    if control.holdsControl, let deadline = control.snapshot?.confirmationDeadline {
                         Text(model.t("displayPendingConfirmation", control.remainingSeconds))
                             .font(.subheadline).foregroundStyle(.orange)
                             .accessibilityValue(deadline.formatted())
@@ -67,7 +68,11 @@ struct DisplayControlSettingsView: View {
                             Text(model.t("displayChooseScreen")).tag("")
                             ForEach(control.displays.filter { !$0.isVirtual }) { display in
                                 Text(displayName(display)).tag(display.uuid)
+                                    .disabled(!DisplayControlMenuPolicy.canKeepOnly(display, displays: control.displays))
                             }
+                        }
+                        if !hasRetainedScreen {
+                            Text(model.t("displaySelectTarget")).font(.caption).foregroundStyle(.orange)
                         }
                     }
                     Text(model.t(control.uuObservation.statusTextKey))
@@ -84,8 +89,7 @@ struct DisplayControlSettingsView: View {
                             }
                         }
                         Button(model.t("displayApplyUUNow")) { control.applyRemotePolicy(userInitiated: true) }
-                            .disabled(!control.canChange || control.settings.uuPolicy == .none
-                                      || control.uuObservation.status != .connected)
+                            .disabled(!canApplyRemoteRule)
                     }
                     Text(model.t("displayRuleChangeHint")).font(.caption).foregroundStyle(.secondary)
                 }
@@ -118,6 +122,28 @@ struct DisplayControlSettingsView: View {
         }
     }
 
+    private var stateKey: String {
+        if let snapshot = control.snapshot, snapshot.state == .idle,
+           snapshot.message == DisplayControlMessageCode.recoveryIncomplete.rawValue, snapshot.policy != nil {
+            return "displayReleasedPending"
+        }
+        return "displayState_" + (control.snapshot?.state.rawValue ?? "unavailable")
+    }
+
+    private var hasRetainedScreen: Bool {
+        let target = DisplayControlMenuPolicy.target(uuid: control.settings.targetUUID, displays: control.displays)
+        return DisplayControlMenuPolicy.canKeepOnly(target, displays: control.displays)
+    }
+
+    private var canApplyRemoteRule: Bool {
+        guard control.canChange, control.uuObservation.status == .connected else { return false }
+        switch control.settings.uuPolicy {
+        case .none: return false
+        case .keepPhysical: return hasRetainedScreen
+        case .virtualOnly, .addVirtual: return control.settings.hasValidVirtualSize
+        }
+    }
+
     private func translatedError(_ key: String) -> String {
         let translated = model.t(key)
         return translated == key ? model.t("displayOperationFailed") : translated
@@ -144,9 +170,10 @@ struct DisplayControlSettingsView: View {
             if !display.isActive, display.isOwned {
                 Button(model.t("displayRestoreScreen")) { control.restore(targetUUID: display.uuid) }
             } else if display.isUsable, !display.isVirtual {
-                Button(model.t("displayKeepOnly")) { control.keepOnly(display) }.disabled(!control.canChange)
+                Button(model.t("displayKeepOnly")) { control.keepOnly(display) }
+                    .disabled(!control.canChange || !DisplayControlMenuPolicy.canKeepOnly(display, displays: control.displays))
                 Button(model.t("displayDisableScreen")) { control.disable(display) }
-                    .disabled(!control.canChange || control.displays.filter { !$0.isVirtual && $0.isUsable }.count < 2)
+                    .disabled(!control.canChange || !DisplayControlMenuPolicy.canDisable(display, displays: control.displays))
             }
         }
         .padding(.vertical, 5)

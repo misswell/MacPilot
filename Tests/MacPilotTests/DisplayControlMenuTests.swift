@@ -30,6 +30,18 @@ struct DisplayControlMenuTests {
         )
 
         #expect(!DisplayControlMenuPolicy.canKeepOnly(virtual, displays: [virtual]))
+        #expect(!DisplayControlMenuPolicy.canDisable(virtual,
+            displays: [virtual, physical("built-in", id: 7, main: true)]))
+    }
+
+    @Test func ambiguousOrMirroredTargetsAreNotOfferedAsTheOnlyOutput() {
+        let main = physical("main", id: 7, main: true)
+        let duplicate = physical("main", id: 8, main: false)
+        let mirror = DisplayControlDisplay(uuid: "mirror", displayID: 9, name: "Mirror",
+            isBuiltIn: false, isVirtual: false, isOnline: true, isActive: true, isMain: false,
+            width: 1920, height: 1080, mirrorMasterUUID: main.uuid)
+        #expect(DisplayControlMenuPolicy.target(uuid: main.uuid, displays: [main, duplicate]) == nil)
+        #expect(!DisplayControlMenuPolicy.canKeepOnly(mirror, displays: [main, mirror]))
     }
 
     @Test func aForeignVirtualSurvivorDoesNotAuthorizeDisablingTheLastPhysicalDisplay() {
@@ -63,7 +75,7 @@ struct DisplayControlMenuTests {
 
     @Test func menuCopyHasChineseAndEnglishLabels() {
         for key in ["displayMenuCurrentScreen", "displayMenuUnknownScreen",
-                    "displayMenuDisableCurrent", "displayMenuKeepCurrent"] {
+                    "displayMenuDisableCurrent", "displayMenuKeepCurrent", "displayReleasedPending"] {
             #expect(AppText.displayControlChinese[key] != nil)
             #expect(AppText.displayControlEnglish[key] != nil)
             #expect(AppText.value(key, language: .simplifiedChinese) != key)
@@ -118,6 +130,68 @@ struct DisplayControlMenuTests {
         refresh(menu)
 
         #expect(menu.items.isEmpty)
+    }
+
+    @Test func changingTopologyInvalidatesFrozenMenuActionsButStillAllowsRelease() async throws {
+        guard #available(macOS 14.4, *) else { return }
+        let app = NSApplication.shared
+        let center = NotificationCenter()
+        let client = MenuClient(displays: [physical("main", id: 7, main: true),
+                                           physical("external", id: 8, main: false)])
+        let control = DisplayControlModel(client: client, showsConfirmation: false,
+            prepareVisibleOutputs: { true }, controlStateChanged: { _ in })
+        control.setEnabled(true)
+        control.start()
+        defer { control.stop() }
+        await control.refresh()
+        var screens = [MenuBarDisplay(uuid: "external", frame: CGRect(x: -800, y: 0, width: 800, height: 600)),
+                       MenuBarDisplay(uuid: "main", frame: CGRect(x: 0, y: 0, width: 800, height: 600))]
+        let controller = MenuBarDisplayController(notificationCenter: center, screens: { screens },
+            pointer: { CGPoint(x: -50, y: 400) }, menuFactory: { context in
+                MenuBarMenuSession.hostingSource(DisplayControlMenuSection(
+                    control: control, context: context, isFeatureEnabled: true))
+            }, makeStatusItem: { MenuItem() }, removeItem: { _ in })
+        defer { controller.setEnabled(false); controller.stop() }
+        let session = try #require(controller.prepareMenuSession())
+        defer { withExtendedLifetime(session) {} }
+        let submenu = try #require(session.menu.items.compactMap(\.submenu).first)
+        let disable = try #require(submenu.item(withTitle: control.t("displayMenuDisableCurrent")))
+        let release = try #require(submenu.item(withTitle: control.t("displayRestoreAll")))
+        #expect(disable.isEnabled)
+        #expect(release.isEnabled)
+        #expect(controller.targetUUID == "external")
+        screens.removeFirst()
+        center.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        #expect(controller.targetUUID == nil)
+        let action = try #require(disable.action)
+        #expect(app.sendAction(action, to: disable.target, from: disable))
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(!control.isBusy)
+        #expect(client.mutations.isEmpty)
+        let restore = try #require(release.action)
+        #expect(app.sendAction(restore, to: release.target, from: release))
+        for _ in 0..<200 where client.mutations.isEmpty { await Task.yield() }
+        #expect(client.mutations == [.restore])
+    }
+
+    private final class MenuItem: MenuBarStatusItem {
+        var autosaveName: NSStatusItem.AutosaveName!
+        var isVisible = true
+        var button: NSStatusBarButton? { nil }
+        var menu: NSMenu?
+    }
+
+    private final class MenuClient: DisplayRecoverySending {
+        var mutations: [DisplayControlCommand] = []
+        let displays: [DisplayControlDisplay]
+        let generation = UUID()
+        init(displays: [DisplayControlDisplay]) { self.displays = displays }
+        func send(_ request: DisplayControlRequest) async throws -> DisplayControlResponse {
+            if request.isMutation { mutations.append(request.command) }
+            return .init(displays: displays, state: .idle, generation: generation, helperReady: true)
+        }
     }
 
     private func makeController() -> MenuBarDisplayController {

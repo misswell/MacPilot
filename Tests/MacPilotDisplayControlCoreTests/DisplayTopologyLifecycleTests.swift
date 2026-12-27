@@ -3,6 +3,146 @@ import Testing
 @testable import MacPilotDisplayControlCore
 
 struct DisplayTopologyLifecycleTests {
+    @Test func delayedDisableReadbackDoesNotUndoAValidChange() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        f.driver.lagNextDisable = true
+        f.controller.handle(.init(command: .disable, targetUUID: "two", generation: f.generation))
+        #expect(f.controller.response().state == .awaitingKeepConfirmation)
+        #expect(try f.store.load()?.disabledDisplayUUIDs == ["two"])
+        #expect(f.driver.enabledUUIDs == ["two"])
+        f.controller.releaseControl()
+        f.controller.expireLeases(now: Date().addingTimeInterval(2))
+        #expect(f.driver.current.contains { $0.uuid == "two" && $0.isUsable })
+        #expect(try f.store.load() == nil)
+    }
+
+    @Test func keepingAPhysicalScreenDoesNotDisableAnUnownedVirtualDesktop() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        f.driver.current.append(.init(uuid: "other", displayID: 3, name: "other", isBuiltIn: false,
+            isVirtual: true, isOnline: true, isActive: true, isMain: false, width: 1280, height: 720))
+        f.controller.handle(.init(command: .keepOnly, targetUUID: "one", generation: f.generation))
+        #expect(f.controller.response().state == .awaitingKeepConfirmation)
+        #expect(f.driver.current.contains { $0.uuid == "other" && $0.isUsable })
+        #expect(f.driver.enabledUUIDs == ["two"])
+        #expect(try f.store.load()?.disabledDisplayUUIDs == ["two"])
+        // Quitting the owner of that desktop must not strand the helper
+        // waiting for an output MacPilot neither owned nor disabled.
+        f.driver.current.removeAll { $0.uuid == "other" }
+        f.controller.releaseControl()
+        f.controller.expireLeases(now: Date().addingTimeInterval(2))
+        #expect(f.controller.response().isRestorationComplete)
+        #expect(!f.driver.enabledUUIDs.contains("other"))
+        #expect(try f.store.load() == nil)
+    }
+
+    @Test func rowReleaseAfterLeaseExpiryRestoresAllScreensBeforeTheNextTick() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        f.driver.current.append(.init(uuid: "three", displayID: 3, name: "three", isBuiltIn: false,
+            isVirtual: false, isOnline: true, isActive: true, isMain: false, width: 1280, height: 720))
+        let now = Date()
+        f.controller.handle(.init(command: .keepOnly, targetUUID: "one", generation: f.generation), now: now)
+        f.controller.handle(.init(command: .confirmChange, generation: f.generation, confirmed: true), now: now)
+        #expect(f.controller.response().state == .active)
+        f.controller.handle(.init(command: .restore, targetUUID: "two", generation: f.generation),
+            now: now.addingTimeInterval(DisplayRemoteLease.lifetime + 1))
+        #expect(Set(f.driver.current.filter(\.isUsable).map(\.uuid)) == ["one", "two", "three"])
+        #expect(try f.store.load()?.phase == .complete)
+        f.controller.expireLeases(now: Date().addingTimeInterval(2))
+        #expect(f.controller.response().isRestorationComplete)
+    }
+
+    @Test func anUnrelatedOutputCannotSubstituteForTheChosenScreenMidChange() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        f.driver.afterDisable = {
+            f.driver.current.removeAll { $0.uuid == "one" }
+            f.driver.current.append(.init(uuid: "new", displayID: 3, name: "new", isBuiltIn: false,
+                isVirtual: false, isOnline: true, isActive: true, isMain: true, width: 1280, height: 720))
+        }
+        f.controller.handle(.init(command: .keepOnly, targetUUID: "one", generation: f.generation))
+        #expect(f.controller.response().confirmationDeadline == nil)
+        #expect(f.driver.current.contains { $0.uuid == "two" && $0.isUsable })
+        #expect(!f.driver.enabledUUIDs.contains("new"))
+        #expect(try f.store.load()?.isComplete == true)
+    }
+
+    @Test func aStaleRowRestoreCannotReleaseANewerControlSession() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        let old = f.generation
+        f.controller.releaseControl()
+        f.controller.handle(.init(command: .disable, targetUUID: "two", generation: f.generation))
+        f.controller.handle(.init(command: .restore, targetUUID: "two", generation: old))
+        #expect(f.controller.response().message == DisplayControlMessageCode.staleGeneration.rawValue)
+        #expect(f.controller.response().state == .awaitingKeepConfirmation)
+        #expect(try f.store.load()?.disabledDisplayUUIDs == ["two"])
+        #expect(f.driver.enabledUUIDs == ["two"])
+    }
+
+    @Test func replacingTheRetainedPanelCannotRenewTheLeaseOnAnUnrelatedOutput() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        f.controller.handle(.init(command: .keepOnly, targetUUID: "one", generation: f.generation))
+        f.controller.handle(.init(command: .confirmChange, generation: f.generation, confirmed: true))
+        #expect(f.controller.response().state == .active)
+        f.driver.current = [.init(uuid: "replacement", displayID: 1, name: "replacement", isBuiltIn: false,
+            isVirtual: false, isOnline: true, isActive: true, isMain: true, width: 1280, height: 720)]
+        f.controller.handle(.init(command: .heartbeat, generation: f.generation))
+        #expect(f.controller.response().state == .recoveryRequired)
+        #expect(f.driver.current.contains { $0.uuid == "two" && $0.isUsable })
+        #expect(!f.driver.enabledUUIDs.contains("one"))
+        #expect(!f.driver.enabledUUIDs.contains("replacement"))
+        #expect(try f.store.load()?.pendingRestoreUUIDs == ["one"])
+    }
+
+    @Test func aRowRetryNeverReactivatesAReleasedTransaction() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        f.driver.current.append(.init(uuid: "three", displayID: 3, name: "three", isBuiltIn: false,
+            isVirtual: false, isOnline: true, isActive: true, isMain: false, width: 1280, height: 720))
+        f.controller.handle(.init(command: .keepOnly, targetUUID: "one", generation: f.generation))
+        f.driver.failEnables = true
+        f.controller.releaseControl()
+        #expect(f.controller.response().state == .idle)
+        f.driver.failEnables = false
+        f.driver.failEnableUUID = "three"
+        f.controller.handle(.init(command: .restore, targetUUID: "two", generation: f.generation))
+        #expect(f.controller.response().state == .idle)
+        #expect(f.controller.response().message == DisplayControlMessageCode.recoveryIncomplete.rawValue)
+        #expect(try f.store.load()?.phase == .restoringDisplays)
+        #expect(try f.store.load()?.pendingRestoreUUIDs == ["three"])
+        f.driver.failEnableUUID = nil
+        f.controller.expireLeases()
+        f.controller.expireLeases(now: Date().addingTimeInterval(2))
+        #expect(try f.store.load() == nil)
+    }
+
+    @Test func releaseWithNoUsablePhysicalOutputStaysInRecovery() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        f.controller.handle(.init(command: .disable, targetUUID: "two", generation: f.generation))
+        f.driver.current.removeAll()
+        f.driver.failEnables = true
+        f.controller.releaseControl()
+        #expect(f.controller.response().state == .recoveryRequired)
+        #expect(try f.store.load()?.manualOverride == true)
+        let journal = try #require(try f.store.load())
+        #expect(Set(journal.pendingRestoreUUIDs) == ["one", "two"])
+    }
+
+    @Test func aDisplayConfigurationIsNeverCancelledAfterCommit() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let bridge = try String(contentsOf: root.appendingPathComponent(
+            "Sources/MacPilotDisplayBridge/MacPilotDisplayBridge.m"), encoding: .utf8)
+        let commit = try #require(bridge.range(of: "CGCompleteDisplayConfiguration(config,"))
+        #expect(bridge[..<commit.lowerBound].contains("CGCancelDisplayConfiguration(config)"))
+        #expect(!bridge[commit.upperBound...].contains("CGCancelDisplayConfiguration(config)"))
+    }
+
     @Test func restartRetainsCreationIntentWhenUUIDCommitFailedAndAnUnclaimedVirtualRemains() throws {
         let f = LifecycleFixture()
         defer { f.removeFiles() }
@@ -68,6 +208,44 @@ struct DisplayTopologyLifecycleTests {
         #expect(f.driver.current.contains { $0.uuid == "two" && $0.isUsable })
         #expect(try f.store.load()?.pendingRestoreUUIDs == ["one"])
         #expect(f.controller.response().state == .recoveryRequired)
+    }
+
+    @Test func disconnectedScreenDoesNotBlockRestoringTheOnlineLayoutOrCauseRepeatedWrites() throws {
+        let f = LifecycleFixture()
+        defer { f.removeFiles() }
+        let right = DisplayControlDisplay(uuid: "two", displayID: 2, name: "two", isBuiltIn: false,
+            isVirtual: false, isOnline: true, isActive: true, isMain: false, width: 1920, height: 1080, originX: 1920)
+        let missing = DisplayControlDisplay(uuid: "three", displayID: 3, name: "three", isBuiltIn: false,
+            isVirtual: false, isOnline: true, isActive: true, isMain: false, width: 1920, height: 1080, originX: -1920)
+        var journal = DisplayRecoveryJournal(generation: UUID(), policy: .localPhysical,
+            originalDisplays: [f.driver.current[0], right, missing])
+        journal.disabledDisplayUUIDs = ["three"]
+        try f.store.save(journal)
+        f.driver.failEnableUUID = "three"
+        f.controller.releaseControl()
+        #expect(Set(f.driver.layoutUUIDs) == ["one", "two"])
+        #expect(try f.store.load()?.pendingRestoreUUIDs == ["three"])
+        f.driver.current[1] = right
+        f.controller.expireLeases()
+        #expect(f.driver.layoutUUIDs.count == 2)
+        #expect(!f.controller.response().isRestorationComplete)
+    }
+
+    @Test func releasePersistsTheRevokedSessionAfterTransientStorageFailureWithoutAJournal() throws {
+        let f = LifecycleFixture(beforeSave: { _ in throw DisplayRecoveryJournalStore.StoreError.writeVerificationFailed })
+        defer { f.removeFiles() }
+        f.controller.handle(.init(command: .keepOnly, targetUUID: "one", generation: f.generation,
+            remoteSessionID: "tablet", policy: .remotePhysical))
+        #expect(try f.store.load() == nil)
+        let override = DisplaySessionOverrideStore(fileURL: f.root.appendingPathComponent("override.json"))
+        try FileManager.default.createDirectory(at: override.fileURL, withIntermediateDirectories: true)
+        f.controller.releaseControl()
+        #expect(f.controller.response().state == .recoveryRequired)
+        try FileManager.default.removeItem(at: override.fileURL)
+        f.controller.expireLeases()
+        #expect(try override.load() == "tablet")
+        #expect(f.controller.response().isRestorationComplete)
+        #expect(f.driver.enabledUUIDs.isEmpty)
     }
 
     @Test func explicitReleaseKeepsDisconnectedDisplayRecoveryPendingUntilReconnect() throws {
@@ -510,8 +688,15 @@ private final class LifecycleDisplayDriver: DisplayTopologyDriving, @unchecked S
     var layoutUUIDs: [String] = []
 
     var afterCreationEnumeration: (() -> Void)?
+    var lagNextDisable = false
+    var afterDisable: (() -> Void)?
+    private var previousSnapshot: [DisplayControlDisplay]?
     private var didCreate = false
     func displays() -> [DisplayControlDisplay] {
+        if let previousSnapshot {
+            self.previousSnapshot = nil
+            return previousSnapshot
+        }
         if didCreate { afterCreationEnumeration?() }
         return hiddenVirtual ? current.filter { !$0.isVirtual } : current
     }
@@ -520,7 +705,13 @@ private final class LifecycleDisplayDriver: DisplayTopologyDriving, @unchecked S
         if enabled {
             guard !failEnables, display.uuid != failEnableUUID else { return false }
             if !current.contains(where: { $0.uuid == display.uuid }) { current.append(display) }
-        } else { current.removeAll { $0.uuid == display.uuid } }
+        } else {
+            if lagNextDisable { previousSnapshot = current; lagNextDisable = false }
+            current.removeAll { $0.uuid == display.uuid }
+            let callback = afterDisable
+            afterDisable = nil
+            callback?()
+        }
         return true
     }
     func setMain(_ display: DisplayControlDisplay) -> Bool {

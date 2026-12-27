@@ -43,7 +43,7 @@ final class DisplayRecoveryAgent: NSObject, NSXPCListenerDelegate, @unchecked Se
     private var terminationRequested = false
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
-    private let heartbeatTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+    private let heartbeatTimer: DispatchSourceTimer
     private var terminationSignals: [DispatchSourceSignal] = []
     private let statusCache = DisplayRecoveryStatusCache()
     private let operationStore = DisplayOperationStore.standard
@@ -51,6 +51,10 @@ final class DisplayRecoveryAgent: NSObject, NSXPCListenerDelegate, @unchecked Se
 
     private override init() {
         listener = NSXPCListener(machServiceName: DisplayRecoveryService.serviceName)
+        // Dispatch coalesces ticks while this queue is busy. Enqueuing a new
+        // work item from a global timer every second can indefinitely delay
+        // the emergency shortcut behind a slow display driver.
+        heartbeatTimer = DispatchSource.makeTimerSource(queue: operations)
         super.init()
         activeDisplayRecoveryAgent = self
     }
@@ -67,26 +71,19 @@ final class DisplayRecoveryAgent: NSObject, NSXPCListenerDelegate, @unchecked Se
         operations.sync {
             controller.setEmergencyHotKeyReady(hotKeyReady && listenerReady)
             controller.setAuthenticationReady(authenticationReady)
+            statusCache.update(controller.response())
         }
-        statusCache.update(controller.response())
 
         listener.delegate = self
         listener.resume()
         listenerReady = true
-        operations.sync { controller.setEmergencyHotKeyReady(hotKeyReady && listenerReady) }
-        statusCache.update(controller.response())
+        operations.sync {
+            controller.setEmergencyHotKeyReady(hotKeyReady && listenerReady)
+            statusCache.update(controller.response())
+        }
 
         heartbeatTimer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
-        heartbeatTimer.setEventHandler(handler: DisplayRecoveryEventHandler.enqueue(on: operations) { @Sendable [weak self] in
-            guard let self else { return }
-            if self.terminationRequested {
-                self.controller.restoreAll()
-                if self.controller.response().state == .idle { exit(EXIT_SUCCESS) }
-            } else {
-                self.controller.expireLeases()
-            }
-            self.statusCache.update(self.controller.response())
-        })
+        heartbeatTimer.setEventHandler(handler: makeHeartbeatHandler())
         heartbeatTimer.resume()
 
         for signalNumber in [SIGTERM, SIGINT] {
@@ -96,8 +93,7 @@ final class DisplayRecoveryAgent: NSObject, NSXPCListenerDelegate, @unchecked Se
                 guard let self else { return }
                 self.terminationRequested = true
                 self.controller.setEmergencyHotKeyReady(false)
-                self.controller.restoreAll()
-                if self.controller.response().state == .idle { exit(EXIT_SUCCESS) }
+                self.restoreBeforeExit()
             })
             terminationSignals.append(source)
             source.resume()
@@ -107,6 +103,25 @@ final class DisplayRecoveryAgent: NSObject, NSXPCListenerDelegate, @unchecked Se
         app.setActivationPolicy(.prohibited)
         app.run()
         fatalError("The display recovery agent event loop unexpectedly exited.")
+    }
+
+    private nonisolated func makeHeartbeatHandler() -> @Sendable () -> Void {
+        { [weak self] in
+            guard let self else { return }
+            if self.terminationRequested {
+                self.restoreBeforeExit()
+            } else {
+                self.controller.expireLeases()
+                self.statusCache.update(self.controller.response())
+            }
+        }
+    }
+
+    private func restoreBeforeExit() {
+        controller.restoreAll()
+        let response = controller.response()
+        statusCache.update(response)
+        if response.isRestorationComplete { exit(EXIT_SUCCESS) }
     }
 
     private func acquireJournalLock() -> Bool {
@@ -140,8 +155,10 @@ final class DisplayRecoveryAgent: NSObject, NSXPCListenerDelegate, @unchecked Se
     }
 
     func emergencyRestore() {
+        statusCache.markManaging(for: .restore)
         operations.async {
             self.controller.releaseControl()
+            self.statusCache.update(self.controller.response())
         }
     }
 

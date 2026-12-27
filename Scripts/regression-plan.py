@@ -56,7 +56,7 @@ DECL_RE = re.compile(
     re.MULTILINE,
 )
 
-CODE_SUFFIXES = (".swift",)
+CODE_SUFFIXES = (".swift", ".m", ".mm", ".h", ".c", ".cpp", ".hpp")
 SCRIPT_SUFFIXES = (".sh", ".py", ".zsh", ".swift")
 NON_CODE_PREFIXES = ("docs/", "marketing/", "website/", ".github/PULL_REQUEST_TEMPLATE")
 

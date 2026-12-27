@@ -212,6 +212,16 @@ public enum DisplayRecoveryService {
 }
 
 public enum DisplayControlSafety {
+    /// A hot-plug can leave two rows claiming a UUID, or reuse an old numeric
+    /// ID. Refuse ambiguous handles instead of choosing the first match.
+    public static func usableTarget(_ uuid: String, in displays: [DisplayControlDisplay]) -> DisplayControlDisplay? {
+        let matches = displays.filter { $0.uuid == uuid }
+        guard !uuid.isEmpty, matches.count == 1, let target = matches.first, target.isUsable,
+              !displays.contains(where: { $0.displayID == target.displayID && $0.uuid != uuid && $0.isOnline })
+        else { return nil }
+        return target
+    }
+
     public static func canDisable(
         targetUUID: String,
         displays: [DisplayControlDisplay],
@@ -220,12 +230,11 @@ public enum DisplayControlSafety {
         virtualSelectionConfirmed: Bool,
         confirmedVirtualUUID: String? = nil
     ) -> Bool {
-        guard let target = displays.first(where: { $0.uuid == targetUUID }), target.isUsable else { return false }
+        guard let target = usableTarget(targetUUID, in: displays), !target.isVirtual else { return false }
 
         let survivors = displays.filter { candidate in
             guard candidate.uuid != targetUUID, candidate.isUsable else { return false }
-            if candidate.mirrorMasterUUID == targetUUID { return false }
-            return true
+            return candidate.mirrorMasterUUID == nil && usableTarget(candidate.uuid, in: displays) != nil
         }
         guard !survivors.isEmpty else { return false }
 
@@ -249,9 +258,9 @@ public enum DisplayControlSafety {
         remoteSessionIsFresh: Bool,
         virtualSelectionConfirmed: Bool
     ) -> Bool {
-        guard let target = displays.first(where: { $0.uuid == targetUUID }), target.isUsable else { return false }
+        guard let target = usableTarget(targetUUID, in: displays), target.mirrorMasterUUID == nil else { return false }
         if !target.isVirtual { return true }
-        return policy == .remoteVirtualOnly && remoteSessionIsFresh && virtualSelectionConfirmed
+        return target.isOwned && policy == .remoteVirtualOnly && remoteSessionIsFresh && virtualSelectionConfirmed
     }
 }
 
@@ -264,6 +273,18 @@ public extension DisplayControlRequest {
 }
 
 public extension DisplayControlResponse {
+    /// A manual release can be idle while an unplugged screen is still owed
+    /// recovery. A helper with that obligation must remain registered.
+    var isRestorationComplete: Bool {
+        guard state == .idle, virtualDisplayUUID == nil, confirmationDeadline == nil,
+              policy == nil, operationStatus != .accepted, operationStatus != .interrupted else { return false }
+        guard let message else { return true }
+        switch DisplayControlMessageCode(rawValue: message) {
+        case .userOverride, .confirmationExpired, .uuSessionRequired: return true
+        default: return false
+        }
+    }
+
     func operation(_ id: UUID, status: DisplayOperationStatus) -> Self {
         Self(displays: displays, state: state, message: message, generation: generation,
              confirmationDeadline: confirmationDeadline, helperReady: helperReady,

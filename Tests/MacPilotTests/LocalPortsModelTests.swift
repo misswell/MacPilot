@@ -214,26 +214,45 @@ struct LocalPortsModelTests {
     }
 
     @Test func successfulCloseClearsPlanAndRefreshesSnapshot() async throws {
-        let snapshot = LocalPortSnapshot(activities: [fixtureActivity()])
-        let recorder = ScanRecorder(snapshot: snapshot)
-        let model = LocalPortsModel(environment: makeEnvironment(scan: { recorder.scan() }))
+        let activity = fixtureActivity()
+        let recorder = ScanRecorder(snapshot: LocalPortSnapshot(activities: [activity]))
+        let signals = SignalRecorder()
+        let environment = LocalPortCloseEnvironment(
+            scan: {
+                let snapshot = recorder.scan()
+                return signals.values.isEmpty ? snapshot : .empty
+            },
+            listenerScan: { signals.values.isEmpty ? [activity.listener] : [] },
+            identity: { pid in LocalPortProcessIdentity(pid: pid, uid: 501, startSeconds: 100, startMicroseconds: 1, executablePath: CommandLine.arguments.first ?? "/usr/bin/true") },
+            signal: { _, signal in signals.record(signal); return 0 },
+            sleep: { _ in },
+            currentUID: { 501 },
+            currentPID: { 999 }
+        )
+        let model = LocalPortsModel(environment: environment)
+        defer { model.shutdown() }
 
         model.startVisibleSession()
         try await waitForRefresh(toFinish: model)
-        model.prepareClose(for: fixtureActivity())
+        try #require(model.snapshot.activities.first?.process.pid == activity.process.pid)
+        model.prepareClose(for: activity)
         for _ in 0..<100 where model.pendingClosePlan == nil {
             try await Task.sleep(for: .milliseconds(5))
         }
-        #expect(model.pendingClosePlan != nil)
+        try #require(model.pendingClosePlan != nil)
 
         model.confirmClose()
-        for _ in 0..<100 where model.isClosing {
+        // The close result starts an asynchronous refresh. Wait for the
+        // refreshed snapshot before inspecting scans on the worker queue.
+        for _ in 0..<100 where model.isClosing || model.isRefreshing {
             try await Task.sleep(for: .milliseconds(5))
         }
+        try #require(!model.isClosing && !model.isRefreshing)
+        #expect(signals.values == [Int32(SIGTERM)])
         #expect(model.pendingClosePlan == nil)
         #expect(model.lastCloseResult?.portFree == true)
         #expect(recorder.calls >= 4)
-        model.shutdown()
+        #expect(model.snapshot.activities.isEmpty)
     }
 
     @Test func failedCloseClearsPendingPlanWithoutSendingASecondSignal() async throws {

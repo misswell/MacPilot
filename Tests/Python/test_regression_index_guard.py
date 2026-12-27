@@ -32,6 +32,14 @@ def fixture():
 
 
 class RegressionIndexGuardTests(unittest.TestCase):
+    def test_display_bridge_on_its_own_runs_topology_regressions(self):
+        index = planner.load_index(planner.DEFAULT_INDEX)
+        for path in ("Sources/MacPilotDisplayBridge/MacPilotDisplayBridge.m",
+                     "Sources/MacPilotDisplayBridge/include/MacPilotDisplayBridge.h"):
+            plan = planner.build_plan(index, [("M", "", path)])
+            self.assertIn("disp-001-recovery-not-durable", [r["id"] for r in plan["matched_rules"]], path)
+            self.assertIn("DisplayTopology", plan["test_commands"][0]["verify_filter"])
+
     def test_additive_coverage_is_allowed(self):
         old, new = fixture(), fixture()
         new["modules"][0]["rules"][0]["test_filters"].append("NewTests")

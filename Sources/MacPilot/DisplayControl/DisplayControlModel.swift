@@ -25,6 +25,8 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     private var pollTask: Task<Void, Never>?
     private var operationTask: Task<Void, Never>?
     private var serviceLifecycleTask: Task<Void, Never>?
+    private var deferredRemovalTask: Task<Void, Never>?
+    private let cleanupProbeDelay: Duration
     private var prepareTask: Task<Void, Never>?
     private var prepareTaskID: UInt64?
     private var activePreparation: UInt64?
@@ -41,6 +43,15 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     private var automaticApplyFailureCount = 0
     private var automaticApplyRetrySessionID: String?
     private var operationEpoch = UUID()
+    private struct PendingRelease {
+        var request: DisplayControlRequest
+        let originalGeneration: UUID?
+        var retryDate: Date
+        var failures = 0
+    }
+    private var pendingRelease: PendingRelease?
+    private var releaseErrorKey: String?
+    private var recoveryReleaseRequested = false
     private var consecutiveIdleFailures = 0
     private let showsConfirmation: Bool
     private let prepareVisibleOutputs: () -> Bool
@@ -54,6 +65,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
          showsConfirmation: Bool = true, prepareVisibleOutputs: (() -> Bool)? = nil,
          controlStateChanged: ((Bool) -> Void)? = nil,
          recoveryService: (any DisplayRecoveryRegistering)? = nil,
+         cleanupProbeDelay: Duration = .seconds(15),
          clockNow: @escaping () -> Date = Date.init,
          terminationOwnerRegistration: (@MainActor (DisplayControlModel) -> Void)? = nil) {
         self.client = client ?? DisplayRecoveryClient()
@@ -63,6 +75,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
             client == nil && !SmartCaptureToast.isTestHost && Bundle.main.bundleURL.pathExtension != "xctest"
         )
         self.recoveryService = recoveryService ?? DisplayRecoveryRegistration()
+        self.cleanupProbeDelay = cleanupProbeDelay
         self.monitor = monitor ?? UUSessionMonitor()
         self.showsConfirmation = showsConfirmation
         self.prepareVisibleOutputs = prepareVisibleOutputs ?? {
@@ -92,18 +105,31 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     var displays: [DisplayControlDisplay] { snapshot?.displays ?? [] }
     var helperReady: Bool { snapshot?.helperReady == true }
     var hasControl: Bool {
+        // An unacknowledged release is an exit barrier even if the last
+        // snapshot happened to be idle.
+        if pendingRelease != nil { return true }
+        if snapshot?.state == .idle, snapshot?.message == "recoveryIncomplete",
+           managesServiceLifecycle, recoveryService.status != .enabled { return true }
         guard let state = snapshot?.state else { return false }
         return ![.idle, .unavailable].contains(state)
     }
     // Owning an active configuration and owing recovery are different: a
     // recovery reply must never cause the GUI to renew a control lease.
     var holdsControl: Bool {
+        guard pendingRelease == nil else { return false }
         guard let state = snapshot?.state else { return false }
         return [.active, .awaitingVirtualConfirmation, .awaitingKeepConfirmation].contains(state)
     }
     var hasRecoveryObligation: Bool {
+        if pendingRelease != nil { return true }
+        if snapshot?.state == .idle, snapshot?.message == "recoveryIncomplete" { return true }
         guard let state = snapshot?.state else { return false }
         return [.recovering, .recoveryRequired, .failed].contains(state)
+    }
+    private var recoveryWasHandedOff: Bool {
+        guard pendingRelease == nil, let snapshot else { return false }
+        return (snapshot.state == .idle && snapshot.message == "recoveryIncomplete")
+            || (recoveryReleaseRequested && [.recovering, .recoveryRequired].contains(snapshot.state))
     }
     /// Lease renewal and recovery stay responsive; an idle helper needs only
     /// occasional status checks. Commands and remote-session changes wake it.
@@ -123,7 +149,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     }
     var canChange: Bool {
         guard let snapshot else { return false }
-        return isRunning && helperReady && !isBusy && !isPreparingHelper && snapshot.confirmationDeadline == nil
+        return isRunning && helperReady && !isBusy && !isPreparingHelper && !hasRecoveryObligation && snapshot.confirmationDeadline == nil
             && [.idle, .active].contains(snapshot.state)
     }
     var isConfirmingVirtual: Bool { snapshot?.state == .awaitingVirtualConfirmation }
@@ -144,6 +170,13 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
 
     func start() {
         guard !isRunning, settings.isEnabled else { return }
+        cancelDeferredRemoval()
+        if pendingRelease != nil {
+            operationEpoch = UUID()
+            operationTask?.cancel()
+            operationTask = nil
+            isBusy = false
+        }
         isRunning = true
         serviceLifecycleGeneration = UUID()
         let generation = serviceLifecycleGeneration
@@ -219,6 +252,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     }
 
     func stop() {
+        cancelDeferredRemoval()
         isRunning = false
         serviceLifecycleGeneration = UUID()
         cancelPreparation()
@@ -226,7 +260,16 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
         pollTask?.cancel()
         pollTask = nil
         guard managesServiceLifecycle else {
-            if hasInjectedClient { restore() }
+            if hasInjectedClient {
+                if pendingRelease == nil {
+                    if !recoveryWasHandedOff { restore() }
+                } else {
+                    operationEpoch = UUID()
+                    operationTask?.cancel()
+                    operationTask = nil
+                    isBusy = false
+                }
+            }
             return
         }
         inhibitedSessionID = sessionID
@@ -238,14 +281,19 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
         confirmationPanel = nil
         guidancePanel?.close()
         guidancePanel = nil
+        isBusy = true
         let pending = serviceLifecycleTask
         let generation = serviceLifecycleGeneration
         serviceLifecycleTask = Task { [weak self] in
             await pending?.value
             guard let self else { return }
-            await self.releaseRecoveryService()
+            await self.releaseRecoveryService(generation: generation)
             if generation == self.serviceLifecycleGeneration, !self.isRunning {
                 self.serviceLifecycleTask = nil
+                self.isBusy = false
+                if self.hasRecoveryObligation, self.recoveryService.status == .enabled {
+                    self.scheduleDeferredRemoval(generation: generation)
+                }
             }
         }
     }
@@ -256,6 +304,40 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     }
 
     var isServiceCleanupPending: Bool { serviceLifecycleTask != nil }
+
+    private func cancelDeferredRemoval() {
+        deferredRemovalTask?.cancel()
+        deferredRemovalTask = nil
+    }
+
+    /// The feature is off but the helper may still be waiting for a display
+    /// to reconnect. Only probe status, never renew or replay the old lease.
+    private func scheduleDeferredRemoval(generation: UUID) {
+        deferredRemovalTask = Task { [weak self, cleanupProbeDelay] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: cleanupProbeDelay) } catch { return }
+                guard let self, !self.isRunning, self.serviceLifecycleGeneration == generation,
+                      self.recoveryService.status == .enabled else { return }
+                do {
+                    let response = try await self.client.send(.init(command: .status))
+                    guard !Task.isCancelled, !self.isRunning, self.serviceLifecycleGeneration == generation else { return }
+                    self.settlePendingRelease(from: response)
+                    self.apply(response)
+                    if response.isRestorationComplete {
+                        try await self.unregisterRecoveryService()
+                        guard !Task.isCancelled, self.serviceLifecycleGeneration == generation else { return }
+                        self.snapshot = nil
+                        self.deferredRemovalTask = nil
+                        return
+                    }
+                    if !self.hasRecoveryObligation { return }
+                } catch {
+                    guard !Task.isCancelled, self.serviceLifecycleGeneration == generation else { return }
+                    self.recordUnavailable()
+                }
+            }
+        }
+    }
 
     private func cancelPreparation() {
         prepareTask?.cancel()
@@ -283,37 +365,91 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
 
     /// Finish recovery before removing launchd's registration. An unsuccessful
     /// recovery deliberately keeps the helper alive as a safety obligation.
-    private func releaseRecoveryService() async {
+    private func releaseRecoveryService(generation: UUID) async {
         await awaitInFlightUnregister()
+        guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return }
         guard recoveryService.status == .enabled || recoveryService.status == .requiresApproval else {
-            if !isRunning { snapshot = nil }
+            if !hasRecoveryObligation && !hasControl { snapshot = nil }
             return
         }
         resumeServiceRegistration = true
         if recoveryService.status == .enabled {
             var restored = false
-            for attempt in 0..<5 {
+            if let pending = pendingRelease {
                 do {
-                    let response = try await client.send(.init(command: attempt == 0 ? .restore : .status))
+                    let response = try await client.send(.init(command: .status))
+                    guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return }
+                    let settled = settlePendingRelease(from: response)
                     apply(response)
-                    if response.state == .idle { restored = true; break }
-                } catch { recordUnavailable() }
+                    if settled {
+                        guard response.isRestorationComplete else { return }
+                        restored = true
+                    } else if response.state != .idle {
+                        guard let original = pending.originalGeneration,
+                              response.generation == original, response.state != .unavailable else { return }
+                    }
+                } catch {
+                    guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return }
+                    deferReleaseRetry(errorKey: "displayHelperUnavailable")
+                    recordUnavailable()
+                    return
+                }
+            }
+            let alreadyReleased = recoveryWasHandedOff
+            for attempt in 0..<5 where !restored {
+                do {
+                    guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return }
+                    let command: DisplayControlCommand = attempt == 0 && !alreadyReleased ? .restore : .status
+                    let request: DisplayControlRequest
+                    if command == .restore {
+                        if let pending = pendingRelease, pending.request.targetUUID == nil {
+                            request = pending.request
+                        } else {
+                            request = beginRelease(targetUUID: nil)
+                        }
+                    } else {
+                        request = .init(command: .status)
+                    }
+                    let response = try await client.send(request)
+                    guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return }
+                    if command == .restore {
+                        acknowledgeRelease(response, targetUUID: nil)
+                    } else if pendingRelease != nil, settlePendingRelease(from: response),
+                              response.state != .idle && response.state != .recovering && response.state != .recoveryRequired {
+                        apply(response)
+                        return
+                    }
+                    apply(response)
+                    if response.isRestorationComplete { restored = true; break }
+                    // An idle response can still carry a disconnected display's
+                    // journal. Keep the service and let it retry independently.
+                    if response.state == .idle { return }
+                } catch {
+                    guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return }
+                    if pendingRelease != nil { deferReleaseRetry(errorKey: "displayHelperUnavailable") }
+                    recordUnavailable()
+                }
                 if attempt < 4 { try? await Task.sleep(for: .seconds(1)) }
             }
             guard restored else { return }
+        } else if hasControl || hasRecoveryObligation {
+            return
         }
+        guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return }
         do {
             try await recoveryService.unregister()
-            if !isRunning { snapshot = nil }
+            if generation == serviceLifecycleGeneration, !isRunning { snapshot = nil }
         } catch {
             if errorKey != "displayHelperUnavailable" { errorKey = "displayHelperUnavailable" }
         }
     }
 
     func restoreBeforeTermination() async -> Bool {
+        cancelDeferredRemoval()
         let wasRunning = isRunning
         isRunning = false
         serviceLifecycleGeneration = UUID()
+        let generation = serviceLifecycleGeneration
         cancelPreparation()
         monitor.stop()
         pollTask?.cancel()
@@ -329,16 +465,83 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
         guidancePanel = nil
         if managesServiceLifecycle {
             await serviceLifecycleTask?.value
+            guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return false }
             serviceLifecycleTask = nil
             await awaitInFlightUnregister()
-            if recoveryService.status != .enabled, !hasControl { return true }
+            guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return false }
+            if recoveryService.status != .enabled, !hasControl, !hasRecoveryObligation { return true }
+        }
+        if pendingRelease == nil, snapshot?.state == .idle, snapshot?.message == "recoveryIncomplete" {
+            if !managesServiceLifecycle || recoveryService.status == .enabled { return true }
+            if wasRunning { start() }
+            return false
+        }
+        var shouldSendRestore = !recoveryWasHandedOff
+        if let pending = pendingRelease {
+            do {
+                let response = try await client.send(.init(command: .status))
+                guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return false }
+                let settled = settlePendingRelease(from: response)
+                apply(response)
+                if settled {
+                    if response.isRestorationComplete
+                        || (response.state == .idle && response.message == "recoveryIncomplete"
+                            && (!managesServiceLifecycle || recoveryService.status == .enabled)) { return true }
+                    if [.recovering, .recoveryRequired].contains(response.state) {
+                        shouldSendRestore = false
+                    } else {
+                        if wasRunning { start() }
+                        return false
+                    }
+                } else if response.state != .idle {
+                    guard let original = pending.originalGeneration,
+                          response.generation == original, response.state != .unavailable else {
+                        if wasRunning { start() }
+                        return false
+                    }
+                }
+            } catch {
+                guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return false }
+                deferReleaseRetry(errorKey: "displayHelperUnavailable")
+                recordUnavailable()
+                if wasRunning { start() }
+                return false
+            }
         }
         for attempt in 0..<5 {
             do {
-                let response = try await client.send(.init(command: attempt == 0 ? .restore : .status))
+                guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return false }
+                let request: DisplayControlRequest
+                if attempt == 0 && shouldSendRestore {
+                    if let pending = pendingRelease, pending.request.targetUUID == nil {
+                        request = pending.request
+                    } else {
+                        request = beginRelease(targetUUID: nil)
+                    }
+                } else {
+                    request = .init(command: .status)
+                }
+                let response = try await client.send(request)
+                guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return false }
+                if request.command == .restore {
+                    acknowledgeRelease(response, targetUUID: nil)
+                } else if pendingRelease != nil, settlePendingRelease(from: response),
+                          response.state != .idle && response.state != .recovering && response.state != .recoveryRequired {
+                    apply(response)
+                    if wasRunning { start() }
+                    return false
+                }
                 apply(response)
-                if response.state == .idle { return true }
-            } catch { errorKey = "displayHelperUnavailable" }
+                if response.isRestorationComplete { return true }
+                if pendingRelease == nil, response.state == .idle, response.message == "recoveryIncomplete",
+                   !managesServiceLifecycle || recoveryService.status == .enabled {
+                    return true
+                }
+            } catch {
+                guard generation == serviceLifecycleGeneration, !isRunning, !Task.isCancelled else { return false }
+                if pendingRelease != nil { deferReleaseRetry(errorKey: "displayHelperUnavailable") }
+                recordUnavailable()
+            }
             do { try await Task.sleep(for: .seconds(1)) } catch { break }
         }
         if wasRunning { start() }
@@ -398,7 +601,10 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
                     guard generation == serviceLifecycleGeneration, !Task.isCancelled else { return }
                     // An in-flight poll can reveal that this helper owns pending
                     // recovery. Do not cycle it once control has become active.
-                    guard !hasControl else { return }
+                    guard !hasControl, !hasRecoveryObligation else {
+                        recordUnavailable()
+                        return
+                    }
                     try await unregisterRecoveryService()
                     guard generation == serviceLifecycleGeneration, !Task.isCancelled else { return }
                 }
@@ -423,6 +629,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     func openLoginItems() { SMAppService.openSystemSettingsLoginItems() }
 
     func refresh() async {
+        guard !Task.isCancelled else { return }
         if isRunning {
             pollTask?.cancel()
             pollTask = nil
@@ -450,6 +657,63 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
         perform(.init(command: .keepOnly, targetUUID: display.uuid, generation: snapshot?.generation, policy: .localPhysical))
     }
 
+    private func beginRelease(targetUUID: String?) -> DisplayControlRequest {
+        let generation = snapshot?.generation
+        let request = DisplayControlRequest(command: .restore, operationID: UUID(), targetUUID: targetUUID,
+            generation: targetUUID == nil ? nil : generation)
+        pendingRelease = PendingRelease(request: request, originalGeneration: generation, retryDate: clockNow())
+        releaseErrorKey = nil
+        return request
+    }
+
+    private func deferReleaseRetry(errorKey: String?) {
+        guard var pending = pendingRelease else { return }
+        pending.failures = min(pending.failures + 1, 5)
+        pending.retryDate = clockNow().addingTimeInterval(TimeInterval(min(30, 1 << pending.failures)))
+        pendingRelease = pending
+        if let errorKey { releaseErrorKey = errorKey }
+    }
+
+    private func acknowledgeRelease(_ response: DisplayControlResponse, targetUUID: String?) {
+        guard response.operationStatus != .accepted, response.operationStatus != .interrupted else {
+            if response.operationStatus == .interrupted, var pending = pendingRelease {
+                pending.request = pending.request.identifyingOperation(UUID())
+                pendingRelease = pending
+            }
+            deferReleaseRetry(errorKey: response.message.map { "displayError_" + $0 })
+            return
+        }
+        let backgroundRecovery = [.recovering, .recoveryRequired].contains(response.state)
+            || (response.state == .idle && response.message == "recoveryIncomplete")
+        let restoredTarget = targetUUID.map { target in
+            response.message == nil && response.displays.contains { $0.uuid == target && $0.isUsable }
+        } ?? false
+        guard response.isRestorationComplete || backgroundRecovery || restoredTarget else {
+            deferReleaseRetry(errorKey: response.message.map { "displayError_" + $0 })
+            return
+        }
+        pendingRelease = nil
+        releaseErrorKey = nil
+        recoveryReleaseRequested = true
+    }
+
+    @discardableResult
+    private func settlePendingRelease(from response: DisplayControlResponse) -> Bool {
+        guard let pending = pendingRelease else { return true }
+        if response.isRestorationComplete || [.recovering, .recoveryRequired].contains(response.state)
+            || (response.state == .idle && response.message == "recoveryIncomplete") {
+            acknowledgeRelease(response, targetUUID: pending.request.targetUUID)
+            return pendingRelease == nil
+        }
+        if let original = pending.originalGeneration, let current = response.generation, current != original {
+            pendingRelease = nil
+            releaseErrorKey = nil
+            recoveryReleaseRequested = false
+            return true
+        }
+        return false
+    }
+
     func restore(targetUUID: String? = nil) {
         inhibitedSessionID = sessionID
         appliedSessionID = nil
@@ -463,7 +727,8 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
         guidancePanel = nil
         // Emergency release cannot be rejected merely because a topology reply
         // or a confirmation changed the generation since the last poll.
-        perform(.init(command: .restore, targetUUID: targetUUID), restoring: true)
+        let request = beginRelease(targetUUID: targetUUID)
+        perform(request, restoring: true)
     }
 
     /// Applies the UU rule for the current connection.
@@ -530,7 +795,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     }
 
     func confirm() {
-        guard !isBusy, snapshot?.confirmationDeadline != nil else { return }
+        guard pendingRelease == nil, !hasRecoveryObligation, !isBusy, snapshot?.confirmationDeadline != nil else { return }
         if isConfirmingVirtual {
             guard uuObservation.status == .connected, sessionID != nil else { restore(); return }
         }
@@ -547,18 +812,37 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
 
     func poll() async {
         if snapshot?.confirmationDeadline != nil { now = Date() }
-        guard !isBusy, !isPreparingHelper else { return }
+        guard isRunning, !Task.isCancelled, !isBusy, !isPreparingHelper else { return }
         let epoch = operationEpoch
         do {
+            if pendingRelease != nil {
+                // Probe first: a failed send may have reached the helper. Never
+                // replay an old global release against a different live session.
+                let response = try await client.send(.init(command: .status))
+                guard isRunning, !Task.isCancelled, epoch == operationEpoch else { return }
+                if settlePendingRelease(from: response) {
+                    apply(response)
+                    return
+                }
+                apply(response)
+                guard let pending = pendingRelease, clockNow() >= pending.retryDate else { return }
+                if response.state != .idle {
+                    guard let generation = pending.originalGeneration,
+                          response.generation == generation, response.state != .unavailable else { return }
+                }
+                _ = perform(pending.request, restoring: true)
+                return
+            }
             let command: DisplayControlCommand
             if holdsControl {
                 command = .heartbeat
-            } else if hasRecoveryObligation {
-                // Keep releasing the old transaction, including after an XPC
-                // interruption. Do not automatically reapply this UU session.
+            } else if hasRecoveryObligation, snapshot?.state != .idle, !recoveryReleaseRequested {
+                // Ask once; the helper owns subsequent recovery retries.
                 inhibitedSessionID = sessionID
                 appliedSessionID = nil
-                command = .restore
+                recoveryReleaseRequested = true
+                restore()
+                return
             } else {
                 command = .status
             }
@@ -568,7 +852,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
             let hadControl = hasControl
             apply(response)
             if hadControl && response.state == .idle { inhibitedSessionID = sessionID }
-            if !hasControl, uuObservation.status == .connected, let sessionID,
+            if !hasControl, !hasRecoveryObligation, uuObservation.status == .connected, let sessionID,
                sessionID != inhibitedSessionID, sessionID != appliedSessionID, settings.uuPolicy != .none {
                 applyRemotePolicy()
             }
@@ -579,12 +863,8 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     }
 
     private func recordUnavailable() {
-        // Keep a pending/recovering helper transaction visible while transport
-        // reconnects. The helper remains responsible for hardware recovery.
-        if let state = snapshot?.state, [.managing, .recovering, .recoveryRequired].contains(state) {
-            return
-        }
         consecutiveIdleFailures = min(consecutiveIdleFailures + 1, 6)
+        if pendingRelease != nil { releaseErrorKey = "displayHelperUnavailable" }
         if errorKey != "displayHelperUnavailable" { errorKey = "displayHelperUnavailable" }
     }
 
@@ -598,27 +878,36 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
             return false
         }
         isBusy = true
-        errorKey = nil
+        if !restoring || releaseErrorKey == nil { errorKey = nil }
         operationEpoch = UUID()
         let token = operationEpoch
         if !restoring { controlStateChanged(true) }
         operationTask = Task { [weak self] in
             guard let self else { return }
+            guard token == self.operationEpoch, !Task.isCancelled else { return }
             var response: DisplayControlResponse?
             do {
                 let received = try await self.client.send(request)
                 response = received
                 guard token == self.operationEpoch, !Task.isCancelled else { return }
+                if restoring { self.acknowledgeRelease(received, targetUUID: request.targetUUID) }
                 self.apply(received)
             } catch {
                 guard token == self.operationEpoch, !Task.isCancelled else { return }
-                if (error as? DisplayRecoveryClientError) == .timeout {
+                if restoring {
+                    self.deferReleaseRetry(errorKey: "displayHelperUnavailable")
+                    self.recordUnavailable()
+                } else if (error as? DisplayRecoveryClientError) == .timeout {
                     // A timed-out caller does not own cancellation of a helper
                     // transaction. Preserve our obligation until status resolves it.
-                    if let status = try? await self.client.send(.init(command: .status)),
-                       token == self.operationEpoch, !Task.isCancelled {
+                    do {
+                        let status = try await self.client.send(.init(command: .status))
+                        guard token == self.operationEpoch, !Task.isCancelled else { return }
                         response = status
                         self.apply(status)
+                    } catch {
+                        guard token == self.operationEpoch, !Task.isCancelled else { return }
+                        self.recordUnavailable()
                     }
                 } else { self.recordUnavailable() }
             }
@@ -661,7 +950,10 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
 
     private func apply(_ response: DisplayControlResponse) {
         consecutiveIdleFailures = 0
-        let nextError = response.message.map { "displayError_" + $0 }
+        if pendingRelease == nil, [.active, .awaitingVirtualConfirmation, .awaitingKeepConfirmation].contains(response.state) {
+            recoveryReleaseRequested = false
+        }
+        let nextError = response.message.map { "displayError_" + $0 } ?? (pendingRelease == nil ? nil : releaseErrorKey)
         if errorKey != nextError { errorKey = nextError }
         // The helper is the only place the transaction state exists, so the
         // diagnostics file is the only way to explain a later "nothing happened"
@@ -692,7 +984,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     }
 
     private func updateConfirmationPanel() {
-        guard snapshot?.confirmationDeadline != nil else {
+        guard pendingRelease == nil, !hasRecoveryObligation, snapshot?.confirmationDeadline != nil else {
             confirmationPanel?.close(); confirmationPanel = nil
             return
         }
@@ -719,7 +1011,7 @@ final class DisplayControlModel: ObservableObject, ManagedFeature {
     /// physical screen gets a non-interactive note with the exact steps. This is
     /// guidance only: it can never confirm on the user's behalf.
     private func updateGuidancePanel() {
-        guard snapshot?.state == .awaitingVirtualConfirmation else {
+        guard pendingRelease == nil, !hasRecoveryObligation, snapshot?.state == .awaitingVirtualConfirmation else {
             guidancePanel?.close(); guidancePanel = nil
             return
         }

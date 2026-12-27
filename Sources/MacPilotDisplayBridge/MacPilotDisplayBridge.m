@@ -58,8 +58,9 @@ static CGError MDRunDisplayTransaction(CGError (^configure)(CGDisplayConfigRef),
         return staged;
     }
 
+    // CoreGraphics consumes config even when the commit fails. Only an
+    // uncommitted configuration (the staging failure above) may be cancelled.
     CGError completed = CGCompleteDisplayConfiguration(config, kCGConfigureForSession);
-    if (completed != kCGErrorSuccess) CGCancelDisplayConfiguration(config);
     if (errorCode) *errorCode = completed;
     return completed;
 }

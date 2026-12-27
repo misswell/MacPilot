@@ -1,5 +1,12 @@
 # 问题与修复速记
 
+## 2026-12-27 屏幕控制和解除（待 Beta 发布、待实机验收）
+
+- 主进程与助手在唤醒后仍存活，未证实这次退出原因。菜单丢失绑定、热插拔后仍使用旧目标 → 修复现有入口，拒绝过期控制并保留解除动作 → `MenuBarStatusItemVisibilityTests`、`DisplayControlMenuTests`。
+- 系统提交失败后再次取消无效对象、显示器状态回读滞后或保留目标被替换 → 一次提交、按身份核验并回滚，保留未恢复记录 → `DisplayTopologyLifecycleTests`。修正单独改动 Objective-C 桥接时漏选测试 → `test_regression_index_guard.py`。
+- 断线后解除可能续租、单屏重试可能恢复旧控制、断开待恢复被当作完成 → 解除优先，核对事务、助手和终端等待稳定结果，未完成不得注销 → `DisplayControlIntegrationTests`、`DisplayRecoveryClientTests`、`DisplayControlSafetyTests`。
+- 全套测试在端口关闭后异步刷新前就断言扫描次数 → 按模拟信号改变数据并等快照落地，保留扫描次数并核验 SIGTERM 和空列表 → `LocalPortsModelTests.successfulCloseClearsPlanAndRefreshesSnapshot`。
+
 ## 2026-12-27 截图三阶段回归（待实机验收）
 
 - 部分截断图片仍可被系统解码，PNG 检查又会误链本机单架构压缩库 → 校验文件结构、PNG 块校验值及完整解码，使用本地查表同时支持两种架构 → `CaptureArtifactStoreTests.truncatedImageFailsFullDecodeValidation`、`Scripts/preflight-ci.sh --skip-ios`。
