@@ -104,12 +104,18 @@ struct DockGroupsView: View {
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
 
-            HStack(spacing: 16) {
-                Text(model.t("dockGroupsDefaultLayout"))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.t("dockGroupsDefaultLayout"))
+                    Text(model.t("dockGroupsLayoutHint"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
-                Picker("", selection: Binding(
+                Spacer()
+
+                Picker(model.t("dockGroupsDefaultLayout"), selection: Binding(
                     get: { dockGroups.settings.defaultLayout },
                     set: { dockGroups.setDefaultLayout($0) }
                 )) {
@@ -118,22 +124,17 @@ struct DockGroupsView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 160)
-
-                Spacer(minLength: 24)
-
-                Toggle(model.t("dockGroupsShowRunningState"), isOn: Binding(
-                    get: { dockGroups.settings.showsRunningState },
-                    set: { dockGroups.setShowsRunningState($0) }
-                ))
-                .toggleStyle(.switch)
                 .fixedSize()
             }
 
-            Text(model.t("dockGroupsLayoutHint"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Toggle(isOn: Binding(
+                get: { dockGroups.settings.showsRunningState },
+                set: { dockGroups.setShowsRunningState($0) }
+            )) {
+                Text(model.t("dockGroupsShowRunningState"))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.switch)
         }
         .padding(.horizontal, 36)
         .padding(.bottom, 20)
@@ -141,53 +142,20 @@ struct DockGroupsView: View {
 
     // MARK: - 分组列表上方的操作行
 
-    /// 与内存监控页一致：左侧是小节标题 + 一句统计，右侧才是操作按钮。
     private var groupSectionControls: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(model.t("dockGroupsGroupsSection"))
-                    .font(.headline)
-                    .accessibilityAddTraits(.isHeader)
-                Text(groupSummaryText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: 16)
-
-            Button {
+        DockGroupsToolbar(
+            language: model.language,
+            groupCount: dockGroups.groups.count,
+            appCount: dockGroups.groups.reduce(0) { $0 + $1.apps.count },
+            isRegenerating: dockGroups.isRegeneratingHelpers,
+            onCreate: {
                 let group = dockGroups.createGroup(named: model.t("dockGroupsNewGroupName"))
                 editingGroupID = group.id
-            } label: {
-                Label(model.t("dockGroupsNewGroup"), systemImage: "plus")
-            }
-            .macPilotProminentButtonStyle()
-                        .fixedSize()
-
-            Button {
-                dockGroups.regenerateAllHelpers()
-            } label: {
-                Label(model.t("dockGroupsRegenerate"), systemImage: "arrow.clockwise")
-            }
-            .disabled(dockGroups.isRegeneratingHelpers || dockGroups.groups.isEmpty)
-            .fixedSize()
-
-            Button {
-                dockGroups.revealGroupsFolder()
-            } label: {
-                Label(model.t("dockGroupsRevealFolder"), systemImage: "folder")
-            }
-            .fixedSize()
-
-            // 需求第 26 节：清理入口只删 MacPilot 自己的 Helper / 配置 / 缓存。
-            Button {
-                showsCleanupConfirmation = true
-            } label: {
-                Label(model.t("dockGroupsCleanup"), systemImage: "trash")
-            }
-            .disabled(dockGroups.groups.isEmpty)
-            .fixedSize()
-        }
+            },
+            onRegenerate: { dockGroups.regenerateAllHelpers() },
+            onReveal: { dockGroups.revealGroupsFolder() },
+            onCleanup: { showsCleanupConfirmation = true }
+        )
         .padding(.horizontal, 36)
         .padding(.bottom, 12)
         .alert(model.t("dockGroupsCleanup"), isPresented: $showsCleanupConfirmation) {
@@ -198,11 +166,6 @@ struct DockGroupsView: View {
         } message: {
             Text(model.t("dockGroupsCleanupMessage"))
         }
-    }
-
-    private var groupSummaryText: String {
-        let appCount = dockGroups.groups.reduce(0) { $0 + $1.apps.count }
-        return model.t("dockGroupsGroupSummary", dockGroups.groups.count, appCount)
     }
 
     private func warningBanner(_ content: Text) -> some View {
@@ -337,6 +300,71 @@ struct DockGroupsView: View {
 
     private func missingCount(for group: DockGroup) -> Int {
         dockGroups.resolvedApps(for: group).filter { !$0.isInstalled }.count
+    }
+}
+
+struct DockGroupsToolbar: View {
+    let language: AppLanguage
+    let groupCount: Int
+    let appCount: Int
+    let isRegenerating: Bool
+    let onCreate: () -> Void
+    let onRegenerate: () -> Void
+    let onReveal: () -> Void
+    let onCleanup: () -> Void
+
+    private func t(_ key: String) -> String {
+        AppText.value(key, language: language)
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(t("dockGroupsGroupsSection"))
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Text(AppText.value("dockGroupsGroupSummary", language: language, groupCount, appCount))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .fixedSize()
+
+            Spacer(minLength: 16)
+
+            Button(action: onCreate) {
+                Label(t("dockGroupsNewGroup"), systemImage: "plus")
+            }
+            .macPilotProminentButtonStyle()
+            .fixedSize()
+
+            ViewThatFits(in: .horizontal) {
+                secondaryActions
+                secondaryActions.labelStyle(.iconOnly)
+            }
+        }
+    }
+
+    private var secondaryActions: some View {
+        HStack(spacing: 12) {
+            Button(action: onRegenerate) {
+                Label(t("dockGroupsRegenerate"), systemImage: "arrow.clockwise")
+            }
+            .help(t("dockGroupsRegenerate"))
+            .disabled(isRegenerating || groupCount == 0)
+
+            Button(action: onReveal) {
+                Label(t("dockGroupsRevealFolder"), systemImage: "folder")
+            }
+            .help(t("dockGroupsRevealFolder"))
+
+            // 需求第 26 节：清理入口只删 MacPilot 自己的 Helper / 配置 / 缓存。
+            Button(action: onCleanup) {
+                Label(t("dockGroupsCleanup"), systemImage: "trash")
+            }
+            .help(t("dockGroupsCleanup"))
+            .disabled(groupCount == 0)
+        }
+        .fixedSize()
     }
 }
 

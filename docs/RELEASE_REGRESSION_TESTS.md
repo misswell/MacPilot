@@ -24,6 +24,7 @@
 | 菜单栏右键菜单比系统菜单偏高、顶边压进菜单栏 | `MenuBarOwnedMenuTests`（状态栏 item 必须拥有 AppKit 定位的 `NSMenu`，一旦改回 `popUp` 手算锚点即失败）、`MenuBarDisplayControllerTests`、`MenuBarMenuSessionTests`。锚点实测：`bounds.minY` 高 24pt、`bounds.maxY` 仍高 6pt，而 AppKit 自己挂的菜单在菜单栏底边下方 1pt。 |
 | 点菜单里的「设置」打不开主窗口（历史上反复出现） | `MainWindowOpenerTests`、`MainWindowContentStateTests`、`AppPresenceTests`；覆盖「菜单跟踪期间只排队一次、下一轮才真正抬窗」「没有窗口时必须经 `openWindow(id:)` 重建，不能静默挂起」「场景丢弃的窗口不复用」「每次结果写入 `MainWindow` 诊断日志」。另有 `MenuBarOwnedMenuTests.relayTargetsSurviveThePostCloseActionDispatchAndDropOneTurnLater`：macOS 27 在 `menuDidClose` 之后才执行所选动作，快照 session 不得在关闭回调里同步释放（同步释放会清空弱引用 target，让所有菜单动作静默失效）。实机回归：关闭主窗口后分别从菜单「设置」、Dock 图标、Finder 重新打开，连续关闭重开多次；即使 macOS 拒绝前台激活，`orderFrontRegardless` 也必须让窗口可见。 |
 | Dock 组跨进程编辑丢失或面板放置错误 | `DockGroupsCoreTests`、`DockHelperPanelPlacementTests`；覆盖并发写入及布局。 |
+| Dock 分组统计在窄窗口内逐字换行 | `DockGroupsPerformanceTests` 对比中英文工具栏在 548 点和宽窗口下的高度。缩放窗口时检查统计保持一行，三个辅助按钮收起文字后仍有悬停提示。 |
 | 远程发现或协议能力宣告不正确 | `RemoteBonjourPublisherTests`、远程连接/能力相关套件；覆盖注册失败恢复、旧回调和版本兼容。 |
 | 搜索查询过期、位置/收藏丢失或索引不可用误报无结果 | `QuickSearchCancellationTests`、`QuickSearchPersistenceTests`、`QuickSearchSpotlightHonestyTests` 及项目搜索测试；覆盖查询取消、状态恢复和不可搜索提示。 |
 | 截图时界面上已展开的下拉菜单/弹出菜单被收起，截到的图里没有下拉项 | `ScreenshotPopupWindowProbeTests`、`SnapzyPopupCaptureOrderingTests`；覆盖「有 popup 时先抓冻结帧再显示遮罩」「普通截图仍先显示遮罩」「抓帧失败不显示遮罩」「预抓会话经 backdrops 交给 pending 逻辑」。触发条件：截屏快捷键（默认 F1）在其他 App 弹出菜单/下拉展开时按下。 |
