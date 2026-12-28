@@ -6,6 +6,8 @@ struct MenuBarSpacingView: View {
     @State private var items: [MenuBarSpacingItem] = []
     @State private var values: [String: Int] = [:]
     @State private var icons: [pid_t: NSImage] = [:]
+    @State private var snapshots: [String: NSImage] = [:]
+    @State private var baseline: [pid_t: Int] = [:]
     @State private var refreshID = 0
     @State private var scanning = true
     @State private var permissionNeeded = false
@@ -17,70 +19,81 @@ struct MenuBarSpacingView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(model.t("menuBarSpacing")).font(.system(size: 30, weight: .bold))
-                Text(model.t("spacingInstructions")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 12) {
-                    Text(model.t("spacingOrder")).font(.headline)
-                    if scanning { ProgressView().controlSize(.small) }
-                    Spacer()
-                    Button(model.t("refresh"), systemImage: "arrow.clockwise") { refreshID += 1 }
-                        .disabled(scanning)
-                    Button(model.t("spacingRestoreAll")) {
-                        let failures = store.restoreAll()
-                        notice = failures.isEmpty ? nil : model.t("spacingIncomplete", failures.joined(separator: ", "))
-                        readValues()
-                    }
-                    .disabled(store.records.isEmpty)
+        MenuBarSpacingScroll {
+            VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(model.t("menuBarSpacing")).font(.system(size: 30, weight: .bold))
+                    Text(model.t("spacingInstructions")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.top, 12)
-                if permissionNeeded {
-                    InlineWarningBox {
-                        HStack {
-                            Text(model.t("spacingPermission"))
-                            Spacer()
-                            Button(model.t("openAccessibilitySettings")) { model.openAccessibilitySettings() }
+                SettingsCard {
+                    HStack(spacing: 12) {
+                        Text(model.t("spacingOrder")).font(.headline)
+                        if scanning { ProgressView().controlSize(.small) }
+                        Spacer()
+                        Button(model.t("refresh"), systemImage: "arrow.clockwise") { refreshID += 1 }
+                            .disabled(scanning)
+                        Button(model.t("spacingRestoreAll")) {
+                            let failures = store.restoreAll()
+                            notice = failures.isEmpty ? nil : model.t("spacingIncomplete", failures.joined(separator: ", "))
+                            readValues()
+                        }
+                        .disabled(store.records.isEmpty)
+                    }
+                    if permissionNeeded {
+                        InlineWarningBox {
+                            HStack {
+                                Text(model.t("spacingPermission"))
+                                Spacer()
+                                Button(model.t("openAccessibilitySettings")) { model.openAccessibilitySettings() }
+                            }
+                        }
+                    } else if items.isEmpty && !scanning {
+                        Text(model.t("spacingEmpty")).foregroundStyle(.secondary)
+                    }
+                    let visible = items.filter { !$0.collapsed }
+                    if !visible.isEmpty {
+                        MenuBarSpacingPreview(items: visible, icons: icons, snapshots: snapshots,
+                                              values: store.canEdit ? values : [:], baseline: baseline) { item, value in
+                            setSpacing(item.bundleID, name: item.name, value: value)
+                        }
+                        if snapshots.isEmpty && !scanning {
+                            HStack {
+                                Text(model.t("spacingFallback")).font(.caption).foregroundStyle(.secondary)
+                                if !CGPreflightScreenCaptureAccess() {
+                                    Button(model.t("scOpenPermissionSettings")) { model.screenCapture.openScreenCaptureSettings() }
+                                }
+                            }
                         }
                     }
+                    if !store.canEdit {
+                        InlineWarningBox { Text(model.t("spacingRecovery")) }
+                    } else if let notice {
+                        InlineWarningBox { Text(notice) }
+                    }
                 }
-                if !store.canEdit {
-                    InlineWarningBox { Text(model.t("spacingRecovery")) }
-                } else if let notice {
-                    InlineWarningBox { Text(notice) }
-                }
-            }
-            .padding(.horizontal, 36)
-            .padding(.top, 34)
-            .padding(.bottom, 22)
-
-            List {
-                if items.isEmpty && !scanning && !permissionNeeded {
-                    Text(model.t("spacingEmpty")).foregroundStyle(.secondary)
-                }
-                ForEach(items.filter { !$0.collapsed }) { item in
-                    itemRow(item)
-                }
-                if items.contains(where: \.collapsed) {
-                    Section(model.t("spacingCollapsed")) {
-                        ForEach(items.filter(\.collapsed)) { item in
+                if !items.isEmpty || !offline.isEmpty {
+                    SettingsCard {
+                        ForEach(items.filter { !$0.collapsed }) { item in
                             itemRow(item)
                         }
-                    }
-                }
-                if !offline.isEmpty {
-                    Section(model.t("spacingOffline")) {
-                        ForEach(offline, id: \.self) { id in
-                            if let record = store.records[id] {
-                                row(id: id, name: record.name, icon: nil, linked: 0, currentWidth: nil)
+                        if items.contains(where: \.collapsed) {
+                            Text(model.t("spacingCollapsed")).font(.headline).foregroundStyle(.secondary)
+                            ForEach(items.filter(\.collapsed)) { item in
+                                itemRow(item)
+                            }
+                        }
+                        if !offline.isEmpty {
+                            Text(model.t("spacingOffline")).font(.headline).foregroundStyle(.secondary)
+                            ForEach(offline, id: \.self) { id in
+                                if let record = store.records[id] {
+                                    row(id: id, name: record.name, icon: nil, linked: 0, currentWidth: nil)
+                                }
                             }
                         }
                     }
                 }
             }
-            .listStyle(.inset(alternatesRowBackgrounds: false))
-            .padding(.horizontal, 22)
-            .padding(.bottom, 20)
+            .padding(.horizontal, 36).padding(.top, 34).padding(.bottom, 30)
         }
         .task(id: refreshID) {
             scanning = true
@@ -96,6 +109,17 @@ struct MenuBarSpacingView: View {
                 icons[pid] = NSRunningApplication(processIdentifier: pid)?.icon
             }
             readValues()
+            // A preference write takes effect only after the target relaunches.
+            // Refreshing this page must not count it as a change in the live slot.
+            var next: [pid_t: Int] = [:]
+            for item in items {
+                next[item.pid] = baseline[item.pid] ?? values[item.bundleID]
+            }
+            baseline = next
+            snapshots = [:]
+            let captured = await MenuBarPreviewLayout.capture(items)
+            guard !Task.isCancelled else { return }
+            snapshots = captured
             scanning = false
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -142,7 +166,7 @@ struct MenuBarSpacingView: View {
                 Stepper(model.t("spacingPadding"), value: Binding(
                     get: { values[id] ?? spacing },
                     set: { value in
-                        update(id) { try store.change(id, name: name, to: value) }
+                        setSpacing(id, name: name, value: value)
                     }
                 ), in: MenuBarSpacingStore.range, step: 1)
                 .labelsHidden()
@@ -157,7 +181,10 @@ struct MenuBarSpacingView: View {
                 .disabled(store.records[id] == nil)
                 .help(model.t("spacingRestoreHelp"))
         }
-        .listRowInsets(EdgeInsets(top: 7, leading: 14, bottom: 7, trailing: 14))
+    }
+
+    private func setSpacing(_ id: String, name: String, value: Int) {
+        update(id) { try store.change(id, name: name, to: value) }
     }
 
     private func update(_ id: String, action: () throws -> Void) {
@@ -185,6 +212,9 @@ extension AppText {
         "menuBarSpacing": "菜单栏间距",
         "menuBarSpacingSubtitle": "按应用调整菜单栏图标占用的宽度。",
         "spacingInstructions": "左右留白总量每调 1 pt，图标占宽随之变化 1 pt。重开对应应用后生效，部分应用可能不支持。关闭此功能会保留调整。",
+        "spacingDrag": "向左拖动图标缩小留白，向右拖动增大。松手保存，重开对应应用后生效。",
+        "spacingPreviewValue": "预计占宽 %g pt · 留白 %d pt",
+        "spacingFallback": "当前显示应用图标。实景预览需要屏幕录制权限，授权后请刷新。",
         "spacingOrder": "主屏幕 · 从左到右",
         "spacingRestoreAll": "全部恢复默认",
         "spacingRestore": "恢复默认",
@@ -208,6 +238,9 @@ extension AppText {
         "menuBarSpacing": "Menu Bar Spacing",
         "menuBarSpacingSubtitle": "Adjust the width of menu bar icons by app.",
         "spacingInstructions": "Each 1 pt of total horizontal padding changes the icon’s width by 1 pt. Reopen the app to apply. Some apps may ignore this setting. Changes stay in place when this feature is off.",
+        "spacingDrag": "Drag an icon left to tighten or right to widen. Release to save, then reopen the app.",
+        "spacingPreviewValue": "Estimated width %g pt · Padding %d pt",
+        "spacingFallback": "Showing app icons. For a snapshot, allow Screen Recording and refresh.",
         "spacingOrder": "Main display · Left to right",
         "spacingRestoreAll": "Restore All Defaults",
         "spacingRestore": "Reset",

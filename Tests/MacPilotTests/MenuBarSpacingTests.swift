@@ -1,4 +1,4 @@
-import Foundation
+import SwiftUI
 import Testing
 @testable import MacPilot
 
@@ -24,6 +24,57 @@ struct MenuBarSpacingTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let preferences = Preferences()
         try test(preferences, defaults, MenuBarSpacingStore(preferences: preferences, defaults: defaults))
+    }
+
+    @Test func previewDragSnapsToOnePointAndOnlyCapturesVisibleMenuSlots() {
+        #expect(MenuBarPreviewLayout.spacing(from: 3, translation: 0.49) == 3)
+        #expect(MenuBarPreviewLayout.spacing(from: 3, translation: 0.5) == 4)
+        #expect(MenuBarPreviewLayout.spacing(from: 3, translation: -1) == 2)
+        #expect(MenuBarPreviewLayout.spacing(from: 3, translation: -50) == 0)
+        #expect(MenuBarPreviewLayout.spacing(from: 3, translation: 100) == 64)
+
+        #expect(MenuBarPreviewLayout.width(21, baseline: 3, proposed: 4) == 22)
+        #expect(MenuBarPreviewLayout.width(21, baseline: 3, proposed: 0) == 18)
+        #expect(MenuBarPreviewLayout.width(21, baseline: nil, proposed: 4) == 21)
+
+        let display = CGRect(x: 0, y: 0, width: 900, height: 600)
+        let slot = MenuBarSpacingItem(pid: 1, bundleID: "test.a", name: "A",
+                                      frame: CGRect(x: 825, y: 1, width: 20, height: 29), hosted: true)
+        #expect(MenuBarPreviewLayout.barHeight([slot], top: 0, nominal: 22) == 30)
+        var hidden = slot
+        hidden.collapsed = true
+        #expect(MenuBarPreviewLayout.strip([hidden], display: display, height: 26) == nil)
+        #expect(MenuBarPreviewLayout.strip([slot], display: display, height: 26)
+                == CGRect(x: 825, y: 0, width: 20, height: 26))
+    }
+
+    @Test func shortWindowHasADraggableScrollbarAndCanReachLastRow() throws {
+        _ = NSApplication.shared
+        let frame = CGRect(x: 0, y: 0, width: 540, height: 280)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: MenuBarSpacingScroll {
+            VStack {
+                ForEach(0..<40) { index in Text("Row \(index)").frame(height: 36) }
+            }
+        })
+        host.frame = frame
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        func findScroll(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for child in view.subviews {
+                if let scroll = findScroll(child) { return scroll }
+            }
+            return nil
+        }
+        let scroll = try #require(findScroll(host))
+        let document = try #require(scroll.documentView)
+        #expect(scroll.hasVerticalScroller && !scroll.autohidesScrollers)
+        #expect(scroll.scrollerStyle == .legacy)
+        #expect(document.bounds.height > scroll.contentSize.height)
+        let bottom = CGRect(x: 0, y: document.bounds.maxY - 1, width: 1, height: 1)
+        document.scrollToVisible(bottom)
+        #expect(scroll.documentVisibleRect.maxY >= document.bounds.maxY - 1)
     }
 
     @Test func coordinatesKeepInterleavedIconsAndPreferHostedSlots() {
