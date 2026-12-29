@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-30 双路握手调度（待 USB 真机验收）
+
+- `dual-link-001-session-ownership` 云端在完整 6 秒内发出 PING 后仍未收到应答，监听轮询和阻塞转发共用全局队列有饥饿风险 → 监听与连接各自独立执行，启动前保留连接名额，停用统一关闭，保持超时与上限 → `BridgeTests.testPingIsServedWhileEarlierConnectionsWaitForHeaders`、PilotNest 模拟器重绑握手、完整安全回归。
+
 ## 2026-12-30 PilotNest 模拟器握手回归（待 USB 真机验收）
 
 - `dual-link-001-session-ownership` 首次云端执行在 3 秒时仅报告 replied 为假，测试在协作线程阻塞收包，超时与实际 USB 校验不一致 → 用独立线程按实际 6 秒预算读取完整应答，报告失败阶段和错误码，前后台重启后再次校验真实握手，不改分发代码 → `DualLinkControllerTests.realLoopbackSessionStopsOnBackgroundAndRebindsOnRequest`。

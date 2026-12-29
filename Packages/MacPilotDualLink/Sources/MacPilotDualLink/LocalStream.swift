@@ -310,7 +310,9 @@ final class LocalStreamServer: @unchecked Sendable {
         } catch { Darwin.close(fd); throw error }
         let current = StreamServerState(fd, limit)
         state = current
-        DispatchQueue.global(qos: .utility).async {
+        // poll and the per-client pumps can block indefinitely. Sharing a
+        // width-limited global queue can leave no worker to answer a PING.
+        Self.startWorker("listener") {
             while true {
                 current.lock.lock(); let stopped = current.stopped; current.lock.unlock()
                 if stopped { break }
@@ -336,7 +338,9 @@ final class LocalStreamServer: @unchecked Sendable {
                 }
                 current.jobs[ObjectIdentifier(job)] = job
                 current.lock.unlock()
-                DispatchQueue.global(qos: .utility).async {
+                // Reserve the slot before starting the worker. stop() shuts
+                // down every reserved socket, including workers still starting.
+                Self.startWorker("connection") {
                     handler(job)
                     current.lock.lock()
                     current.jobs.removeValue(forKey: ObjectIdentifier(job))
@@ -347,6 +351,15 @@ final class LocalStreamServer: @unchecked Sendable {
             current.stop()
         }
         return boundPort
+    }
+
+    private static func startWorker(_ role: String, _ work: @escaping @Sendable () -> Void) {
+        let thread = Thread {
+            autoreleasepool { work() }
+        }
+        thread.name = "MacPilot.DualLink." + role
+        thread.qualityOfService = .utility
+        thread.start()
     }
 
     deinit { stop() }
