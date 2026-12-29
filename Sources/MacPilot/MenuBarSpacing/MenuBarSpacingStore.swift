@@ -171,6 +171,40 @@ final class MenuBarSpacingStore: ObservableObject {
         try save(nil, for: id)
     }
 
+    enum BatchAction {
+        case offset(Int), set(Int), restore
+    }
+
+    // One preference per app, even when its icons are interleaved or folded.
+    func apply(_ action: BatchAction, to items: [MenuBarSpacingItem],
+               selected: Set<String>, displayed: [String: Int]) -> [String] {
+        var remaining = selected
+        var failures: [String] = []
+        for item in items {
+            let id = item.bundleID
+            guard item.editable, let current = displayed[id], remaining.remove(id) != nil else { continue }
+            do {
+                guard try value(for: id) == current else { throw MenuBarSpacingError.externalChange }
+                let target: Int
+                switch action {
+                case .restore:
+                    try restore(id)
+                    continue
+                case .set(let points):
+                    target = points
+                case .offset(let delta):
+                    guard Self.range.contains(current) else { throw MenuBarSpacingError.unsupported }
+                    let step = min(Self.range.upperBound - current, max(Self.range.lowerBound - current, delta))
+                    target = current + step
+                }
+                if target != current { try change(id, name: item.name, to: target) }
+            } catch {
+                failures.append(item.name)
+            }
+        }
+        return failures
+    }
+
     func restoreAll() -> [String] {
         var failures: [String] = []
         for (id, record) in records.sorted(by: { $0.key < $1.key }) {

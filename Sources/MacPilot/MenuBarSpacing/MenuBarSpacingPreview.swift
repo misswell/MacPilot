@@ -96,6 +96,7 @@ struct MenuBarSpacingPreview: View {
     let snapshots: [String: NSImage]
     let values: [String: Int]
     let baseline: [pid_t: Int]
+    let selected: Set<String>
     let commit: (MenuBarSpacingItem, Int) -> Void
     @EnvironmentObject private var model: MacPilotModel
     @GestureState private var drag: (id: String, value: Int)?
@@ -122,7 +123,7 @@ struct MenuBarSpacingPreview: View {
                         Text(model.t("spacingReadOnly"))
                     }
                 } else {
-                    Text(model.t("spacingDrag"))
+                    Text(model.t(selected.count > 1 ? "spacingBatchDrag" : "spacingDrag"))
                 }
             }
             .font(.callout).foregroundStyle(.secondary)
@@ -130,8 +131,12 @@ struct MenuBarSpacingPreview: View {
     }
 
     private func proposed(_ item: MenuBarSpacingItem) -> Int? {
-        if let drag, items.first(where: { $0.id == drag.id })?.bundleID == item.bundleID {
-            return drag.value
+        if let drag, let source = items.first(where: { $0.id == drag.id }) {
+            if source.bundleID == item.bundleID { return drag.value }
+            if selected.contains(source.bundleID), selected.contains(item.bundleID),
+               let start = values[source.bundleID], let other = values[item.bundleID] {
+                return MenuBarPreviewLayout.spacing(from: other, translation: CGFloat(drag.value - start))
+            }
         }
         return values[item.bundleID]
     }
@@ -157,7 +162,10 @@ struct MenuBarSpacingPreview: View {
         }
         .frame(width: width(item), height: snapshots[item.id]?.size.height ?? 28)
         .clipped()
-        .overlay { if focused { Rectangle().strokeBorder(Color.accentColor, lineWidth: 2) } }
+        .overlay {
+            if focused { Rectangle().strokeBorder(Color.accentColor, lineWidth: 2) }
+            else if selected.contains(item.bundleID) { Rectangle().fill(Color.accentColor.opacity(0.24)) }
+        }
         .contentShape(Rectangle())
         .onHover { inside in hover = inside ? item.id : nil }
         .help(item.name)

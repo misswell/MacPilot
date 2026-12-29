@@ -12,6 +12,8 @@ struct MenuBarSpacingView: View {
     @State private var scanning = true
     @State private var permissionNeeded = false
     @State private var notice: String?
+    @State private var selected: Set<String> = []
+    @State private var batchSpacing = 0
 
     private var offline: [String] {
         let visible = Set(items.map(\.bundleID))
@@ -53,8 +55,13 @@ struct MenuBarSpacingView: View {
                     let visible = items.filter { !$0.collapsed }
                     if !visible.isEmpty {
                         MenuBarSpacingPreview(items: visible, icons: icons, snapshots: snapshots,
-                                              values: store.canEdit ? values : [:], baseline: baseline) { item, value in
-                            setSpacing(item.bundleID, name: item.name, value: value)
+                                              values: store.canEdit ? values : [:], baseline: baseline,
+                                              selected: selected) { item, value in
+                            if selected.contains(item.bundleID), let start = values[item.bundleID] {
+                                applyBatch(.offset(value - start))
+                            } else {
+                                setSpacing(item.bundleID, name: item.name, value: value)
+                            }
                         }
                         if snapshots.isEmpty && !scanning {
                             HStack {
@@ -73,6 +80,10 @@ struct MenuBarSpacingView: View {
                 }
                 if !items.isEmpty || !offline.isEmpty {
                     SettingsCard {
+                        if store.canEdit && !values.isEmpty {
+                            batchControls
+                            Divider()
+                        }
                         ForEach(items.filter { !$0.collapsed }) { item in
                             itemRow(item)
                         }
@@ -131,6 +142,46 @@ struct MenuBarSpacingView: View {
         }
     }
 
+    private var batchControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(model.t("spacingBatch", selected.count)).font(.headline)
+                Spacer()
+                Button(model.t("spacingSelectAll")) {
+                    if selected.isEmpty, let first = items.compactMap({ values[$0.bundleID] }).first {
+                        batchSpacing = MenuBarPreviewLayout.spacing(from: first, translation: 0)
+                    }
+                    selected = Set(values.keys)
+                }
+                .disabled(selected.count == values.count)
+                Button(model.t("spacingClear")) { selected.removeAll() }.disabled(selected.isEmpty)
+            }
+            Group {
+                HStack {
+                    Button("−1 pt") { applyBatch(.offset(-1)) }
+                    Button("+1 pt") { applyBatch(.offset(1)) }
+                    Spacer()
+                    Button(model.t("spacingRestoreSelected")) { applyBatch(.restore) }
+                        .disabled(selected.isDisjoint(with: store.records.keys))
+                }
+                HStack {
+                    Stepper(value: $batchSpacing, in: MenuBarSpacingStore.range) {
+                        Text(model.t("spacingSetTo", batchSpacing)).monospacedDigit()
+                    }
+                    Button(model.t("spacingApply")) { applyBatch(.set(batchSpacing)) }
+                        .macPilotProminentButtonStyle()
+                }
+            }
+            .disabled(selected.isEmpty)
+        }
+    }
+
+    private func applyBatch(_ action: MenuBarSpacingStore.BatchAction) {
+        let failures = store.apply(action, to: items, selected: selected, displayed: values)
+        notice = failures.isEmpty ? nil : model.t("spacingBatchFailed", failures.joined(separator: ", "))
+        readValues()
+    }
+
     private func itemRow(_ item: MenuBarSpacingItem) -> some View {
         let linked = items.filter { $0.bundleID == item.bundleID }.count
         return row(id: item.bundleID, name: item.name, icon: icons[item.pid], linked: linked,
@@ -139,7 +190,27 @@ struct MenuBarSpacingView: View {
 
     private func row(id: String, name: String, icon: NSImage?, linked: Int, currentWidth: CGFloat?) -> some View {
         let visible = linked > 0
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
+            if visible && store.canEdit {
+                if let spacing = values[id] {
+                    Toggle(name, isOn: Binding(
+                        get: { selected.contains(id) },
+                        set: { checked in
+                            if checked {
+                                if selected.isEmpty {
+                                    batchSpacing = MenuBarPreviewLayout.spacing(from: spacing, translation: 0)
+                                }
+                                selected.insert(id)
+                            } else {
+                                selected.remove(id)
+                            }
+                        }
+                    ))
+                    .toggleStyle(.checkbox).labelsHidden()
+                } else {
+                    Color.clear.frame(width: 16, height: 1)
+                }
+            }
             Group {
                 if let icon {
                     Image(nsImage: icon).resizable().scaledToFit()
@@ -197,6 +268,7 @@ struct MenuBarSpacingView: View {
             notice = model.t("spacingWriteFailed")
         }
         values[id] = try? store.value(for: id)
+        if values[id] == nil { selected.remove(id) }
     }
 
     private func readValues() {
@@ -204,6 +276,7 @@ struct MenuBarSpacingView: View {
         for id in Set(items.filter(\.editable).map(\.bundleID)) {
             values[id] = try? store.value(for: id)
         }
+        selected.formIntersection(values.keys)
     }
 }
 
@@ -215,6 +288,14 @@ extension AppText {
         "spacingDrag": "向左拖动图标缩小留白，向右拖动增大。松手保存，重开对应应用后生效。",
         "spacingPreviewValue": "预计占宽 %g pt · 留白 %d pt",
         "spacingFallback": "当前显示应用图标。实景预览需要屏幕录制权限，授权后请刷新。",
+        "spacingBatch": "批量调整 · 已选 %d 个应用",
+        "spacingSelectAll": "全选可调整应用",
+        "spacingClear": "取消选择",
+        "spacingRestoreSelected": "恢复所选默认值",
+        "spacingSetTo": "统一留白 %d pt",
+        "spacingApply": "应用到所选",
+        "spacingBatchFailed": "以下应用未能完成调整，请刷新后检查。%@",
+        "spacingBatchDrag": "拖动已选图标可一起增减留白，松手保存。",
         "spacingOrder": "主屏幕 · 从左到右",
         "spacingRestoreAll": "全部恢复默认",
         "spacingRestore": "恢复默认",
@@ -241,6 +322,14 @@ extension AppText {
         "spacingDrag": "Drag an icon left to tighten or right to widen. Release to save, then reopen the app.",
         "spacingPreviewValue": "Estimated width %g pt · Padding %d pt",
         "spacingFallback": "Showing app icons. For a snapshot, allow Screen Recording and refresh.",
+        "spacingBatch": "Batch edit · %d selected",
+        "spacingSelectAll": "Select all editable",
+        "spacingClear": "Clear selection",
+        "spacingRestoreSelected": "Reset selected",
+        "spacingSetTo": "Set padding to %d pt",
+        "spacingApply": "Apply to selected",
+        "spacingBatchFailed": "Check these apps after refreshing. %@",
+        "spacingBatchDrag": "Drag a selected icon to adjust the group. Release to save.",
         "spacingOrder": "Main display · Left to right",
         "spacingRestoreAll": "Restore All Defaults",
         "spacingRestore": "Reset",

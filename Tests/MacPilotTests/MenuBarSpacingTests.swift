@@ -26,6 +26,14 @@ struct MenuBarSpacingTests {
         try test(preferences, defaults, MenuBarSpacingStore(preferences: preferences, defaults: defaults))
     }
 
+    private func item(_ pid: pid_t, _ bundleID: String, _ name: String,
+                      ordinal: Int = 0) -> MenuBarSpacingItem {
+        var item = MenuBarSpacingItem(pid: pid, bundleID: bundleID, name: name,
+                                      frame: .zero, hosted: true)
+        item.ordinal = ordinal
+        return item
+    }
+
     @Test func previewDragSnapsToOnePointAndOnlyCapturesVisibleMenuSlots() {
         #expect(MenuBarPreviewLayout.spacing(from: 3, translation: 0.49) == 3)
         #expect(MenuBarPreviewLayout.spacing(from: 3, translation: 0.5) == 4)
@@ -166,6 +174,114 @@ struct MenuBarSpacingTests {
                 #expect(prefs.values["test.a"] == 7)
                 #expect(store.records.isEmpty)
             }
+        }
+    }
+
+    @Test func batchOffsetDeduplicatesByBundleAndClampsToRange() throws {
+        try isolated { prefs, _, store in
+            prefs.values = ["test.a": 60, "test.b": 2]
+            let items = [
+                item(1, "test.a", "A"),
+                item(2, "test.a", "A Duplicate", ordinal: 1),
+                item(3, "test.b", "B")
+            ]
+            let displayed = ["test.a": 60, "test.b": 2]
+            let selected: Set<String> = ["test.a", "test.b"]
+
+            #expect(store.apply(.offset(10), to: items, selected: selected,
+                                displayed: displayed).isEmpty)
+            #expect(prefs.values == ["test.a": 64, "test.b": 12])
+            #expect(prefs.writes == ["test.a", "test.b"])
+
+            #expect(store.apply(.offset(-20), to: [items[2]], selected: ["test.b"],
+                                displayed: ["test.b": 12]).isEmpty)
+            #expect(prefs.values == ["test.a": 64, "test.b": 0])
+            #expect(prefs.writes == ["test.a", "test.b", "test.b"])
+        }
+    }
+
+    @Test func batchApplySkipsUnselectedReadOnlyAndMissingDisplayedItems() throws {
+        try isolated { prefs, _, store in
+            prefs.values = ["test.selected": 5, "test.unselected": 6,
+                            "com.apple.controlcenter": 7, "test.missing": 8]
+            let items = [
+                item(1, "test.unselected", "Unselected"),
+                item(2, "com.apple.controlcenter", "System"),
+                item(3, "test.missing", "Missing"),
+                item(4, "test.selected", "Selected")
+            ]
+            let displayed = ["test.selected": 5, "test.unselected": 6,
+                             "com.apple.controlcenter": 7]
+            let selected: Set<String> = ["test.selected", "com.apple.controlcenter", "test.missing"]
+
+            #expect(store.apply(.offset(2), to: items, selected: selected,
+                                displayed: displayed).isEmpty)
+            #expect(prefs.writes == ["test.selected"])
+            #expect(prefs.values == ["test.selected": 7, "test.unselected": 6,
+                                    "com.apple.controlcenter": 7, "test.missing": 8])
+        }
+    }
+
+    @Test func batchSetAndRestorePreserveExactAndOriginalValues() throws {
+        try isolated { prefs, _, store in
+            prefs.values = ["test.existing": 7]
+            let items = [item(1, "test.existing", "Existing"),
+                         item(2, "test.inherited", "Inherited")]
+            let selected: Set<String> = ["test.existing", "test.inherited"]
+            let displayed = ["test.existing": 7, "test.inherited": 3]
+
+            #expect(store.apply(.set(12), to: items, selected: selected,
+                                displayed: displayed).isEmpty)
+            #expect(prefs.values == ["test.existing": 12, "test.inherited": 12])
+            #expect(store.records["test.existing"]?.original == .integer(7))
+            #expect(store.records["test.inherited"]?.original == nil)
+
+            #expect(store.apply(.restore, to: items, selected: selected,
+                                displayed: ["test.existing": 12, "test.inherited": 12]).isEmpty)
+            #expect(prefs.values == ["test.existing": 7])
+            #expect(store.records.isEmpty)
+        }
+    }
+
+    @Test func batchApplyContinuesAfterFailuresAndReportsNamesInInputOrder() throws {
+        try isolated { prefs, _, store in
+            prefs.values = ["test.z": 10, "test.a": 20, "test.m": 30]
+            prefs.failing = ["test.z", "test.a"]
+            let items = [
+                item(1, "test.z", "Zed"),
+                item(2, "test.z", "Zed Duplicate", ordinal: 1),
+                item(3, "test.a", "Alpha"),
+                item(4, "test.m", "Middle")
+            ]
+            let displayed = ["test.z": 10, "test.a": 20, "test.m": 30]
+            let selected: Set<String> = ["test.z", "test.a", "test.m"]
+
+            #expect(store.apply(.offset(1), to: items, selected: selected,
+                                displayed: displayed) == ["Zed", "Alpha"])
+            #expect(prefs.values == ["test.z": 10, "test.a": 20, "test.m": 31])
+            #expect(prefs.writes == ["test.z", "test.a", "test.m"])
+        }
+    }
+
+    @Test func batchApplySkipsStaleDisplayedValuesForEveryAction() throws {
+        try isolated { prefs, _, store in
+            prefs.values = ["test.offset": 5, "test.set": 5, "test.restore": 7]
+            try store.change("test.restore", name: "Restore", to: 9)
+            let baselineWrites = prefs.writes
+
+            let offsetItem = item(1, "test.offset", "Offset")
+            let setItem = item(2, "test.set", "Set")
+            let restoreItem = item(3, "test.restore", "Restore")
+
+            #expect(store.apply(.offset(1), to: [offsetItem], selected: ["test.offset"],
+                                displayed: ["test.offset": 4]) == ["Offset"])
+            #expect(store.apply(.set(12), to: [setItem], selected: ["test.set"],
+                                displayed: ["test.set": 4]) == ["Set"])
+            #expect(store.apply(.restore, to: [restoreItem], selected: ["test.restore"],
+                                displayed: ["test.restore": 8]) == ["Restore"])
+            #expect(prefs.writes == baselineWrites)
+            #expect(prefs.values == ["test.offset": 5, "test.set": 5, "test.restore": 9])
+            #expect(store.records["test.restore"]?.applied == 9)
         }
     }
 
