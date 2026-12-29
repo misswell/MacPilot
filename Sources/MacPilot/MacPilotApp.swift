@@ -2493,7 +2493,7 @@ enum AppText {
             versionManagerChinese,
             quickSearchChinese,
             displayControlChinese,
-            menuBarSpacingChinese,
+            menuBarSpacingChinese, tooltipChinese,
             imageViewerChinese
         ]
     }
@@ -2511,7 +2511,7 @@ enum AppText {
             versionManagerEnglish,
             quickSearchEnglish,
             displayControlEnglish,
-            menuBarSpacingEnglish,
+            menuBarSpacingEnglish, tooltipEnglish,
             imageViewerEnglish
         ]
     }
@@ -3423,6 +3423,7 @@ final class MacPilotModel: ObservableObject {
     /// 起 Spotlight 全部推迟到 `start()`。
     let quickSearch = QuickSearchModel()
     let displayControl = DisplayControlModel()
+    let tooltipCleanup = TooltipCleanup()
     let imageViewer = ImageViewerFeature()
     /// The Dock and menu-bar icon switches. Persisted intent only; the
     /// controller that applies it lives in `MacPilotApp`, because it needs the
@@ -5048,7 +5049,7 @@ extension MacPilotModel {
             quickSearch.setEnabled(true)
         case .displayControl:
             displayControl.setEnabled(true)
-        case .home, .exit, .launch, .compression, .rightClick, .memoryMonitor, .cpuMonitor, .localPorts, .imageViewer, .menuBarSpacing, .settings:
+        case .home, .exit, .launch, .compression, .rightClick, .memoryMonitor, .cpuMonitor, .localPorts, .imageViewer, .menuBarSpacing, .tooltipCleanup, .settings:
             break
         }
     }
@@ -5095,6 +5096,8 @@ extension MacPilotModel {
         case .imageViewer:
             imageViewer.keepRuntimeWhenIdle()
             featureLifecycle.start(imageViewer.identifier)
+        case .tooltipCleanup:
+            featureLifecycle.start(tooltipCleanup.identifier)
         case .memoryMonitor, .cpuMonitor, .localPorts, .menuBarSpacing:
             break
         }
@@ -5102,6 +5105,8 @@ extension MacPilotModel {
 
     private func deactivateFeatureRuntime(_ section: MainSection) {
         switch section {
+        case .tooltipCleanup:
+            featureLifecycle.stop(tooltipCleanup.identifier)
         case .home, .settings, .menuBarSpacing:
             break
         case .exit:
@@ -5158,7 +5163,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
     case home
     case exit, launch, awake, ble, remoteControl, inputSources, compression, capture, screenRecording
     case pictureInPicture, windowSwitcher, smoothScrolling, clipboard, rightClick
-    case dockGroups, memoryMonitor, cpuMonitor, localPorts, quickSearch, displayControl, imageViewer, menuBarSpacing, settings
+    case dockGroups, memoryMonitor, cpuMonitor, localPorts, quickSearch, displayControl, imageViewer, menuBarSpacing, tooltipCleanup, settings
 
     var id: Self { self }
 
@@ -5184,6 +5189,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
         case .cpuMonitor: "cpuMonitor"
         case .localPorts: "localPorts"
         case .menuBarSpacing: "menuBarSpacing"
+        case .tooltipCleanup: "tooltipCleanup"
         case .quickSearch: "quickSearch"
         case .displayControl: "displayControl"
         case .imageViewer: "imageViewer"
@@ -5213,6 +5219,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
         case .cpuMonitor: "cpu"
         case .localPorts: "network"
         case .menuBarSpacing: "arrow.left.and.right.square"
+        case .tooltipCleanup: "bubble.left.and.text.bubble.right"
         case .quickSearch: "magnifyingglass.circle"
         case .displayControl: "display.2"
         case .imageViewer: "photo.on.rectangle.angled"
@@ -5231,7 +5238,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
     static let utilitySections: [MainSection] = [
         .compression, .capture, .screenRecording, .pictureInPicture,
         .windowSwitcher, .smoothScrolling, .clipboard, .rightClick,
-        .memoryMonitor, .cpuMonitor, .localPorts, .dockGroups, .menuBarSpacing, .quickSearch, .displayControl, .imageViewer
+        .memoryMonitor, .cpuMonitor, .localPorts, .dockGroups, .menuBarSpacing, .tooltipCleanup, .quickSearch, .displayControl, .imageViewer
     ]
 
     static var featureSections: [MainSection] {
@@ -5239,7 +5246,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
     }
 
     static var legacyEnabledFeatures: [String] {
-        featureSections.filter { $0 != .displayControl && $0 != .imageViewer && $0 != .menuBarSpacing }.map(\.rawValue)
+        featureSections.filter { $0 != .displayControl && $0 != .imageViewer && $0 != .menuBarSpacing && $0 != .tooltipCleanup }.map(\.rawValue)
     }
 
     var featureDescriptionKey: String {
@@ -5264,6 +5271,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
         case .cpuMonitor: "cpuMonitorSubtitle"
         case .localPorts: "localPortsSubtitle"
         case .menuBarSpacing: "menuBarSpacingSubtitle"
+        case .tooltipCleanup: "tooltipCleanupSubtitle"
         case .quickSearch: "quickSearchSubtitle"
         case .displayControl: "displayControlSubtitle"
         case .imageViewer: "imageViewerSubtitle"
@@ -5439,6 +5447,8 @@ struct ContentView: View {
             LocalPortsView(model: model.localPorts)
         case .menuBarSpacing:
             MenuBarSpacingView()
+        case .tooltipCleanup:
+            TooltipCleanupView(cleanup: model.tooltipCleanup)
         case .quickSearch:
             QuickSearchSettingsView(quickSearch: model.quickSearch)
         case .displayControl:

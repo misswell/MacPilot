@@ -19,7 +19,7 @@
       "LaunchRuleCodingTests", "LoginItemPolicyTests", "ScreenLockHistoryTests",
       "ThumbnailCacheTests", "ProcessIconStoreTests", "ImageHostingTests",
       "FileCompressionTests", "FileCompressionMonitoringTests", "DiagnosticLogTests",
-      "HomeSwitchAlignmentTests", "FeatureSelectionTests", "KeychainSnapshotTests",
+      "HomeSwitchAlignmentTests", "FeatureSelectionTests", "TooltipCleanupTests", "KeychainSnapshotTests",
       "PreferenceSnapshotTests", "ConfigurationSnapshotTests"
     ],
     "package_suites": [

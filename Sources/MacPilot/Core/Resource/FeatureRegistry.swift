@@ -30,5 +30,6 @@ final class FeatureRegistry {
         manager.register(model.quickSearch)
         manager.register(model.displayControl)
         manager.register(model.imageViewer)
+        manager.register(model.tooltipCleanup)
     }
 }
