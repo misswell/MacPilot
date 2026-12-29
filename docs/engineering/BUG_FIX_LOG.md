@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-29 截图标注填充与双击复制（待实机验收）
+
+- 填充额外乘了 35%，双击只接受空白位置 → 拖绘、预览与导出按所设不透明度填充，同一标注或空白处双击复制成功才关闭，拖动仍可移动或缩放 → `ScreenCaptureTests`、`RecentRegressionTests`、`AnnotationInteractionParityTests`。
+
 ## 2026-12-29 剪贴板换行后预览停在上一条（待实机验收）
 
 - 右栏的 `visibleRect` 可覆盖整块面板，误将左栏换行判为移入旧详情 → 行和右栏均只在自身边界与可见区域的交集内命中，停满 0.7 秒原位切换，移入右栏仍保留详情 → `ClipboardPreviewTests`。

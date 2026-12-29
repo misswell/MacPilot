@@ -8408,7 +8408,7 @@ enum SmartAnnotationToolbarDensity: Equatable {
 struct SmartAnnotationDoubleClickCandidate: Equatable {
     let time: Date
     let location: CGPoint
-    let wasBlank: Bool
+    let annotationIndex: Int? // nil represents the blank canvas.
 }
 
 enum SmartAnnotationDoubleClickPolicy {
@@ -8420,7 +8420,7 @@ enum SmartAnnotationDoubleClickPolicy {
         imageSize: CGSize,
         now: Date = .now
     ) -> SmartAnnotationDoubleClickCandidate {
-        let hit = annotations.indices.reversed().contains { index in
+        let hit = annotations.indices.reversed().first { index in
             let style = styles.indices.contains(index)
                 ? styles[index]
                 : SmartAnnotationStyle.default(for: annotations[index].tool)
@@ -8434,18 +8434,18 @@ enum SmartAnnotationDoubleClickPolicy {
         return SmartAnnotationDoubleClickCandidate(
             time: now,
             location: location,
-            wasBlank: !hit
+            annotationIndex: hit
         )
     }
 
     static func shouldConfirm(
         previous: SmartAnnotationDoubleClickCandidate?,
         at location: CGPoint,
-        isBlank: Bool,
+        annotationIndex: Int?,
         now: Date = .now,
         interval: TimeInterval = NSEvent.doubleClickInterval
     ) -> Bool {
-        guard isBlank, let previous, previous.wasBlank else { return false }
+        guard let previous, previous.annotationIndex == annotationIndex else { return false }
         let elapsed = now.timeIntervalSince(previous.time)
         return elapsed >= 0
             && elapsed <= interval
@@ -8518,7 +8518,6 @@ struct SmartAnnotationEditor: View {
     @State private var editingOriginalStyle: SmartAnnotationStyle?
     @State private var editingHandle: SmartAnnotationResizeHandle?
     @State private var pendingDoubleClickConfirmation = false
-    @State private var clickWasBlank = true
     /// 上一次"点击式"手势（无拖动）；用于把两次点击判成双击确认。
     @State private var lastClick: AnnotationClickRecord?
     @FocusState private var inlineTextFocused: Bool
@@ -9400,17 +9399,15 @@ struct SmartAnnotationEditor: View {
                     if dragStart == nil {
                         dragStart = location
                         dragPoints = [location]
-                        clickWasBlank = true
-                        pendingDoubleClickConfirmation = false
                         let normalizedPoint = normalized(location, in: fitted)
                         let imageSize = CGSize(width: image.width, height: image.height)
-                        if let previous = lastClick,
+                        // A counter placed by the first click must not intercept the second.
+                        if onDoubleClickCanvas != nil, let previous = lastClick,
                            previous.effect != nil,
-                           previous.candidate.wasBlank,
                            SmartAnnotationDoubleClickPolicy.shouldConfirm(
                                previous: previous.candidate,
                                at: location,
-                               isBlank: true
+                               annotationIndex: nil
                            ),
                            hitAnnotationIndex(
                                at: normalizedPoint,
@@ -9421,9 +9418,15 @@ struct SmartAnnotationEditor: View {
                             dragCurrent = location
                             return
                         }
-                        if let index = hitAnnotationIndex(at: normalizedPoint, imageSize: imageSize),
-                           model.annotations.indices.contains(index) {
-                            clickWasBlank = false
+                        let hit = hitAnnotationIndex(at: normalizedPoint, imageSize: imageSize)
+                        pendingDoubleClickConfirmation = onDoubleClickCanvas != nil
+                            && SmartAnnotationDoubleClickPolicy.shouldConfirm(
+                                previous: lastClick?.candidate,
+                                at: location,
+                                annotationIndex: hit
+                            )
+                        if let index = hit, model.annotations.indices.contains(index) {
+                            // Keep editing live in case the second press becomes a move or resize.
                             commitPendingClick()
                             model.selectAnnotation(index)
                             let original = model.annotations[index]
@@ -9447,12 +9450,7 @@ struct SmartAnnotationEditor: View {
                             dragCurrent = location
                             return
                         }
-                        if SmartAnnotationDoubleClickPolicy.shouldConfirm(
-                            previous: lastClick?.candidate,
-                            at: location,
-                            isBlank: true
-                        ) {
-                            pendingDoubleClickConfirmation = true
+                        if pendingDoubleClickConfirmation {
                             dragCurrent = location
                             return
                         }
@@ -9474,20 +9472,23 @@ struct SmartAnnotationEditor: View {
                         return
                     }
                     let location = clamped(value.location, to: fitted)
+                    let wasClick = isClickGesture(start: dragStart, end: location)
                     if pendingDoubleClickConfirmation {
                         pendingDoubleClickConfirmation = false
-                        confirmDoubleClick()
-                        return
+                        if wasClick {
+                            confirmDoubleClick()
+                            return
+                        }
+                        commitPendingClick()
                     }
-                    let wasClick = isClickGesture(start: dragStart, end: location)
-                    if editingIndex != nil {
+                    if let index = editingIndex {
                         finishAnnotationEdit(at: normalized(location, in: fitted))
                         lastClick = wasClick
                             ? AnnotationClickRecord(
                                 candidate: SmartAnnotationDoubleClickCandidate(
                                     time: .now,
                                     location: location,
-                                    wasBlank: false
+                                    annotationIndex: index
                                 ),
                                 effect: nil,
                                 annotationCountBefore: model.annotations.count
@@ -9501,7 +9502,7 @@ struct SmartAnnotationEditor: View {
                                 candidate: SmartAnnotationDoubleClickCandidate(
                                     time: .now,
                                     location: location,
-                                    wasBlank: clickWasBlank
+                                    annotationIndex: nil
                                 ),
                                 effect: effect,
                                 annotationCountBefore: countBefore
@@ -10312,7 +10313,7 @@ struct SmartAnnotationEditor: View {
                 if style.fillEnabled {
                     context.fill(
                         Path(ellipseIn: value),
-                        with: .color(annotationColor.opacity(0.35 * style.opacity))
+                        with: .color(annotationColor.opacity(style.opacity))
                     )
                 }
                 context.stroke(
@@ -10324,7 +10325,7 @@ struct SmartAnnotationEditor: View {
                 if style.fillEnabled {
                     context.fill(
                         Path(value),
-                        with: .color(annotationColor.opacity(0.35 * style.opacity))
+                        with: .color(annotationColor.opacity(style.opacity))
                     )
                 }
                 context.stroke(
@@ -10431,7 +10432,7 @@ struct SmartAnnotationEditor: View {
             if style.fillEnabled {
                 context.fill(
                     Path(denormalized),
-                    with: .color(style.color.swiftUIColor.opacity(0.35 * style.opacity))
+                    with: .color(style.color.swiftUIColor.opacity(style.opacity))
                 )
             }
             context.stroke(
@@ -10444,7 +10445,7 @@ struct SmartAnnotationEditor: View {
             if style.fillEnabled {
                 context.fill(
                     Path(denormalized),
-                    with: .color(style.color.swiftUIColor.opacity(0.35 * style.opacity))
+                    with: .color(style.color.swiftUIColor.opacity(style.opacity))
                 )
             }
             context.stroke(
@@ -10457,7 +10458,7 @@ struct SmartAnnotationEditor: View {
             if style.fillEnabled {
                 context.fill(
                     Path(ellipseIn: ellipse),
-                    with: .color(style.color.swiftUIColor.opacity(0.35 * style.opacity))
+                    with: .color(style.color.swiftUIColor.opacity(style.opacity))
                 )
             }
             context.stroke(
@@ -11133,7 +11134,7 @@ enum SmartAnnotationRenderer {
             let target = rect(value, in: bounds, canvas: canvas)
             context.saveGState()
             if style.fillEnabled {
-                context.setFillColor(color(style.color, opacity: style.opacity * 0.35))
+                context.setFillColor(color(style.color, opacity: style.opacity))
                 context.fill(target)
             }
             context.setStrokeColor(color(style.color, opacity: style.opacity))
@@ -11144,7 +11145,7 @@ enum SmartAnnotationRenderer {
             let target = rect(value, in: bounds, canvas: canvas)
             context.saveGState()
             if style.fillEnabled {
-                context.setFillColor(color(style.color, opacity: style.opacity * 0.35))
+                context.setFillColor(color(style.color, opacity: style.opacity))
                 context.fill(target)
             }
             context.setStrokeColor(color(style.color, opacity: style.opacity))
@@ -11155,7 +11156,7 @@ enum SmartAnnotationRenderer {
             let target = rect(value, in: bounds, canvas: canvas)
             context.saveGState()
             if style.fillEnabled {
-                context.setFillColor(color(style.color, opacity: style.opacity * 0.35))
+                context.setFillColor(color(style.color, opacity: style.opacity))
                 context.fillEllipse(in: target)
             }
             context.setStrokeColor(color(style.color, opacity: style.opacity))

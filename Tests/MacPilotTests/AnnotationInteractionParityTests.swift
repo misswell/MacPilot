@@ -1368,7 +1368,7 @@ struct AnnotationInteractionParityTests {
         #expect(copied != nil)
     }
 
-    @Test func doubleClickOnlyConfirmsWhenBothClicksAreBlank() {
+    @Test func doubleClickConfirmsOnAnAnnotationOrBlankCanvasButNotAcrossTargets() {
         let imageSize = CGSize(width: 400, height: 300)
         let rectangle = SmartAnnotation.rectangle(CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.4))
         let text = SmartAnnotation.text("Hi", CGPoint(x: 0.15, y: 0.2))
@@ -1389,11 +1389,23 @@ struct AnnotationInteractionParityTests {
                 imageSize: imageSize,
                 now: now
             )
-            #expect(!candidate.wasBlank, "a click on an existing annotation is never a blank confirm candidate")
+            #expect(candidate.annotationIndex == annotations.indices.last)
+            #expect(SmartAnnotationDoubleClickPolicy.shouldConfirm(
+                previous: candidate,
+                at: CGPoint(x: location.x + 1, y: location.y + 1),
+                annotationIndex: annotations.indices.last,
+                now: now.addingTimeInterval(0.1)
+            ))
             #expect(!SmartAnnotationDoubleClickPolicy.shouldConfirm(
                 previous: candidate,
                 at: CGPoint(x: location.x + 1, y: location.y + 1),
-                isBlank: true,
+                annotationIndex: nil,
+                now: now.addingTimeInterval(0.1)
+            ))
+            #expect(!SmartAnnotationDoubleClickPolicy.shouldConfirm(
+                previous: candidate,
+                at: location,
+                annotationIndex: candidate.annotationIndex == 0 ? 1 : 0,
                 now: now.addingTimeInterval(0.1)
             ))
         }
@@ -1406,23 +1418,23 @@ struct AnnotationInteractionParityTests {
             imageSize: imageSize,
             now: now
         )
-        #expect(blank.wasBlank)
+        #expect(blank.annotationIndex == nil)
         #expect(!SmartAnnotationDoubleClickPolicy.shouldConfirm(
             previous: blank,
             at: CGPoint(x: 361, y: 261),
-            isBlank: false,
+            annotationIndex: 0,
             now: now.addingTimeInterval(0.1)
         ))
         #expect(SmartAnnotationDoubleClickPolicy.shouldConfirm(
             previous: blank,
             at: CGPoint(x: 361, y: 261),
-            isBlank: true,
+            annotationIndex: nil,
             now: now.addingTimeInterval(0.1)
         ))
         #expect(!SmartAnnotationDoubleClickPolicy.shouldConfirm(
             previous: blank,
             at: CGPoint(x: 361, y: 261),
-            isBlank: true,
+            annotationIndex: nil,
             now: now.addingTimeInterval(1.0)
         ))
         #expect(SmartAnnotationDoubleClickPolicy.retainedCandidate(blank, from: .rectangle, to: .rectangle) == blank)

@@ -143,6 +143,44 @@ struct RecentRegressionTests {
         #expect(model.annotations.isEmpty)
     }
 
+    @Test @MainActor func doubleClickOnExistingShapeConfirmsOnce() throws {
+        for tool in [SmartAnnotationTool.rectangle, .filledRectangle, .ellipse] {
+            let model = SmartAnnotationModel(initialTool: tool)
+            var confirmations = 0
+            let window = try makeAnnotationWindow(model: model, onDoubleClickCanvas: { confirmations += 1 })
+            defer { window.close() }
+
+            drag(in: window, from: CGPoint(x: 50, y: 50), to: CGPoint(x: 150, y: 150), eventNumber: 10)
+            let drawn = try #require(model.annotations.first)
+            #expect(drawn.tool == tool)
+            let center = CGPoint(x: 100, y: 100)
+            click(in: window, at: center, eventNumber: 20)
+            #expect(confirmations == 0)
+            click(in: window, at: center, eventNumber: 22)
+
+            #expect(confirmations == 1)
+            #expect(model.annotations == [drawn])
+        }
+    }
+
+    @Test @MainActor func clickThenDragMovesSelectedShapeWithoutConfirmingCopy() throws {
+        let model = SmartAnnotationModel(initialTool: .rectangle)
+        let original = SmartAnnotation.rectangle(CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5))
+        model.append(original)
+        model.selectAnnotation(nil)
+        var confirmations = 0
+        let window = try makeAnnotationWindow(model: model, onDoubleClickCanvas: { confirmations += 1 })
+        defer { window.close() }
+
+        let center = CGPoint(x: 100, y: 100)
+        click(in: window, at: center, eventNumber: 20)
+        #expect(model.selectedIndex == 0)
+        drag(in: window, from: center, to: CGPoint(x: 125, y: 100), eventNumber: 22)
+
+        #expect(confirmations == 0)
+        #expect(model.annotations == [original.translated(by: CGPoint(x: 0.125, y: 0))])
+    }
+
     @Test func settingsSliderAdjustmentsStayInsideTheDeclaredRange() {
         #expect(SettingsSlider.normalizedValue(-1, in: 0...10, step: 1) == 0)
         #expect(SettingsSlider.normalizedValue(11, in: 0...10, step: 1) == 10)

@@ -1525,6 +1525,26 @@ struct ScreenCaptureTests {
         #expect(cropped.height == 96)
     }
 
+    @Test func annotationFillHonorsOpacityForShapesAndStaysHollowWhenDisabled() throws {
+        let source = try #require(makeTestImage(width: 40, height: 40, color: .black))
+        let bounds = CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+        let styles: [(SmartAnnotationStyle, CGFloat)] = [
+            (SmartAnnotationStyle(opacity: 1, color: .white, fillEnabled: true), 255),
+            (SmartAnnotationStyle(opacity: 0.5, color: .white, fillEnabled: true), 128),
+            (SmartAnnotationStyle(opacity: 1, color: .white, fillEnabled: false), 0)
+        ]
+        for shape in [SmartAnnotation.filledRectangle(bounds), .rectangle(bounds), .ellipse(bounds)] {
+            for (style, expected) in styles {
+                let rendered = try #require(SmartAnnotationRenderer.render(
+                    image: source, annotations: [shape], styles: [style]
+                ))
+                let bitmap = NSBitmapImageRep(cgImage: rendered)
+                let center = try #require(bitmap.colorAt(x: 20, y: 20)?.usingColorSpace(.deviceRGB))
+                #expect(abs(center.redComponent * 255 - expected) <= 3)
+            }
+        }
+    }
+
     @Test func smartAnnotationTextIsBareGlyphsWithoutABackgroundPlate() throws {
         let source = try #require(makeTestImage(width: 240, height: 160, color: .black))
         let rendered = try #require(SmartAnnotationRenderer.render(
