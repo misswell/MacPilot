@@ -157,8 +157,7 @@ extension DualLinkControllerTests {
         controller.start()
         let code = try #require(phone.sessionCode)
         #expect(code.utf8.count == 8)
-        let replied = await Task.detached { Self.ping(code) }.value
-        #expect(replied)
+        try await Self.verifyPing(code)
         controller.applicationStateChanged(isActive: false)
         #expect(!phone.running)
         #expect(phone.sessionCode == nil)
@@ -167,20 +166,38 @@ extension DualLinkControllerTests {
         #expect(!phone.running)
         controller.start()
         #expect(phone.running)
+        let nextCode = try #require(phone.sessionCode)
+        try await Self.verifyPing(nextCode)
         controller.setEnabled(false)
         #expect(!phone.running)
         #expect(phone.sessionCode == nil)
         #expect(!idle)
     }
 
-    nonisolated private static func ping(_ code: String) -> Bool {
+    // Blocking socket calls must not occupy a Swift cooperative executor thread.
+    nonisolated private static func verifyPing(_ code: String) async throws {
+        let response: [UInt8] = try await withCheckedThrowingContinuation { continuation in
+            Thread.detachNewThread {
+                continuation.resume(with: Result { try ping(code) })
+            }
+        }
+        #expect(response == Array("OK\r\n\r\n".utf8))
+    }
+
+    private struct ProbeFailure: Error {
+        let stage: String
+        let errorNumber: Int32
+    }
+
+    nonisolated private static func ping(_ code: String) throws -> [UInt8] {
+        // Match USBTransport.verifySession's single six-second budget, including partial reads.
+        let deadline = ProcessInfo.processInfo.systemUptime + 6
         let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { throw ProbeFailure(stage: "socket", errorNumber: errno) }
         defer { close(fd) }
-        var timeout = timeval(tv_sec: 3, tv_usec: 0)
         var one: Int32 = 1
-        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
-              setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0 else { return false }
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0
+        else { throw ProbeFailure(stage: "setsockopt", errorNumber: errno) }
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
@@ -191,12 +208,31 @@ extension DualLinkControllerTests {
                 Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard status == 0 else { return false }
+        guard status == 0 else { throw ProbeFailure(stage: "connect", errorNumber: errno) }
         let request = Array("TWIN1 \(code) PING\r\n\r\n".utf8)
-        guard request.withUnsafeBytes({ send(fd, $0.baseAddress, $0.count, 0) }) == request.count else { return false }
-        var response = [UInt8](repeating: 0, count: 6)
-        let count = response.withUnsafeMutableBytes { recv(fd, $0.baseAddress, $0.count, MSG_WAITALL) }
-        return count == response.count && response == Array("OK\r\n\r\n".utf8)
+        var sent = 0
+        while sent < request.count {
+            let count = request.withUnsafeBytes { send(fd, $0.baseAddress!.advanced(by: sent), $0.count - sent, 0) }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { throw ProbeFailure(stage: "send", errorNumber: errno) }
+            sent += count
+        }
+        var response: [UInt8] = []
+        while response.count < 6 {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { throw ProbeFailure(stage: "read", errorNumber: ETIMEDOUT) }
+            var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&item, 1, Int32((remaining * 1000).rounded(.up)))
+            if ready < 0 && errno == EINTR { continue }
+            guard ready > 0 else { throw ProbeFailure(stage: "poll", errorNumber: ready == 0 ? ETIMEDOUT : errno) }
+            var byte: UInt8 = 0
+            let count = recv(fd, &byte, 1, MSG_DONTWAIT)
+            if count < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+            guard count >= 0 else { throw ProbeFailure(stage: "recv", errorNumber: errno) }
+            if count == 0 { break }
+            response.append(byte)
+        }
+        return response
     }
 }
 #endif

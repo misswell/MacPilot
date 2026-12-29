@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-30 PilotNest 模拟器握手回归（待 USB 真机验收）
+
+- `dual-link-001-session-ownership` 首次云端执行在 3 秒时仅报告 replied 为假，测试在协作线程阻塞收包，超时与实际 USB 校验不一致 → 用独立线程按实际 6 秒预算读取完整应答，报告失败阶段和错误码，前后台重启后再次校验真实握手，不改分发代码 → `DualLinkControllerTests.realLoopbackSessionStopsOnBackgroundAndRebindsOnRequest`。
+
 ## 2026-12-30 录屏首帧与发布构建（待静态窗口实机验收）
 
 - `81cb1d7` 为静态窗口补首帧，在异步启动方法中调用回调版 API 触发严格编译错误 → 在独立同步方法中发起请求，保留原过滤范围、弱引用与锁内终止、暂停和首帧判定，启动不等待截图 → `shot-006`、`RecordingWorkflowTests`、全新 Release 编译并将警告视为错误。
