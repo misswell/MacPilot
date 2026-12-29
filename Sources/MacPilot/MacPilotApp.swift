@@ -4,6 +4,7 @@ import Combine
 import Darwin
 import OSLog
 import MacPilotRemoteTransport
+import MacPilotDualLink
 import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
@@ -25,7 +26,57 @@ private final class MainWindowContentBox {
     }
 }
 
+/// The process owns the session, independently of the settings window.
+@MainActor
+final class OnDemandFeatureSession<Session: AnyObject> {
+    private let make: () -> Session
+    private let stop: (Session) -> Void
+    private var current: Session?
+    private var enabled = false
+    private var terminated = false
+
+    init(make: @escaping () -> Session, stop: @escaping (Session) -> Void) {
+        self.make = make
+        self.stop = stop
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard !terminated else { return }
+        self.enabled = enabled
+        if !enabled { releaseSession() }
+    }
+
+    func session() -> Session? {
+        guard enabled, !terminated else { return nil }
+        if let current { return current }
+        let session = make()
+        current = session
+        return session
+    }
+
+    func shutdown() {
+        guard !terminated else { return }
+        terminated = true
+        enabled = false
+        releaseSession()
+    }
+
+    private func releaseSession() {
+        guard let session = current else { return }
+        current = nil
+        stop(session)
+    }
+}
+
 @main
+enum MacPilotEntryPoint {
+    @MainActor
+    static func main() {
+        if DualLinkWatchdog.runIfRequested() { return }
+        MacPilotApp.main()
+    }
+}
+
 struct MacPilotApp: App {
     @StateObject private var startup: AppLaunchBootstrap<MacPilotAppServices>
     @StateObject private var mainWindowOpener: MainWindowOpener
@@ -746,6 +797,7 @@ enum AppLanguage: String, CaseIterable, Codable, Identifiable {
 
 enum AppText {
     private static let chinese: [String: String] = [
+        "dualLink": "双路网络", "dualLinkSubtitle": "通过 USB 连接 iPhone，用两路 Wi-Fi 分片下载，或为应用分配连接。",
         "home": "首页", "homeSubtitle": "选择需要的工具；未开启的功能不会显示在左侧，也不会在后台运行。",
         "homeFeatureHint": "首页开关控制功能入口和后台运行。打开后，功能会出现在左侧菜单中。",
         "homeEnabledCount": "已启用 %d 个功能", "homeAutomation": "自动化", "homeUtilities": "效率工具",
@@ -2490,6 +2542,7 @@ enum AppText {
             screenCaptureFeedbackChinese,
             dockGroupsChinese,
             localPortsChinese,
+            DualLinkText.zh,
             versionManagerChinese,
             quickSearchChinese,
             displayControlChinese,
@@ -2508,6 +2561,7 @@ enum AppText {
             screenCaptureFeedbackEnglish,
             dockGroupsEnglish,
             localPortsEnglish,
+            DualLinkText.en,
             versionManagerEnglish,
             quickSearchEnglish,
             displayControlEnglish,
@@ -2517,6 +2571,7 @@ enum AppText {
     }
 
     private static let english: [String: String] = [
+            "dualLink": "Dual Link", "dualLinkSubtitle": "Connect an iPhone over USB to split downloads or route app connections across both Wi-Fi paths.",
             "home": "Home", "homeSubtitle": "Choose the tools you need. Disabled features stay out of the sidebar and do not run in the background.",
             "homeFeatureHint": "These switches control each feature's sidebar entry and background runtime. Turn one on to add it to the sidebar.",
             "homeEnabledCount": "%d features enabled", "homeAutomation": "Automation", "homeUtilities": "Utilities",
@@ -3419,6 +3474,14 @@ final class MacPilotModel: ObservableObject {
     let dockGroups = DockGroupsModel()
     /// Local Ports is deliberately idle until its page becomes visible.
     let localPorts = LocalPortsModel()
+    private let dualLinkOwner = OnDemandFeatureSession<DualLinkSession>(
+        make: { DualLinkSession() }, stop: { $0.shutdown() }
+    )
+
+    func dualLinkSessionIfEnabled() -> DualLinkSession? {
+        guard !hasShutdown, isFeatureEnabled(.dualLink) else { return nil }
+        return dualLinkOwner.session()
+    }
     /// 快速搜索：应用启动 + 文件名搜索。构造只做对象分配——扫盘、建面板、
     /// 起 Spotlight 全部推迟到 `start()`。
     let quickSearch = QuickSearchModel()
@@ -4490,6 +4553,7 @@ final class MacPilotModel: ObservableObject {
     func shutdown() {
         guard !hasShutdown else { return }
         hasShutdown = true
+        dualLinkOwner.shutdown()
         configurationStore.finish()
 
         screenRecording.shutdown()
@@ -5049,7 +5113,7 @@ extension MacPilotModel {
             quickSearch.setEnabled(true)
         case .displayControl:
             displayControl.setEnabled(true)
-        case .home, .exit, .launch, .compression, .rightClick, .memoryMonitor, .cpuMonitor, .localPorts, .imageViewer, .menuBarSpacing, .tooltipCleanup, .settings:
+        case .home, .exit, .launch, .compression, .rightClick, .memoryMonitor, .cpuMonitor, .localPorts, .dualLink, .imageViewer, .menuBarSpacing, .tooltipCleanup, .settings:
             break
         }
     }
@@ -5096,6 +5160,8 @@ extension MacPilotModel {
         case .imageViewer:
             imageViewer.keepRuntimeWhenIdle()
             featureLifecycle.start(imageViewer.identifier)
+        case .dualLink:
+            dualLinkOwner.setEnabled(true)
         case .tooltipCleanup:
             featureLifecycle.start(tooltipCleanup.identifier)
         case .memoryMonitor, .cpuMonitor, .localPorts, .menuBarSpacing:
@@ -5155,6 +5221,8 @@ extension MacPilotModel {
         case .localPorts:
             featureLifecycle.stop(localPorts.identifier)
             localPorts.shutdown()
+        case .dualLink:
+            dualLinkOwner.setEnabled(false)
         }
     }
 }
@@ -5163,7 +5231,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
     case home
     case exit, launch, awake, ble, remoteControl, inputSources, compression, capture, screenRecording
     case pictureInPicture, windowSwitcher, smoothScrolling, clipboard, rightClick
-    case dockGroups, memoryMonitor, cpuMonitor, localPorts, quickSearch, displayControl, imageViewer, menuBarSpacing, tooltipCleanup, settings
+    case dockGroups, memoryMonitor, cpuMonitor, localPorts, dualLink, quickSearch, displayControl, imageViewer, menuBarSpacing, tooltipCleanup, settings
 
     var id: Self { self }
 
@@ -5188,6 +5256,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
         case .memoryMonitor: "memoryMonitor"
         case .cpuMonitor: "cpuMonitor"
         case .localPorts: "localPorts"
+        case .dualLink: "dualLink"
         case .menuBarSpacing: "menuBarSpacing"
         case .tooltipCleanup: "tooltipCleanup"
         case .quickSearch: "quickSearch"
@@ -5218,6 +5287,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
         case .memoryMonitor: "memorychip"
         case .cpuMonitor: "cpu"
         case .localPorts: "network"
+        case .dualLink: "arrow.triangle.branch"
         case .menuBarSpacing: "arrow.left.and.right.square"
         case .tooltipCleanup: "bubble.left.and.text.bubble.right"
         case .quickSearch: "magnifyingglass.circle"
@@ -5238,7 +5308,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
     static let utilitySections: [MainSection] = [
         .compression, .capture, .screenRecording, .pictureInPicture,
         .windowSwitcher, .smoothScrolling, .clipboard, .rightClick,
-        .memoryMonitor, .cpuMonitor, .localPorts, .dockGroups, .menuBarSpacing, .tooltipCleanup, .quickSearch, .displayControl, .imageViewer
+        .memoryMonitor, .cpuMonitor, .localPorts, .dualLink, .dockGroups, .menuBarSpacing, .tooltipCleanup, .quickSearch, .displayControl, .imageViewer
     ]
 
     static var featureSections: [MainSection] {
@@ -5246,7 +5316,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
     }
 
     static var legacyEnabledFeatures: [String] {
-        featureSections.filter { $0 != .displayControl && $0 != .imageViewer && $0 != .menuBarSpacing && $0 != .tooltipCleanup }.map(\.rawValue)
+        featureSections.filter { $0 != .displayControl && $0 != .imageViewer && $0 != .menuBarSpacing && $0 != .tooltipCleanup && $0 != .dualLink }.map(\.rawValue)
     }
 
     var featureDescriptionKey: String {
@@ -5270,6 +5340,7 @@ enum MainSection: String, CaseIterable, Codable, Hashable, Identifiable {
         case .memoryMonitor: "memoryMonitorSubtitle"
         case .cpuMonitor: "cpuMonitorSubtitle"
         case .localPorts: "localPortsSubtitle"
+        case .dualLink: "dualLinkSubtitle"
         case .menuBarSpacing: "menuBarSpacingSubtitle"
         case .tooltipCleanup: "tooltipCleanupSubtitle"
         case .quickSearch: "quickSearchSubtitle"
@@ -5445,6 +5516,10 @@ struct ContentView: View {
             CPUMonitorView(monitor: model.cpuMonitor, lifecycle: model.featureLifecycle, language: model.language)
         case .localPorts:
             LocalPortsView(model: model.localPorts)
+        case .dualLink:
+            if let session = model.dualLinkSessionIfEnabled() {
+                DualLinkSettingsView(model: model, session: session)
+            }
         case .menuBarSpacing:
             MenuBarSpacingView()
         case .tooltipCleanup:

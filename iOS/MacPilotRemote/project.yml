@@ -7,6 +7,8 @@ options:
   groupSortPosition: top
 
 packages:
+  MacPilotDualLink:
+    path: ../../Packages/MacPilotDualLink
   MacPilotRemoteProtocol:
     path: ../../Packages/MacPilotRemoteProtocol
 
@@ -27,6 +29,8 @@ targets:
     sources:
       - path: MacPilotRemote
     dependencies:
+      - package: MacPilotDualLink
+        product: MacPilotDualLink
       - package: MacPilotRemoteProtocol
         product: MacPilotRemoteProtocol
       - package: MacPilotRemoteProtocol
@@ -36,7 +40,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.misswell.macpilot.remote
         PRODUCT_NAME: PilotNest
         MARKETING_VERSION: "1.2.5"
-        CURRENT_PROJECT_VERSION: "52"
+        CURRENT_PROJECT_VERSION: "53"
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_FILE: MacPilotRemote/Resources/Info.plist
         GENERATE_INFOPLIST_FILE: NO

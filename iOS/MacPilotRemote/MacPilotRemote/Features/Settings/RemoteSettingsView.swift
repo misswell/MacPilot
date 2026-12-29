@@ -3,6 +3,7 @@ import SwiftUI
 /// This iPhone's identity, permission status and pairing reset.
 struct RemoteSettingsView: View {
     @EnvironmentObject private var appModel: RemoteAppModel
+    @EnvironmentObject private var dualLink: DualLinkController
     @ObservedObject private var reversePresence = ReversePresenceCentral.shared
     @State private var showResetConfirmation = false
     @State private var showGroupOrder = false
@@ -21,6 +22,16 @@ struct RemoteSettingsView: View {
                 } footer: {
                     Text(appModel.text("controlsSettingsHint"))
                 }
+                Section {
+                    Toggle(appModel.text("dualLinkTitle"), isOn: Binding(
+                        get: { dualLink.enabled }, set: { dualLink.setEnabled($0) }
+                    ))
+                    if dualLink.enabled {
+                        NavigationLink { DualLinkView(controller: dualLink) } label: {
+                            Label(appModel.text("dualLinkOpen"), systemImage: "network")
+                        }
+                    }
+                } footer: { Text(appModel.text("dualLinkHint")) }
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(appModel.text("requirementsIntro"))

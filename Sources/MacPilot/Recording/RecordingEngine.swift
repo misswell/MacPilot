@@ -362,6 +362,22 @@ final class ScreenRecordingEngine: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
         try Task.checkCancellation()
         try await stream?.startCapture()
+        requestInitialFrameIfNeeded()
+        lock.withLock { monitorStarted = CMClockGetTime(CMClockGetHostTimeClock()) }
+        monitor = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard let self else { return }
+                self.checkRecordingHealth()
+            }
+        }
+        if settings.preventSleep {
+            sleepAssertion.acquire(reason: "MacPilot screen recording in progress")
+        }
+    }
+
+    // Schedule the fallback without delaying health monitoring or the sleep assertion.
+    private func requestInitialFrameIfNeeded() {
         if let (filter, configuration) = initialFrame, !lock.withLock({ didCaptureVideo }) {
             // Static windows may only report idle after stream setup. Use the
             // exact same filter and crop, and let a racing stream frame win.
@@ -376,17 +392,6 @@ final class ScreenRecordingEngine: NSObject, SCStreamOutput, SCStreamDelegate, @
             }
         }
         initialFrame = nil
-        lock.withLock { monitorStarted = CMClockGetTime(CMClockGetHostTimeClock()) }
-        monitor = Task { [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                guard let self else { return }
-                self.checkRecordingHealth()
-            }
-        }
-        if settings.preventSleep {
-            sleepAssertion.acquire(reason: "MacPilot screen recording in progress")
-        }
     }
 
     func pause() {

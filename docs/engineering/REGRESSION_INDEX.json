@@ -24,6 +24,10 @@
     ],
     "package_suites": [
       {
+        "package_path": "Packages/MacPilotDualLink",
+        "filter": "MacPilotDualLinkTests"
+      },
+      {
         "package_path": "Packages/MacPilotRemoteProtocol",
         "filter": "ProximityGATT|ReversePresence"
       },
@@ -51,6 +55,26 @@
     "QuickSearchIconLoaderTests.aFailedIconIsRetriedOnceThePanelReopens"
   ],
   "modules": [
+    {
+      "id": "dual-link",
+      "name": "双路网络的按需启停、下载与代理恢复",
+      "doc": "docs/engineering/regressions/dual-link.md",
+      "rules": [
+        {
+          "id": "dual-link-001-session-ownership",
+          "module": "dual-link",
+          "title": "两端默认关闭，显式连接，停用时注销监听和恢复本次接管的代理",
+          "status": "confirmed-potential",
+          "risk_level": "high",
+          "affected_paths": ["Sources/MacPilot/MacPilotApp.swift", "Sources/MacPilot/DualLink/**", "Packages/MacPilotDualLink/**", "iOS/MacPilotRemote/MacPilotRemote/Features/DualLink/**", "iOS/MacPilotRemote/MacPilotRemote/App/MacPilotRemoteApp.swift", "iOS/MacPilotRemote/MacPilotRemote/Features/Settings/RemoteSettingsView.swift"],
+          "invariants": ["默认关，禁用时不启动 USB、监听、代理和传输。仅恢复自己的代理，不能覆盖第三方改动。旧任务不能重启已停用的会话。"],
+          "test_filters": ["DualLinkIntegrationTests", "FeatureSelectionTests", "AppLifecycleTests", "ConfigurationSchemaContractTests"],
+          "extra_test_commands": ["swift test --package-path Packages/MacPilotDualLink --filter 'MacPilotDualLinkTests'"],
+          "manual_checks": ["PilotNest 运行 DualLinkControllerTests 和 RemoteTextDualLinkTests。独立环境实测 USB、断点续传、前后台切换、退出和代理冲突。"],
+          "evidence_commits": []
+        }
+      ]
+    },
     {
       "id": "image-viewer",
       "name": "看图资源、文档窗口及文件入口",

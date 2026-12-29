@@ -17,6 +17,7 @@ let package = Package(
         .library(name: "MacPilotOcclusionPatch", type: .dynamic, targets: ["MacPilotOcclusionPatch"])
     ],
     dependencies: [
+        .package(path: "Packages/MacPilotDualLink"),
         // Shared wire protocol between the macOS app and the iOS remote app.
         .package(path: "Packages/MacPilotRemoteProtocol")
     ],
@@ -44,6 +45,7 @@ let package = Package(
                 "MacPilotPowerIPC",
                 "MacPilotDockGroupsCore",
                 "MacPilotLocalPortsCore",
+                .product(name: "MacPilotDualLink", package: "MacPilotDualLink"),
                 // The Version Manager shares the update success-token format
                 // with MacPilotUpdater, so the record type comes from here.
                 "MacPilotUpdaterSupport",

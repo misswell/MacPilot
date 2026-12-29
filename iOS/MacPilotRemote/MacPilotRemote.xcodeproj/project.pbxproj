@@ -35,6 +35,7 @@
 		53EBF9F3C73568C0B0607EDA /* RemoteBLEAdvertisingPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDCA3C418F7432B3AF67C8E6 /* RemoteBLEAdvertisingPolicyTests.swift */; };
 		561351D0B1E1B4630DFB5532 /* RemoteBLEIdentityProbePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7093562EFA1A9CB73661828 /* RemoteBLEIdentityProbePolicy.swift */; };
 		58102F1CE9508E1A18B14846 /* RemoteSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE506F7AEC00BC4D65847C12 /* RemoteSettingsView.swift */; };
+		5B27D8CA1FCA5B4374F392EE /* MacPilotRemoteTransport in Frameworks */ = {isa = PBXBuildFile; productRef = EC71CA884A51DA6FA3C258DF /* MacPilotRemoteTransport */; };
 		5C29B9FB744D1FABA97A6123 /* RemoteTextProximityGATTTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19106FC5E6A5C2F45AA18822 /* RemoteTextProximityGATTTests.swift */; };
 		5F09E65FDAE093628B7C3BF1 /* ControlSectionOrderUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E81ADDA4A7D54CF015D28FD0 /* ControlSectionOrderUITests.swift */; };
 		6E9F62D64507C5CC4E50142A /* RemoteVideoDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73F668EDF35E69390AC04692 /* RemoteVideoDecoder.swift */; };
@@ -45,6 +46,7 @@
 		7581D773BE759163AFEFC70E /* RemoteBLEPSMReadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DDAE05B40754316829343D5 /* RemoteBLEPSMReadState.swift */; };
 		76DE2646AF35A8E17A3CC3EA /* RemoteControlPreferencesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00C1B29E6E95D05262D3D9A /* RemoteControlPreferencesTests.swift */; };
 		7AD15026D75C2BBA62B0B152 /* RemoteTrackpadModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42D31EAE82FAE4CB3CCAD7C9 /* RemoteTrackpadModel.swift */; };
+		7D0D3900BAD561B598D8E69A /* DualLinkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01F960FB9BF634B4EB6E15DE /* DualLinkView.swift */; };
 		7F9A392EE7B644AB9A987F7A /* RemoteBLEPeripheral.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7890B51F3A461DD34A2BF5C8 /* RemoteBLEPeripheral.swift */; };
 		8125CD11F2CFF2110E8C14F7 /* ProximityGATTOptInTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F979F418DA0F632E06A6FBB6 /* ProximityGATTOptInTests.swift */; };
 		8ABE53FBAA8C5E88D864E561 /* RemoteConnectionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E02298CA997F794F399CD46 /* RemoteConnectionManager.swift */; };
@@ -56,9 +58,10 @@
 		937118DF34847B59D7FE2C7E /* ReverseGATTHardwareUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33405BDC25EC2DDD76357707 /* ReverseGATTHardwareUITests.swift */; };
 		97D7FA550D676240482EF5B6 /* RemoteDiscoveryService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96FDC5169DB8CA6CDC1009EF /* RemoteDiscoveryService.swift */; };
 		9A1F5568F3ECD63FDD274EED /* TouchProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = D152E96DBE715090384BAA76 /* TouchProcessor.swift */; };
+		9B3A0781C59C7B0C00CCAD63 /* RemoteTextDualLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 648C83E9707A217C8F981935 /* RemoteTextDualLinkTests.swift */; };
 		9C4A299E2EC608FE844CBF24 /* RemoteKeyboardInputView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BADBB71C31CBC31DE93557E /* RemoteKeyboardInputView.swift */; };
 		A285F69495332DCECE7A1F60 /* RemoteConnectionHandshakeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3774E27F2A76D7C23AFC2393 /* RemoteConnectionHandshakeTests.swift */; };
-		ABAB1A3DD21B1D9F93831A4A /* MacPilotRemoteProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = 2DA6CC718265164CF50E009F /* MacPilotRemoteProtocol */; };
+		ABAB1A3DD21B1D9F93831A4A /* MacPilotDualLink in Frameworks */ = {isa = PBXBuildFile; productRef = B1A3764366E6BA5A00E69216 /* MacPilotDualLink */; };
 		ACD17E20BAC4DFD273E72B98 /* RemoteBLEAdvertisingPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4481D6C6B9BFF7DB959D85C /* RemoteBLEAdvertisingPolicy.swift */; };
 		AD1A6265CB77ADBDF69A32F8 /* RemoteAutomaticMacSelectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F5B0D09B033A0991D0A7F09 /* RemoteAutomaticMacSelectionTests.swift */; };
 		AE22ED3FC0D9F79938EAFDB0 /* TouchHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = F191E81E8CA9B2CCD4CF79A9 /* TouchHistory.swift */; };
@@ -68,7 +71,7 @@
 		B34AB35731C1146F2A3516C4 /* RemoteControlPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC707A41C6093408D63F5E10 /* RemoteControlPreferences.swift */; };
 		B3B67B1D6EDF55616B01BD17 /* HomeConnectionPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EFA953626ACC9E10A32A8C6 /* HomeConnectionPresentation.swift */; };
 		BA215FCD67694460D269A62D /* PressureCurve.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4083ECB0625AD91715E766A6 /* PressureCurve.swift */; };
-		BBA8EB473A8DFC5AFF6FC54E /* MacPilotRemoteTransport in Frameworks */ = {isa = PBXBuildFile; productRef = EC71CA884A51DA6FA3C258DF /* MacPilotRemoteTransport */; };
+		BBA8EB473A8DFC5AFF6FC54E /* MacPilotRemoteProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = 2DA6CC718265164CF50E009F /* MacPilotRemoteProtocol */; };
 		BDB29E071C180C4126781261 /* RemoteBLEPSMReadStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA644F65B730260C74BBEA94 /* RemoteBLEPSMReadStateTests.swift */; };
 		C0F29AE38E0B010578AAD67D /* RemoteModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A556F1AAEC7A9B11C37B641 /* RemoteModels.swift */; };
 		CC59413625ABC1AAEE0F80AA /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E21C2AB621EFBC8E6529C0E5 /* RootView.swift */; };
@@ -79,8 +82,10 @@
 		DD490523AAB98454CCDDA523 /* PressGestureRecognizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E36953057505FD14ED272AED /* PressGestureRecognizer.swift */; };
 		DD5925FB4DD0DF114B4EF739 /* RemoteTextSidecarStringsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE8A52135C3AB92A01DA4BAA /* RemoteTextSidecarStringsTests.swift */; };
 		E30CA50EFB637567B33E9A39 /* PressureScore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C11AAB2029319459E3E108E1 /* PressureScore.swift */; };
+		E7F0ED5634E8681A66192FCB /* DualLinkController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF217F586EF726A9B33A242A /* DualLinkController.swift */; };
 		EDB6E4806D78609E8A2942F7 /* PressureDebugInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AD3A5D4789D587B13BE376E /* PressureDebugInfo.swift */; };
 		EFC379A087AD05F1A8951B4D /* TrackpadOrientationCompass.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1BF7246E89AE5367E76D9EF /* TrackpadOrientationCompass.swift */; };
+		F00C22C38DB6546DEAA3EE76 /* DualLinkControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7152BCAA9DB1327E73D94286 /* DualLinkControllerTests.swift */; };
 		F15537871D1809E163DF01BC /* GestureEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D1267A79F7F5D73F8C52E77 /* GestureEngine.swift */; };
 		F6924314EE6A88C196606455 /* SidecarPanelPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F080E6D6418DFB7A61BB39C /* SidecarPanelPolicyTests.swift */; };
 		F6B84E79BE41DA884CB826BA /* SidecarPanelPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86A65F4B767DBDE239B16061 /* SidecarPanelPolicy.swift */; };
@@ -104,6 +109,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		01F960FB9BF634B4EB6E15DE /* DualLinkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DualLinkView.swift; sourceTree = "<group>"; };
 		0365A5FA06DEC796E7A3AFAD /* PressState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PressState.swift; sourceTree = "<group>"; };
 		07C1EB6A722858B0212F438D /* MacPilotRemote.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = MacPilotRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		09C3C7D3A57D31F56E250816 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
@@ -131,11 +137,13 @@
 		56CECE3731CF9AC98621E660 /* RemoteVideoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteVideoView.swift; sourceTree = "<group>"; };
 		5AE3A75BF934E7F7884ACA12 /* RemoteKeychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteKeychain.swift; sourceTree = "<group>"; };
 		5F080E6D6418DFB7A61BB39C /* SidecarPanelPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidecarPanelPolicyTests.swift; sourceTree = "<group>"; };
+		648C83E9707A217C8F981935 /* RemoteTextDualLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteTextDualLinkTests.swift; sourceTree = "<group>"; };
 		66DDA158E305F0563D52F0AE /* RemoteBLEIdentityProbePolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteBLEIdentityProbePolicyTests.swift; sourceTree = "<group>"; };
 		6C8954E6267138DC399ABFC9 /* ProximityGATTTestView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProximityGATTTestView.swift; sourceTree = "<group>"; };
 		6DD7E33EB369C3302C36BADA /* RemoteText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteText.swift; sourceTree = "<group>"; };
 		6E85CB3786D6F9876B2B4D79 /* SidecarDeviceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidecarDeviceSheet.swift; sourceTree = "<group>"; };
 		7152877F9A213F21809D5A07 /* RemoteDesktopView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteDesktopView.swift; sourceTree = "<group>"; };
+		7152BCAA9DB1327E73D94286 /* DualLinkControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DualLinkControllerTests.swift; sourceTree = "<group>"; };
 		73F668EDF35E69390AC04692 /* RemoteVideoDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteVideoDecoder.swift; sourceTree = "<group>"; };
 		781285C1ADB724EF9E3897A7 /* RemoteReconnectLifecycleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteReconnectLifecycleTests.swift; sourceTree = "<group>"; };
 		785EB92B352DD9B4153B1A56 /* InterfaceOrientationController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InterfaceOrientationController.swift; sourceTree = "<group>"; };
@@ -164,6 +172,7 @@
 		A7FC9114F58BCA05A07FE623 /* RemotePairingKeyStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemotePairingKeyStoreTests.swift; sourceTree = "<group>"; };
 		A9B8B6ED7EB42F06AB748760 /* RemoteAutomaticMacSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteAutomaticMacSelection.swift; sourceTree = "<group>"; };
 		AC707A41C6093408D63F5E10 /* RemoteControlPreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControlPreferences.swift; sourceTree = "<group>"; };
+		AF217F586EF726A9B33A242A /* DualLinkController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DualLinkController.swift; sourceTree = "<group>"; };
 		B8E51007DA7A300933D953C5 /* PressureIntentEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PressureIntentEngine.swift; sourceTree = "<group>"; };
 		BA644F65B730260C74BBEA94 /* RemoteBLEPSMReadStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteBLEPSMReadStateTests.swift; sourceTree = "<group>"; };
 		BDCA3C418F7432B3AF67C8E6 /* RemoteBLEAdvertisingPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteBLEAdvertisingPolicyTests.swift; sourceTree = "<group>"; };
@@ -175,6 +184,7 @@
 		D110E3CC36E64E72A3521A8C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		D152E96DBE715090384BAA76 /* TouchProcessor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TouchProcessor.swift; sourceTree = "<group>"; };
 		D7093562EFA1A9CB73661828 /* RemoteBLEIdentityProbePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteBLEIdentityProbePolicy.swift; sourceTree = "<group>"; };
+		DCFDDEA39635F59F5FACCF4C /* MacPilotDualLink */ = {isa = PBXFileReference; lastKnownFileType = folder; name = MacPilotDualLink; path = ../../Packages/MacPilotDualLink; sourceTree = SOURCE_ROOT; };
 		DE8A52135C3AB92A01DA4BAA /* RemoteTextSidecarStringsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteTextSidecarStringsTests.swift; sourceTree = "<group>"; };
 		E21C2AB621EFBC8E6529C0E5 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		E36953057505FD14ED272AED /* PressGestureRecognizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PressGestureRecognizer.swift; sourceTree = "<group>"; };
@@ -191,8 +201,9 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				ABAB1A3DD21B1D9F93831A4A /* MacPilotRemoteProtocol in Frameworks */,
-				BBA8EB473A8DFC5AFF6FC54E /* MacPilotRemoteTransport in Frameworks */,
+				ABAB1A3DD21B1D9F93831A4A /* MacPilotDualLink in Frameworks */,
+				BBA8EB473A8DFC5AFF6FC54E /* MacPilotRemoteProtocol in Frameworks */,
+				5B27D8CA1FCA5B4374F392EE /* MacPilotRemoteTransport in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -235,6 +246,15 @@
 				9D6E85319EFD0E1C1487AE54 /* RemotePairingKeyStore.swift */,
 			);
 			path = Security;
+			sourceTree = "<group>";
+		};
+		1578AB475876C6CEE7621433 /* DualLink */ = {
+			isa = PBXGroup;
+			children = (
+				AF217F586EF726A9B33A242A /* DualLinkController.swift */,
+				01F960FB9BF634B4EB6E15DE /* DualLinkView.swift */,
+			);
+			path = DualLink;
 			sourceTree = "<group>";
 		};
 		39EC12C68FFA2B00A907F119 /* ScreenshotTests */ = {
@@ -348,6 +368,7 @@
 			isa = PBXGroup;
 			children = (
 				EE27B0EF9AB44287DE27EDE2 /* Devices */,
+				1578AB475876C6CEE7621433 /* DualLink */,
 				AEFF42AEFEC4E75D3C8350CF /* Home */,
 				C1CBB1CAD3F2B168B73D58F5 /* Pairing */,
 				01CAC7E0F2DF99228A504D32 /* RemoteDesktop */,
@@ -390,6 +411,7 @@
 		CAC85CAEC020E53A0EBEB9BC /* Tests */ = {
 			isa = PBXGroup;
 			children = (
+				7152BCAA9DB1327E73D94286 /* DualLinkControllerTests.swift */,
 				960798850D68C73B570E6E93 /* HomeConnectionPresentationTests.swift */,
 				F979F418DA0F632E06A6FBB6 /* ProximityGATTOptInTests.swift */,
 				9F5B0D09B033A0991D0A7F09 /* RemoteAutomaticMacSelectionTests.swift */,
@@ -402,6 +424,7 @@
 				4FFFADB7FEE2749461D25A8E /* RemoteDiscoveryStateTests.swift */,
 				A7FC9114F58BCA05A07FE623 /* RemotePairingKeyStoreTests.swift */,
 				781285C1ADB724EF9E3897A7 /* RemoteReconnectLifecycleTests.swift */,
+				648C83E9707A217C8F981935 /* RemoteTextDualLinkTests.swift */,
 				19106FC5E6A5C2F45AA18822 /* RemoteTextProximityGATTTests.swift */,
 				DE8A52135C3AB92A01DA4BAA /* RemoteTextSidecarStringsTests.swift */,
 				21D83AE67089B04DF8E33CDD /* RemoteVideoZoomTests.swift */,
@@ -414,6 +437,7 @@
 		D1421A93E52D81179AD54037 /* Packages */ = {
 			isa = PBXGroup;
 			children = (
+				DCFDDEA39635F59F5FACCF4C /* MacPilotDualLink */,
 				A631B526163D86A62B57FE38 /* MacPilotRemoteProtocol */,
 			);
 			name = Packages;
@@ -496,6 +520,7 @@
 			);
 			name = MacPilotRemote;
 			packageProductDependencies = (
+				B1A3764366E6BA5A00E69216 /* MacPilotDualLink */,
 				2DA6CC718265164CF50E009F /* MacPilotRemoteProtocol */,
 				EC71CA884A51DA6FA3C258DF /* MacPilotRemoteTransport */,
 			);
@@ -555,6 +580,7 @@
 			mainGroup = E19ACBFE76D55E17DC335099;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
+				1DF2E5C6E2D45E89FAAAA2E6 /* XCLocalSwiftPackageReference "../../Packages/MacPilotDualLink" */,
 				836BE0B205034F5B848233EE /* XCLocalSwiftPackageReference "../../Packages/MacPilotRemoteProtocol" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -595,6 +621,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F00C22C38DB6546DEAA3EE76 /* DualLinkControllerTests.swift in Sources */,
 				935CDBD417646CCAEE4261B1 /* HomeConnectionPresentationTests.swift in Sources */,
 				8125CD11F2CFF2110E8C14F7 /* ProximityGATTOptInTests.swift in Sources */,
 				AD1A6265CB77ADBDF69A32F8 /* RemoteAutomaticMacSelectionTests.swift in Sources */,
@@ -607,6 +634,7 @@
 				30541BD2DCFACD758D63B28C /* RemoteDiscoveryStateTests.swift in Sources */,
 				711B5979FF5150C95268197F /* RemotePairingKeyStoreTests.swift in Sources */,
 				2CCED346F1F6F92AF0A9D473 /* RemoteReconnectLifecycleTests.swift in Sources */,
+				9B3A0781C59C7B0C00CCAD63 /* RemoteTextDualLinkTests.swift in Sources */,
 				5C29B9FB744D1FABA97A6123 /* RemoteTextProximityGATTTests.swift in Sources */,
 				DD5925FB4DD0DF114B4EF739 /* RemoteTextSidecarStringsTests.swift in Sources */,
 				33110033AB36379243431578 /* RemoteVideoZoomTests.swift in Sources */,
@@ -621,6 +649,8 @@
 			files = (
 				4565B7126473EB3C4AD8F9AA /* AccelerationCurve.swift in Sources */,
 				1970021C7F7E0FC5464C4433 /* DevicesView.swift in Sources */,
+				E7F0ED5634E8681A66192FCB /* DualLinkController.swift in Sources */,
+				7D0D3900BAD561B598D8E69A /* DualLinkView.swift in Sources */,
 				F15537871D1809E163DF01BC /* GestureEngine.swift in Sources */,
 				B3B67B1D6EDF55616B01BD17 /* HomeConnectionPresentation.swift in Sources */,
 				D9570EAFD947E6C943C5609E /* HomeView.swift in Sources */,
@@ -764,7 +794,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 52;
+				CURRENT_PROJECT_VERSION = 53;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = MacPilotRemote/Resources/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -785,7 +815,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 52;
+				CURRENT_PROJECT_VERSION = 53;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = MacPilotRemote/Resources/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -973,6 +1003,10 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
+		1DF2E5C6E2D45E89FAAAA2E6 /* XCLocalSwiftPackageReference "../../Packages/MacPilotDualLink" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../../Packages/MacPilotDualLink;
+		};
 		836BE0B205034F5B848233EE /* XCLocalSwiftPackageReference "../../Packages/MacPilotRemoteProtocol" */ = {
 			isa = XCLocalSwiftPackageReference;
 			relativePath = ../../Packages/MacPilotRemoteProtocol;
@@ -983,6 +1017,10 @@
 		2DA6CC718265164CF50E009F /* MacPilotRemoteProtocol */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = MacPilotRemoteProtocol;
+		};
+		B1A3764366E6BA5A00E69216 /* MacPilotDualLink */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MacPilotDualLink;
 		};
 		EC71CA884A51DA6FA3C258DF /* MacPilotRemoteTransport */ = {
 			isa = XCSwiftPackageProductDependency;
