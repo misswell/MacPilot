@@ -29,6 +29,11 @@ struct TooltipWindow: Equatable, Sendable {
             .allSatisfy { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) > 1 }
     }
 
+    func allowsRefresh(cursor: CGPoint, displays: [CGRect], frontPID: pid_t?, buttons: Int) -> Bool {
+        guard let frontPID, frontPID > 0, frontPID != pid, buttons == 0 else { return false }
+        return displays.contains { $0.contains(cursor) && cursor.y - $0.minY > 48 }
+    }
+
     func away(from cursor: CGPoint) -> Bool {
         !frame.insetBy(dx: -100, dy: -100).contains(cursor)
     }
@@ -36,35 +41,66 @@ struct TooltipWindow: Equatable, Sendable {
 
 struct TooltipTracker {
     private struct Observation {
-        let window: TooltipWindow
+        var window: TooltipWindow
         var since: TimeInterval
         var attempts = 0
         var lastAttempt: TimeInterval?
+        var refreshStart: TimeInterval
+        var anchors = 0
+        var resizes = 0
+        var relocations = 0
+        var refreshing = false
+
+        mutating func update(_ current: TooltipWindow, cursor: CGPoint, now: TimeInterval, foreground: Bool) {
+            // A live status item can repaint the same help tag at a new location
+            // every second. Require pointer alignment and changing text width.
+            if foreground || now - refreshStart > 14 || abs(window.frame.height - current.frame.height) > 3 {
+                refreshStart = now
+                anchors = 0
+                resizes = 0
+                relocations = 0
+            }
+            let rect = current.frame
+            if abs(rect.minX - cursor.x) <= 12 && (10...32).contains(rect.minY - cursor.y) {
+                anchors += 1
+            }
+            if rect.width != window.frame.width { resizes += 1 }
+            if hypot(rect.minX - window.frame.minX, rect.minY - window.frame.minY) >= 80 {
+                relocations += 1
+            }
+            // During continuous pointer motion a once-per-second update can lag
+            // behind the current pointer. Require several large moves in that case.
+            refreshing = now - refreshStart >= 8 && resizes >= 3
+                && (anchors >= 3 || (anchors >= 1 && relocations >= 3))
+            if current != window || !current.away(from: cursor) { since = now }
+            window = current
+        }
     }
 
     private var observations: [CGWindowID: Observation] = [:]
     private var lastSample: TimeInterval?
 
-    mutating func sample(_ windows: [TooltipWindow], cursor: CGPoint, now: TimeInterval) -> [TooltipWindow] {
+    mutating func sample(_ windows: [TooltipWindow], cursor: CGPoint, now: TimeInterval, frontPID: pid_t? = nil) -> [TooltipWindow] {
         if let lastSample, !(0...6).contains(now - lastSample) { observations.removeAll() }
         lastSample = now
         var next: [CGWindowID: Observation] = [:]
         var ready: [TooltipWindow] = []
         for window in windows {
-            var entry = observations[window.id] ?? Observation(window: window, since: now)
-            if entry.window != window { entry = Observation(window: window, since: now) }
-            if !window.away(from: cursor) {
-                entry.since = now
-                next[window.id] = entry
-                continue
-            }
+            var entry = observations[window.id].flatMap { $0.window.pid == window.pid ? $0 : nil }
+                ?? Observation(window: window, since: now, refreshStart: now)
+            entry.update(window, cursor: cursor, now: now, foreground: frontPID == window.pid)
             next[window.id] = entry
-            if entry.attempts < 2, now - entry.since >= 10, now - (entry.lastAttempt ?? -.infinity) >= 20 {
+            if entry.attempts < 2, entry.refreshing || now - entry.since >= 10,
+               now - (entry.lastAttempt ?? -.infinity) >= 20 {
                 ready.append(window)
             }
         }
         observations = next
         return ready
+    }
+
+    func isRefreshing(_ window: TooltipWindow) -> Bool {
+        observations[window.id]?.refreshing == true && observations[window.id]?.window == window
     }
 
     mutating func attempted(_ window: TooltipWindow) {
@@ -73,11 +109,32 @@ struct TooltipTracker {
     }
 }
 
+enum TooltipRefreshState: Equatable {
+    case ended, outside, visible(TooltipWindow)
+}
+
 enum TooltipProbe {
     struct Snapshot: Sendable {
         let candidates: [TooltipWindow]
         let visibleIDs: Set<CGWindowID>
         let displays: [CGRect]
+        let pointerOwner: pid_t?
+    }
+
+    // While tracking a verified repaint, query only that window number.
+    static func refreshState(_ original: TooltipWindow, displays: [CGRect]) async -> TooltipRefreshState {
+        guard !Task.isCancelled,
+              let row = (CGWindowListCopyWindowInfo(.optionIncludingWindow, original.id) as? [[String: Any]])?.first,
+              row[kCGWindowNumber as String] as? CGWindowID == original.id,
+              row[kCGWindowOwnerPID as String] as? pid_t == original.pid,
+              row[kCGWindowLayer as String] as? Int == TooltipWindow.level,
+              row[kCGWindowIsOnscreen as String] as? Bool == true,
+              let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+              let frame = CGRect(dictionaryRepresentation: bounds) else { return .ended }
+        guard displays.contains(where: { $0.intersects(frame) }) else { return .outside }
+        guard let live = TooltipWindow.parse(row, displays: displays),
+              abs(live.frame.height - original.frame.height) <= 3 else { return .ended }
+        return .visible(live)
     }
 
     static func snapshot() async -> Snapshot? {
@@ -100,7 +157,20 @@ enum TooltipProbe {
             visible.insert(id)
             if let window = TooltipWindow.parse(row, displays: displays) { candidates.append(window) }
         }
-        return Snapshot(candidates: candidates, visibleIDs: visible, displays: displays)
+        // Use the existing front-to-back geometry, never ask the application
+        // under the pointer for its accessibility tree or text.
+        var pointerOwner: pid_t?
+        if !candidates.isEmpty, let point = CGEvent(source: nil)?.location {
+            for row in rows {
+                guard let layer = row[kCGWindowLayer as String] as? Int,
+                      layer >= 0, layer < Int(CGWindowLevelForKey(.dockWindow)),
+                      let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                      CGRect(dictionaryRepresentation: bounds)?.contains(point) == true else { continue }
+                pointerOwner = row[kCGWindowOwnerPID as String] as? pid_t
+                break
+            }
+        }
+        return Snapshot(candidates: candidates, visibleIDs: visible, displays: displays, pointerOwner: pointerOwner)
     }
 
     private static func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
@@ -112,6 +182,9 @@ enum TooltipProbe {
     }
 
     private static func frame(_ element: AXUIElement) -> CGRect? {
+        var rect = CGRect.zero
+        if let value = attribute(element, "AXFrame"), CFGetTypeID(value) == AXValueGetTypeID(),
+           AXValueGetValue(value as! AXValue, .cgRect, &rect) { return rect }
         var point = CGPoint.zero
         var size = CGSize.zero
         guard let p = attribute(element, kAXPositionAttribute), let s = attribute(element, kAXSizeAttribute),
@@ -132,7 +205,15 @@ enum TooltipProbe {
 
     // Stuck tags are mouse-transparent: AX hit testing can return a menu
     // bar or the underlying document. Only act on the owner's exact help tag.
-    static func clear(_ window: TooltipWindow, displays: [CGRect]) async -> Bool {
+    private static func safeForRefresh(_ window: TooltipWindow, live: Snapshot) -> Bool {
+        guard !Task.isCancelled, let point = CGEvent(source: nil)?.location,
+              let owner = live.pointerOwner, owner != window.pid else { return false }
+        return window.allowsRefresh(cursor: point, displays: live.displays,
+                                    frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                                    buttons: NSEvent.pressedMouseButtons)
+    }
+
+    static func clear(_ window: TooltipWindow, displays: [CGRect], refreshing: Bool = false) async -> Bool {
         let root = AXUIElementCreateApplication(window.pid)
         guard let elements = attribute(root, kAXWindowsAttribute) as? [AXUIElement],
               var target = destination(for: window.frame, displays: displays),
@@ -149,7 +230,8 @@ enum TooltipProbe {
                   live.candidates.contains(window),
                   matches(role: attribute(element, kAXRoleAttribute) as? String,
                           frame: frame(element), window: window),
-                  window.safeToMove else { return false }
+                  refreshing ? safeForRefresh(window, live: live) : window.safeToMove,
+                  !Task.isCancelled else { return false }
             return AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .success
         }
         return false

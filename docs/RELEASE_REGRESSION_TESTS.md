@@ -6,7 +6,7 @@
 
 | 曾遇到的问题 | 发版前回归 |
 |---|---|
-| 菜单栏提示窗远离指针仍不消失 | `TooltipCleanupTests`。真机核对跨屏、正常悬停和拖动不受影响，关闭后停止检测；移出屏幕后再次悬停应重新显示正常提示。 |
+| 菜单栏提示窗远离指针仍不消失 | `TooltipCleanupTests`。真机核对跨屏、正常悬停和拖动不受影响，关闭后停止检测；移出屏幕后再次悬停应重新显示正常提示。对后台每秒重绘的提示窗，核对持续移出、切回应用和关闭功能后停止，不移动指针、不抢焦点。 |
 | 更新时合盖防睡眠服务响应慢，旧进程退出前更新器已超时 | `ClosedLidPowerHelperShutdownReleaseTests`、`ClosedLidSleepTests`、`UpdaterLaunchPlanTests`。模拟请求发送阻塞、迟到回复、592 秒慢退出、父进程不退及目标被重开或替换。实机从旧版应用内升级，确认退出后完成替换并只启动一个新版进程，扩展状态保留。 |
 | 更新替换成功但首次启动时签名验证中断，退出后未重启 | `FinderSyncRegistrationTests` 的 relaunch 用例、`UpdaterLaunchPlanTests`、`VersionSwitchRecoveryTests`。实机从旧版升级，核实安装路径只有一个新进程、扩展仍启用，启动失败时能回滚。 |
 | 剪贴板悬停不展开、换行后仍显示旧内容、面板底角有黑边 | `ClipboardPreviewTests`、`ClipboardPanelPlacementTests`。隔离桌面验证单字行的图标、空白、按钮悬停 0.7 秒展开，行内移动不重计时。高亮移到另一行后停满 0.7 秒，右栏原位显示新正文。移入右栏可复制截图文字，切换图片不串行显示，展开与收起时四角均无直角黑边。 |
