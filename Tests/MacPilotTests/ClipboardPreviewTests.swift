@@ -273,6 +273,33 @@ struct ClipboardPreviewTests {
         #expect(signals == [true])
     }
 
+    @Test func theDetailCannotClaimTheNextRowWhenItsVisibleRectSpansThePanel() {
+        let (controller, clock) = makeController()
+        let first = makeTextItem("A"), second = makeTextItem("B")
+        let detail = NSRect(x: 0, y: 0, width: 300, height: 460)
+        let panel = NSRect(x: -400, y: 0, width: 700, height: 460)
+        // 右栏本地坐标中，左栏中心的 x 为 -200。它在面板内，但在右栏外。
+        controller.pointerOverDetail = { _ in
+            ClipboardHoverRegion.contains(NSPoint(x: -200, y: 373), bounds: detail, visibleRect: panel)
+        }
+        controller.beginHover(first)
+        clock.fireNext()
+        controller.beginHover(second)
+        controller.endHover(first)
+        #expect(controller.item?.id == first.id)
+        clock.fireNext()
+        #expect(controller.item?.id == second.id)
+        #expect(ClipboardHoverRegion.contains(NSPoint(x: 120, y: 373), bounds: detail, visibleRect: panel))
+    }
+
+    @Test func aRowOnlyClaimsTheVisiblePartOfItsOwnBounds() {
+        let row = NSRect(x: 0, y: 0, width: 400, height: 30)
+        let viewport = NSRect(x: 0, y: -358, width: 400, height: 378)
+        #expect(!ClipboardHoverRegion.contains(NSPoint(x: 200, y: -17), bounds: row, visibleRect: viewport))
+        #expect(ClipboardHoverRegion.contains(NSPoint(x: 200, y: 15), bounds: row, visibleRect: viewport))
+        #expect(!ClipboardHoverRegion.contains(NSPoint(x: 200, y: 25), bounds: row, visibleRect: viewport))
+    }
+
     @Test func crossingSeveralRowsToReachTheCopyButtonKeepsTheOriginalImage() {
         let (controller, clock) = makeController()
         let image = makeImageItem()

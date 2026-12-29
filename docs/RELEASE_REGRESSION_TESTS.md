@@ -9,7 +9,7 @@
 | 菜单栏提示窗远离指针仍不消失 | `TooltipCleanupTests`。真机核对跨屏、正常悬停和拖动不受影响，关闭后停止检测；移出屏幕后再次悬停应重新显示正常提示。 |
 | 更新时合盖防睡眠服务响应慢，旧进程退出前更新器已超时 | `ClosedLidPowerHelperShutdownReleaseTests`、`ClosedLidSleepTests`、`UpdaterLaunchPlanTests`。模拟请求发送阻塞、迟到回复、592 秒慢退出、父进程不退及目标被重开或替换。实机从旧版应用内升级，确认退出后完成替换并只启动一个新版进程，扩展状态保留。 |
 | 更新替换成功但首次启动时签名验证中断，退出后未重启 | `FinderSyncRegistrationTests` 的 relaunch 用例、`UpdaterLaunchPlanTests`、`VersionSwitchRecoveryTests`。实机从旧版升级，核实安装路径只有一个新进程、扩展仍启用，启动失败时能回滚。 |
-| 剪贴板短文字右侧空白不展开、面板底角有黑边 | `ClipboardPreviewTests`、`ClipboardPanelPlacementTests`。隔离桌面验证单字行的图标、空白、按钮悬停 0.7 秒展开，行内移动不重计时，移入右栏可复制截图文字，切换图片不串行显示，展开与收起时四角均无直角黑边。 |
+| 剪贴板悬停不展开、换行后仍显示旧内容、面板底角有黑边 | `ClipboardPreviewTests`、`ClipboardPanelPlacementTests`。隔离桌面验证单字行的图标、空白、按钮悬停 0.7 秒展开，行内移动不重计时。高亮移到另一行后停满 0.7 秒，右栏原位显示新正文。移入右栏可复制截图文字，切换图片不串行显示，展开与收起时四角均无直角黑边。 |
 | 截图能粘贴但剪贴板历史没有图片 | `ScreenCaptureClipboardRegressionTests`。隔离桌面验证截图复制后立即呼出面板、连续复制两张、从历史重贴第一张及关闭剪贴板后截图。 |
 | 手动截图被定时清理、标注输出失败后找不回、选区复制了错误版本 | 按 [截图三阶段回归清单](engineering/acceptance/screenshot-workflow-2026-12-27.md) 检查保留期、同名写入、跨屏刷新、编辑重试、贴图遮挡与上传取消。系统权限、输入法、异倍率双屏和真实拖出需在隔离桌面复核。 |
 | 剪贴板去格式粘贴仍带文件或富文本 | `ClipboardCaptureTests`、`ClipboardLocalizationTests`、`ClipboardPreviewTests`。默认复制时，点行尾按钮只粘贴一次正文或图片 OCR 文字，点原行仍复制原格式。隔离桌面验证斜穿多行到右栏仍可复制原图文字。 |

@@ -305,12 +305,20 @@ struct ClipboardHoverRegion: NSViewRepresentable {
     let id: UUID
     let controller: ClipboardPreviewController
 
+    // 未裁切的背景视图可能拿到覆盖整块面板的 visibleRect，命中范围仍须限制在自身边界内。
+    static func contains(_ point: NSPoint, bounds: NSRect, visibleRect: NSRect) -> Bool {
+        bounds.contains(point) && visibleRect.contains(point)
+    }
+
     final class Probe: NSView {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         var containsPointer: Bool {
             guard let window, window.isVisible, !isHiddenOrHasHiddenAncestor else { return false }
-            return visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+            return ClipboardHoverRegion.contains(
+                convert(window.mouseLocationOutsideOfEventStream, from: nil),
+                bounds: bounds, visibleRect: visibleRect
+            )
         }
     }
 
