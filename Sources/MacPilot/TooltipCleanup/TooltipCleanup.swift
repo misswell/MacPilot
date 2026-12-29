@@ -44,35 +44,40 @@ final class TooltipCleanup: ObservableObject, ManagedFeature, FeatureResourceRep
     }
 
     private func follow(_ window: TooltipWindow, displays: [CGRect]) {
+        pending.remove(window.id)
+        if remaining != pending.count { remaining = pending.count }
         following = window
         var watch = TooltipRefreshWatch(now: ProcessInfo.processInfo.systemUptime)
         redraws.startAsync(interval: .milliseconds(6)) { [weak self] in
-            let state = await TooltipProbe.refreshState(window, displays: displays)
+            var state = await TooltipProbe.refreshState(window, displays: displays)
             guard !Task.isCancelled, let self else { return }
+            if case .visible(let current) = state {
+                guard AXIsProcessTrusted(), let point = CGEvent(source: nil)?.location,
+                      let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                      front != current.pid else {
+                    self.stopFollowing()
+                    return
+                }
+                if !current.allowsRefresh(cursor: point, displays: displays, frontPID: front,
+                                          buttons: NSEvent.pressedMouseButtons) {
+                    state = .protected
+                }
+            }
             let now = ProcessInfo.processInfo.systemUptime
             switch watch.check(state, now: now) {
             case .wait:
                 // Most recurring tags repaint once per second. Spend fewer
                 // wakeups between updates than near the next expected paint.
-                if watch.canSlowDown(at: now) { try? await Task.sleep(for: .milliseconds(60)) }
+                if state == .protected || watch.canSlowDown(at: now) {
+                    try? await Task.sleep(for: .milliseconds(60))
+                }
                 return
             case .finish:
                 self.stopFollowing()
                 self.pending.insert(window.id)
             case .retry(let current):
-                guard NSEvent.pressedMouseButtons == 0 else {
-                    try? await Task.sleep(for: .milliseconds(100))
-                    return
-                }
-                guard AXIsProcessTrusted(), let point = CGEvent(source: nil)?.location,
-                      current.allowsRefresh(cursor: point, displays: displays,
-                                            frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
-                                            buttons: NSEvent.pressedMouseButtons) else {
-                    self.stopFollowing()
-                    return
-                }
                 watch.attempt(now: now)
-                _ = await TooltipProbe.clear(current, displays: displays, refreshing: true)
+                _ = await TooltipProbe.clear(current, displays: displays, mode: .tracking)
             }
         }
     }
@@ -103,7 +108,8 @@ final class TooltipCleanup: ObservableObject, ManagedFeature, FeatureResourceRep
                                            frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
                                            buttons: NSEvent.pressedMouseButtons) else { continue }
             } else if !window.safeToMove { continue }
-            let accepted = await TooltipProbe.clear(window, displays: snapshot.displays, refreshing: refreshing)
+            let accepted = await TooltipProbe.clear(window, displays: snapshot.displays,
+                                                    mode: refreshing ? .refreshing : .stationary)
             guard !Task.isCancelled else { return }
             tracker.attempted(window)
             guard accepted else { continue }
@@ -147,6 +153,8 @@ struct TooltipRefreshWatch {
         switch state {
         case .ended:
             return .finish
+        case .protected:
+            return now - lastWrite >= 6 ? .finish : .wait
         case .outside:
             unconfirmed = 0
             return now - lastWrite >= 3 ? .finish : .wait

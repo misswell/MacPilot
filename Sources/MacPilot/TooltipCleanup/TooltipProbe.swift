@@ -34,6 +34,14 @@ struct TooltipWindow: Equatable, Sendable {
         return displays.contains { $0.contains(cursor) && cursor.y - $0.minY > 48 }
     }
 
+    // A blank part of the desktop has no normal window underneath. Only an
+    // already verified recurring tag may cross that gap without a new lock.
+    func allowsRefresh(cursor: CGPoint, displays: [CGRect], frontPID: pid_t?, buttons: Int,
+                       pointerOwner: pid_t?, tracking: Bool) -> Bool {
+        guard pointerOwner != pid, tracking || pointerOwner != nil else { return false }
+        return allowsRefresh(cursor: cursor, displays: displays, frontPID: frontPID, buttons: buttons)
+    }
+
     func away(from cursor: CGPoint) -> Bool {
         !frame.insetBy(dx: -100, dy: -100).contains(cursor)
     }
@@ -110,7 +118,7 @@ struct TooltipTracker {
 }
 
 enum TooltipRefreshState: Equatable {
-    case ended, outside, visible(TooltipWindow)
+    case ended, outside, protected, visible(TooltipWindow)
 }
 
 enum TooltipProbe {
@@ -132,8 +140,8 @@ enum TooltipProbe {
               let bounds = row[kCGWindowBounds as String] as? NSDictionary,
               let frame = CGRect(dictionaryRepresentation: bounds) else { return .ended }
         guard displays.contains(where: { $0.intersects(frame) }) else { return .outside }
-        guard let live = TooltipWindow.parse(row, displays: displays),
-              abs(live.frame.height - original.frame.height) <= 3 else { return .ended }
+        guard abs(frame.height - original.frame.height) <= 3 else { return .ended }
+        guard let live = TooltipWindow.parse(row, displays: displays) else { return .protected }
         return .visible(live)
     }
 
@@ -205,15 +213,17 @@ enum TooltipProbe {
 
     // Stuck tags are mouse-transparent: AX hit testing can return a menu
     // bar or the underlying document. Only act on the owner's exact help tag.
-    private static func safeForRefresh(_ window: TooltipWindow, live: Snapshot) -> Bool {
-        guard !Task.isCancelled, let point = CGEvent(source: nil)?.location,
-              let owner = live.pointerOwner, owner != window.pid else { return false }
+    private static func safeForRefresh(_ window: TooltipWindow, live: Snapshot, tracking: Bool) -> Bool {
+        guard !Task.isCancelled, let point = CGEvent(source: nil)?.location else { return false }
         return window.allowsRefresh(cursor: point, displays: live.displays,
                                     frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
-                                    buttons: NSEvent.pressedMouseButtons)
+                                    buttons: NSEvent.pressedMouseButtons,
+                                    pointerOwner: live.pointerOwner, tracking: tracking)
     }
 
-    static func clear(_ window: TooltipWindow, displays: [CGRect], refreshing: Bool = false) async -> Bool {
+    enum Mode { case stationary, refreshing, tracking }
+
+    static func clear(_ window: TooltipWindow, displays: [CGRect], mode: Mode) async -> Bool {
         let root = AXUIElementCreateApplication(window.pid)
         guard let elements = attribute(root, kAXWindowsAttribute) as? [AXUIElement],
               var target = destination(for: window.frame, displays: displays),
@@ -230,7 +240,8 @@ enum TooltipProbe {
                   live.candidates.contains(window),
                   matches(role: attribute(element, kAXRoleAttribute) as? String,
                           frame: frame(element), window: window),
-                  refreshing ? safeForRefresh(window, live: live) : window.safeToMove,
+                  mode == .stationary ? window.safeToMove :
+                    safeForRefresh(window, live: live, tracking: mode == .tracking),
                   !Task.isCancelled else { return false }
             return AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value) == .success
         }

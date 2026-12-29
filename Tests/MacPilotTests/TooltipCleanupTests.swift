@@ -84,6 +84,29 @@ struct TooltipCleanupTests {
         }
     }
 
+    @Test func confirmedRepaintCanCrossEmptyDesktopWithoutTouchingAnOwnersOwnHover() {
+        let displays = [CGRect(x: 0, y: 0, width: 1920, height: 1080)]
+        let point = CGPoint(x: 28, y: 217)
+        #expect(first.allowsRefresh(cursor: point, displays: displays, frontPID: 9, buttons: 0,
+                                    pointerOwner: nil, tracking: true))
+        #expect(!first.allowsRefresh(cursor: point, displays: displays, frontPID: 9, buttons: 0,
+                                     pointerOwner: nil, tracking: false))
+        #expect(!first.allowsRefresh(cursor: point, displays: displays, frontPID: 9, buttons: 0,
+                                     pointerOwner: first.pid, tracking: true))
+        #expect(!first.allowsRefresh(cursor: point, displays: displays, frontPID: first.pid, buttons: 0,
+                                     pointerOwner: nil, tracking: true))
+    }
+
+    @Test func menuEdgePausesAnExistingWatchWithoutClearingOrStartingOver() {
+        var watch = TooltipRefreshWatch(now: 0)
+        #expect(watch.check(.outside, now: 0.5) == .wait)
+        for t in [1.0, 2, 3, 4] { #expect(watch.check(.protected, now: t) == .wait) }
+        #expect(watch.check(.visible(first), now: 4.5) == .retry(first))
+        watch.attempt(now: 4.5)
+        for t in [5.0, 6, 7, 8, 9] { #expect(watch.check(.protected, now: t) == .wait) }
+        #expect(watch.check(.protected, now: 10.6) == .finish)
+    }
+
     @Test func recurringTagRetiresOnlyAfterQuietAndCannotSpinOnIgnoredWrites() {
         var watch = TooltipRefreshWatch(now: 0)
         for i in 1...12 {
