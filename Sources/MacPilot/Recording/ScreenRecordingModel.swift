@@ -1284,6 +1284,10 @@ final class ScreenRecordingModel: ObservableObject {
         cancel()
     }
 
+    var showsQuitChoice: Bool {
+        (state == .recording || state == .paused || isDeviceRecording) && state != .stopping
+    }
+
     private func quitChoice() -> QuitChoice {
         let alert = NSAlert()
         alert.messageText = text("recQuitTitle")
@@ -1307,7 +1311,7 @@ final class ScreenRecordingModel: ObservableObject {
         isFinishingForQuit = true
         quitDrained = false
         let waitingForDelivery = state == .recording || state == .paused || state == .stopping || isDeviceRecording
-        if (state == .recording || state == .paused || isDeviceRecording) && state != .stopping {
+        if showsQuitChoice {
             switch choice ?? quitChoice() {
             case .keepRecording:
                 isFinishingForQuit = false

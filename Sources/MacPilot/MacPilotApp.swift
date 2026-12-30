@@ -173,6 +173,9 @@ final class MacPilotAppServices: ObservableObject {
             windowSwitcher: WindowSwitcherModel(hotKeys: WindowSwitcherHotKeys())
         )
         contentBox.model = model
+        delegate?.confirmQuit = { [weak model] in
+            AppTermination.confirmQuit(language: model?.language ?? .system)
+        }
         // The model's deep-link observer exists now; hand it the URLs that
         // arrived during launch before anything else can miss them.
         if let delegate {
@@ -319,6 +322,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 登录启动期间为 true，用于隐藏主窗口，避免开机时窗口闪现。
     private var hideWindowDuringLaunch = false
 
+    var confirmQuit: () -> Bool = { AppTermination.confirmQuit(language: .system) }
+    private var isConfirmingQuit = false
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         // The settings Window is not the lifetime of this resident app.
         // A native NSStatusItem does not count as a SwiftUI MenuBarExtra scene;
@@ -328,7 +334,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let context = AppTermination.context(event: sender.currentEvent, appleEvent: NSAppleEventManager.shared().currentAppleEvent)
+        let appleEvent = NSAppleEventManager.shared().currentAppleEvent
+        let context = AppTermination.context(event: sender.currentEvent, appleEvent: appleEvent)
+        guard !isConfirmingQuit else {
+            AppTermination.log("delegate \(context) decision=cancel reason=confirmationOpen")
+            return .terminateCancel
+        }
         guard !DisplayControlTermination.isWaiting else {
             AppTermination.log("delegate \(context) decision=defer reason=alreadyWaiting")
             return .terminateLater
@@ -338,6 +349,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let recorder, recorder.isFinishingForQuit && !recorder.quitDrained {
             AppTermination.log("delegate \(context) decision=cancel reason=recordingBusy")
             return .terminateCancel
+        }
+        // A recording already asks whether to save, discard or stay open.
+        if recorder?.showsQuitChoice != true, AppTermination.shouldConfirm(appleEvent: appleEvent) {
+            isConfirmingQuit = true
+            let confirmed = confirmQuit()
+            isConfirmingQuit = false
+            AppTermination.log("confirmation \(context) decision=\(confirmed ? "confirm" : "cancel")")
+            guard confirmed else { return .terminateCancel }
         }
         let needsSave = recorder?.hasPendingWork == true && recorder?.quitDrained != true
         let needsRestore = control?.hasControl == true || control?.isBusy == true
@@ -877,6 +896,8 @@ enum AppText {
         "appPresence": "窗口与图标", "appPresenceHint": "选择 MacPilot 在系统中的入口。安装后 Dock 图标与菜单栏图标都显示，可在这里手动隐藏其中一个。",
         "showDockIcon": "显示 Dock 图标", "showMenuBarIcon": "显示菜单栏图标",
         "appPresenceOneRequiredHint": "Dock 图标与菜单栏图标至少保留一个，否则将无法再打开 MacPilot。关闭主窗口后 Dock 图标会一并隐藏；只保留 Dock 图标时它会一直显示。登录启动时只显示菜单栏图标，等你打开主窗口后 Dock 图标才会出现。",
+        "quitConfirmTitle": "确定要退出 MacPilot 吗？",
+        "quitConfirmMessage": "退出后，自动化规则、快捷键和远程控制等后台功能将停止运行。",
         "quitApp": "退出 MacPilot", "enabledStatus": "MacPilot：已启用",
         "disabledStatus": "MacPilot：已停用", "disableApp": "停用 MacPilot", "enableApp": "启用 MacPilot",
         "loginError": "无法更新登录启动项：%@", "loginItemNeedsApproval": "macOS 正在等待你允许 MacPilot 登录时启动，请在“系统设置 → 通用 → 登录项与扩展”里打开它。", "aboutAutomation": "自动化", "manageRules": "管理应用规则和界面偏好。", "githubProject": "GitHub 项目", "githubProjectDescription": "在 GitHub 查看 MacPilot 的源代码、版本发布和问题反馈。", "githubProjectLink": "github.com/%@",
@@ -2646,6 +2667,8 @@ enum AppText {
             "import": "Import",
             "minute": "minute", "minutes": "minutes", "language": "Language", "languageDescription": "Choose MacPilot’s display language. Changes apply immediately.",
             "systemLanguage": "System Language", "english": "English", "simplifiedChinese": "Simplified Chinese", "checkNow": "Check now",
+            "quitConfirmTitle": "Quit MacPilot?",
+            "quitConfirmMessage": "Quitting stops background features such as automation rules, keyboard shortcuts, and remote control.",
             "startAtLogin": "Start at Login", "startAtLoginHint": "Launch MacPilot automatically in the background when you log in.", "quitApp": "Quit MacPilot", "enabledStatus": "MacPilot: Enabled",
             "appPresence": "Windows & Icons", "appPresenceHint": "Choose how MacPilot appears in the system. The Dock icon and the menu-bar icon are both shown after installation; hide either one here.",
             "showDockIcon": "Show Dock icon", "showMenuBarIcon": "Show menu-bar icon",

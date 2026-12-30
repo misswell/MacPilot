@@ -63,6 +63,7 @@ extension RecordingWorkflowTests {
             clock += 4
             if phase == .paused { model.pause(); clock += 20 }
             if phase == .stopping { model.stop(); clock += 20 }
+            #expect(model.showsQuitChoice == (phase != .stopping))
             let result = await model.finishForTermination(choice: .save)
             #expect(result)
             #expect(session.stopCount == 1)

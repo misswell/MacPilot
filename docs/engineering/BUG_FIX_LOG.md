@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-30 手动退出确认（待实机复核）
+
+- 菜单或快捷键一次操作即可结束常驻进程 → 手动退出先确认并记录选择，录制中复用保存提示，关窗、更新、系统关机和显示恢复保持原流程 → AppLifecycleTests、RecordingWorkflowTests。
+
 ## 2026-12-30 退出来源诊断（意外退出触发条件待实机复核）
 
 - 仅有模块收尾日志，无法区分关窗、菜单选择与退出请求 → 记录菜单快照命令、动作、退出来源、延迟与否决结果，退出前限时排空日志，不改变原决策 → MenuBarMenuSessionTests、AppLifecycleTests、DiagnosticLogTests。

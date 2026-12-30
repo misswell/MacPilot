@@ -24,6 +24,30 @@ enum AppTermination {
         DiagnosticLog.write("AppTermination", "pid=\(getpid()) \(message)")
     }
 
+    static func shouldConfirm(appleEvent: NSAppleEventDescriptor?) -> Bool {
+        if let source { return source == .statusMenu }
+        // Dock Quit may arrive without a reason. Logout, restart and shutdown
+        // carry a system reason and must not wait for a second dialog.
+        if let appleEvent, appleEvent.eventClass == kCoreEventClass, appleEvent.eventID == kAEQuitApplication {
+            return appleEvent.paramDescriptor(forKeyword: AEKeyword(kAEQuitReason)) == nil
+        }
+        return true
+    }
+
+    static func confirmQuit(language: AppLanguage) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = AppText.value("quitConfirmTitle", language: language)
+        alert.informativeText = AppText.value("quitConfirmMessage", language: language)
+        let cancel = alert.addButton(withTitle: AppText.value("cancel", language: language))
+        cancel.keyEquivalent = "\u{1b}"
+        let quit = alert.addButton(withTitle: AppText.value("quitApp", language: language))
+        quit.keyEquivalent = ""
+        quit.hasDestructiveAction = true
+        alert.window.initialFirstResponder = cancel
+        NSApp.activate()
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     static func context(event: NSEvent?, appleEvent: NSAppleEventDescriptor?) -> String {
         if let source { return "source=\(source.rawValue)" }
         if let appleEvent, appleEvent.eventClass == kCoreEventClass, appleEvent.eventID == kAEQuitApplication {

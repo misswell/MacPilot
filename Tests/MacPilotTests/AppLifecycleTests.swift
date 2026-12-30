@@ -29,8 +29,57 @@ struct AppLifecycleTests {
     @Test func explicitQuitStillPassesTheExistingTerminationDelegate() throws {
         // Do not ever enter real display recovery from an automated test.
         try #require(DisplayControlTermination.owner == nil)
-        let reply = AppDelegate().applicationShouldTerminate(NSApplication.shared)
+        let delegate = AppDelegate()
+        delegate.confirmQuit = { true }
+        let reply = delegate.applicationShouldTerminate(NSApplication.shared)
         #expect(reply == .terminateNow)
+    }
+
+    @Test func statusMenuQuitCanBeCancelledOrConfirmed() throws {
+        try #require(DisplayControlTermination.owner == nil)
+        let delegate = AppDelegate()
+        var confirmations = 0
+        delegate.confirmQuit = { [unowned delegate] in
+            confirmations += 1
+            if confirmations == 1 {
+                // A second quit during the modal loop cannot open another alert.
+                #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateCancel)
+                return false
+            }
+            return true
+        }
+        AppTermination.request(.statusMenu) {
+            #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateCancel)
+        }
+        #expect(confirmations == 1)
+        AppTermination.request(.statusMenu) {
+            #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateNow)
+        }
+        #expect(confirmations == 2)
+    }
+
+    @Test func noninteractiveTerminationSourcesSkipConfirmation() throws {
+        try #require(DisplayControlTermination.owner == nil)
+        let delegate = AppDelegate()
+        delegate.confirmQuit = { Issue.record("Unexpected quit confirmation"); return false }
+        for source in [
+            AppTermination.Source.softwareUpdate, .versionSwitch, .configurationRestore,
+            .accessibilityReset, .screenCaptureReset, .localNetworkRelaunch
+        ] {
+            AppTermination.request(source) {
+                #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateNow)
+            }
+        }
+    }
+
+    @Test func quitConfirmationCopyExistsInBothLanguages() {
+        for key in ["quitConfirmTitle", "quitConfirmMessage"] {
+            let chinese = AppText.value(key, language: .simplifiedChinese)
+            let english = AppText.value(key, language: .english)
+            #expect(!chinese.isEmpty && chinese != key)
+            #expect(!english.isEmpty && english != key)
+            #expect(chinese != english)
+        }
     }
 
     @Test func terminationSourceIsScopedToTheRequestEvenIfAppKitIgnoresIt() {
@@ -45,11 +94,17 @@ struct AppLifecycleTests {
         let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass),
                                            eventID: AEEventID(kAEQuitApplication),
                                            targetDescriptor: nil, returnID: -1, transactionID: 0)
+        #expect(AppTermination.shouldConfirm(appleEvent: nil))
+        #expect(AppTermination.shouldConfirm(appleEvent: event))
         event.setParam(NSAppleEventDescriptor(enumCode: OSType(kAERestart)), forKeyword: AEKeyword(kAEQuitReason))
         event.setParam(NSAppleEventDescriptor(string: "private"), forKeyword: AEKeyword(keyDirectObject))
         let context = AppTermination.context(event: nil, appleEvent: event)
         #expect(context.contains("source=appleEvent reason=restart"))
         #expect(!context.contains("private"))
+        for reason in [kAEShutDown, kAERestart, kAEReallyLogOut, kAEQuitAll] {
+            event.setParam(NSAppleEventDescriptor(enumCode: OSType(reason)), forKeyword: AEKeyword(kAEQuitReason))
+            #expect(!AppTermination.shouldConfirm(appleEvent: event))
+        }
     }
 
     @Test func deepLinksDeliveredBeforeServicesAreBufferedAndDrainedOnce() {
