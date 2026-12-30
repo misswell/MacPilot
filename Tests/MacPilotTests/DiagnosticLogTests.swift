@@ -41,6 +41,17 @@ struct DiagnosticLogTests {
         #expect(!probe.didRun)
     }
 
+    @Test func exitWaitsForEarlierWritesButCanTimeOut() {
+        let queue = DispatchQueue(label: "com.misswell.macpilot.tests.exit")
+        let probe = DiagnosticLogWriteProbe()
+        queue.suspend()
+        DiagnosticLogWriteScheduling.enqueue(on: queue) { probe.mark() }
+        #expect(!DiagnosticLog.flushBeforeExit(on: queue, timeout: .milliseconds(5)))
+        queue.resume()
+        #expect(DiagnosticLog.flushBeforeExit(on: queue, timeout: .seconds(2)))
+        #expect(probe.didRun)
+    }
+
     @Test func logRetentionKeepsOnlyTheLastDay() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let formatter = DateFormatter()

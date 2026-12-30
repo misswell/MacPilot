@@ -136,7 +136,7 @@ final class VersionManager: ObservableObject {
             // 重启由 AppSelfRelauncher 的守望进程执行；这里正常退出应用。
             // 成功路径不解除冻结：写入保持关闭直到进程退出，重启后的新
             // 实例在启动时回放恢复点。
-            NSApp.terminate(nil)
+            AppTermination.request(.configurationRestore)
             // 若终止被拦截，兜底解冻，让用户继续使用当前配置。
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
                 guard let self, self.isRestoringConfiguration else { return }

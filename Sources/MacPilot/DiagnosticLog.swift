@@ -82,6 +82,15 @@ enum DiagnosticLog {
         }
     }
 
+    /// Only at process exit. Bound the wait if the filesystem stops responding.
+    @discardableResult
+    static func flushBeforeExit(on queue: DispatchQueue = writeQueue,
+                                timeout: DispatchTimeInterval = .milliseconds(300)) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        queue.async { done.signal() }
+        return done.wait(timeout: .now() + timeout) == .success
+    }
+
     private static func append(category: String, message: String) {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

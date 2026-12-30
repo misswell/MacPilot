@@ -9,6 +9,8 @@ final class MenuBarMenuSession {
     private let source: NSMenu?
     private var actions: [ActionRelay] = []
 
+    private(set) static var dispatchedCommand: String?
+
     // Only one-shot sources created here may be detached. A caller-owned
     // NSMenu (including the legacy live menu) must remain untouched.
     private struct SnapshotContent: View {
@@ -95,6 +97,19 @@ final class MenuBarMenuSession {
         return item
     }
 
+    private static func command(for title: String) -> String {
+        switch title {
+        case AppText.value("settings", language: .simplifiedChinese),
+             AppText.value("settings", language: .english):
+            return "settings"
+        case AppText.value("quitApp", language: .simplifiedChinese),
+             AppText.value("quitApp", language: .english):
+            return "quitApp"
+        default:
+            return "other"
+        }
+    }
+
     @MainActor
     private final class ActionRelay: NSObject {
         private let item: NSMenuItem
@@ -108,6 +123,10 @@ final class MenuBarMenuSession {
         }
 
         @objc func invoke(_ sender: NSMenuItem) {
+            let previous = MenuBarMenuSession.dispatchedCommand
+            MenuBarMenuSession.dispatchedCommand = MenuBarMenuSession.command(for: sender.title)
+            defer { MenuBarMenuSession.dispatchedCommand = previous }
+
             // AppKit targets are weak. Retain both the original target and
             // sender even if a source refresh discards that row while tracking.
             NSApplication.shared.sendAction(action, to: target, from: item)

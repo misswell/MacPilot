@@ -328,16 +328,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !DisplayControlTermination.isWaiting else { return .terminateLater }
+        let context = AppTermination.context(event: sender.currentEvent, appleEvent: NSAppleEventManager.shared().currentAppleEvent)
+        guard !DisplayControlTermination.isWaiting else {
+            AppTermination.log("delegate \(context) decision=defer reason=alreadyWaiting")
+            return .terminateLater
+        }
         let control = DisplayControlTermination.owner
         let recorder = ScreenRecordingModel.terminationOwner
-        if let recorder, recorder.isFinishingForQuit && !recorder.quitDrained { return .terminateCancel }
+        if let recorder, recorder.isFinishingForQuit && !recorder.quitDrained {
+            AppTermination.log("delegate \(context) decision=cancel reason=recordingBusy")
+            return .terminateCancel
+        }
         let needsSave = recorder?.hasPendingWork == true && recorder?.quitDrained != true
-        guard needsSave || control?.hasControl == true || control?.isBusy == true else { return .terminateNow }
+        let needsRestore = control?.hasControl == true || control?.isBusy == true
+        guard needsSave || needsRestore else {
+            AppTermination.log("delegate \(context) decision=allow")
+            return .terminateNow
+        }
+        AppTermination.log("delegate \(context) decision=defer recording=\(needsSave) display=\(needsRestore)")
         DisplayControlTermination.isWaiting = true
         Task { @MainActor in
             if let recorder, !recorder.isFinishingForQuit, !(await recorder.finishForTermination()) {
                 DisplayControlTermination.isWaiting = false
+                AppTermination.log("reply \(context) decision=cancel reason=recording")
                 sender.reply(toApplicationShouldTerminate: false)
                 recorder.showDeliveryFailureIfNeeded()
                 return
@@ -345,6 +358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let restored = await control?.restoreBeforeTermination() ?? true
             if !restored { recorder?.resumeAfterFailedQuit() }
             DisplayControlTermination.isWaiting = false
+            AppTermination.log("reply \(context) decision=\(restored ? "allow" : "cancel") displayRestored=\(restored)")
             sender.reply(toApplicationShouldTerminate: restored)
             if !restored, let control {
                 let alert = NSAlert()
@@ -354,6 +368,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        AppTermination.log("willTerminate")
+        DiagnosticLog.flushBeforeExit()
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -3675,6 +3694,7 @@ final class MacPilotModel: ObservableObject {
                 // Deferred one main-actor turn so the window is never blanked
                 // while it is still animating closed. The token makes that turn
                 // safe to lose: a reopen in the meantime owns the content now.
+                DiagnosticLog.write("MainWindow", "willClose")
                 let closing = self.mainContent.beginClose()
                 self.mainWindowVisibilityChanged(false)
                 Task { @MainActor [weak self] in
@@ -4037,14 +4057,14 @@ final class MacPilotModel: ObservableObject {
         }
     }
 
-    func terminateAfterSheetsClose() {
+    func terminateAfterSheetsClose(_ source: AppTermination.Source = .accessibilityReset) {
         guard NSApp.windows.allSatisfy({ $0.attachedSheet == nil }) else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-                self?.terminateAfterSheetsClose()
+                self?.terminateAfterSheetsClose(source)
             }
             return
         }
-        NSApp.terminate(nil)
+        AppTermination.request(source)
     }
 
     private func clearLegacyAccessibilityRecoveryRequest() {
@@ -7525,8 +7545,15 @@ struct MenuBarView: View {
             model.requestSection(.settings)
             showMainWindow()
         }
-        Button(model.t("settings")) { model.requestSection(.settings); showMainWindow() }
-        Button(model.t("quitApp")) { NSApp.terminate(nil) }
+        Button(model.t("settings")) {
+            AppTermination.menuAction("settings")
+            model.requestSection(.settings)
+            showMainWindow()
+        }
+        Button(model.t("quitApp")) {
+            AppTermination.menuAction("quitApp")
+            AppTermination.request(.statusMenu)
+        }
     }
 
     /// NSMenu remains in its tracking loop while a menu item action runs. Let

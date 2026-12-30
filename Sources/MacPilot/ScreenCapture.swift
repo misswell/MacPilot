@@ -3749,7 +3749,7 @@ struct ScreenCaptureView: View {
                         Task {
                             resetFailureMessage = await appModel.resetScreenCapturePermission(presentFailureAlert: false)
                             guard resetFailureMessage == nil else { return }
-                            appModel.terminateAfterSheetsClose()
+                            appModel.terminateAfterSheetsClose(.screenCaptureReset)
                         }
                     }
                     .disabled(appModel.isResettingScreenCapture)

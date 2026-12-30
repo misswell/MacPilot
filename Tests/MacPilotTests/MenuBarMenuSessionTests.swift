@@ -191,6 +191,28 @@ struct MenuBarMenuSessionTests {
         #expect(state.didInvokeAction)
     }
 
+    @Test func snapshotRecordsOnlyKnownCommandsDuringDispatch() throws {
+        guard #available(macOS 14.4, *) else { return }
+        let titles = ["settings", "quitApp"].flatMap { key in
+            [AppText.value(key, language: .simplifiedChinese), AppText.value(key, language: .english)]
+        } + ["Private document name"]
+        var observations: [String?] = []
+        let session = MenuBarMenuSession(source: MenuBarMenuSession.hostingSource(
+            ForEach(titles, id: \.self) { title in
+                Button(title) { observations.append(MenuBarMenuSession.dispatchedCommand) }
+            }
+        ))
+        try withExtendedLifetime(session) {
+            for title in titles {
+                let row = try #require(findItem(titled: title, in: session.menu))
+                let action = try #require(row.action)
+                #expect(NSApplication.shared.sendAction(action, to: row.target, from: row))
+                #expect(MenuBarMenuSession.dispatchedCommand == nil)
+            }
+        }
+        #expect(observations == ["settings", "settings", "quitApp", "quitApp", "other"])
+    }
+
     private func makeMenu(
         screenTitle: String,
         memoryTitle: String,

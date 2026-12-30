@@ -32,6 +32,26 @@ struct AppLifecycleTests {
         let reply = AppDelegate().applicationShouldTerminate(NSApplication.shared)
         #expect(reply == .terminateNow)
     }
+
+    @Test func terminationSourceIsScopedToTheRequestEvenIfAppKitIgnoresIt() {
+        #expect(AppTermination.context(event: nil, appleEvent: nil) == "source=unknown")
+        AppTermination.request(.softwareUpdate) {
+            #expect(AppTermination.context(event: nil, appleEvent: nil) == "source=softwareUpdate")
+        }
+        #expect(AppTermination.context(event: nil, appleEvent: nil) == "source=unknown")
+    }
+
+    @Test func systemQuitIdentifiesTheReasonWithoutLoggingEventPayloads() {
+        let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass),
+                                           eventID: AEEventID(kAEQuitApplication),
+                                           targetDescriptor: nil, returnID: -1, transactionID: 0)
+        event.setParam(NSAppleEventDescriptor(enumCode: OSType(kAERestart)), forKeyword: AEKeyword(kAEQuitReason))
+        event.setParam(NSAppleEventDescriptor(string: "private"), forKeyword: AEKeyword(keyDirectObject))
+        let context = AppTermination.context(event: nil, appleEvent: event)
+        #expect(context.contains("source=appleEvent reason=restart"))
+        #expect(!context.contains("private"))
+    }
+
     @Test func deepLinksDeliveredBeforeServicesAreBufferedAndDrainedOnce() {
         let delegate = AppDelegate()
         let url = URL(string: "macpilot://settings")!

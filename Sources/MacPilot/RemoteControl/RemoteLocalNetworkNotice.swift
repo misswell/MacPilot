@@ -115,6 +115,6 @@ struct RemoteLocalNetworkNotice: View {
         } catch {
             return
         }
-        NSApplication.shared.terminate(nil)
+        AppTermination.request(.localNetworkRelaunch)
     }
 }

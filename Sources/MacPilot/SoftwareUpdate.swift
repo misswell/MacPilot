@@ -488,14 +488,16 @@ final class SoftwareUpdater: ObservableObject {
     /// requesting the graceful quit we fall back to a hard exit well inside
     /// the helper's window. Everything the switch needed to persist is
     /// already on disk by the time awaitingRelaunch is reached.
-    func requestTerminateAfterInstall() {
-        NSApp.terminate(nil)
+    func requestTerminateAfterInstall(source: AppTermination.Source = .softwareUpdate) {
+        AppTermination.request(source)
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
             // A display recovery transaction owns its virtual output. Forced
             // exit must not bypass the asynchronous restoration barrier.
             guard DisplayControlTermination.mayForceExit else { return }
             if let recorder = ScreenRecordingModel.terminationOwner,
                recorder.hasPendingWork && !recorder.quitDrained { return }
+            AppTermination.log("forcedExit source=\(source.rawValue) reason=installerTimeout")
+            DiagnosticLog.flushBeforeExit()
             exit(0)
         }
     }

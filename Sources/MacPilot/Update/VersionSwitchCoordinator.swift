@@ -108,7 +108,7 @@ final class VersionSwitchCoordinator: ObservableObject {
         self.installer = { package, successTokenID in
             try updater.launchInstaller(for: package, successTokenID: successTokenID)
         }
-        self.terminateAfterInstall = { updater.requestTerminateAfterInstall() }
+        self.terminateAfterInstall = { updater.requestTerminateAfterInstall(source: .versionSwitch) }
         self.scheduleRelaunch = { AppSelfRelauncher.scheduleRelaunch() }
     }
 

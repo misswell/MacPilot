@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-30 退出来源诊断（意外退出触发条件待实机复核）
+
+- 仅有模块收尾日志，无法区分关窗、菜单选择与退出请求 → 记录菜单快照命令、动作、退出来源、延迟与否决结果，退出前限时排空日志，不改变原决策 → MenuBarMenuSessionTests、AppLifecycleTests、DiagnosticLogTests。
+
 ## 2026-12-30 双路握手调度（待 USB 真机验收）
 
 - `dual-link-001-session-ownership` 云端在完整 6 秒内发出 PING 后仍未收到应答，监听轮询和阻塞转发共用全局队列有饥饿风险 → 监听与连接各自独立执行，启动前保留连接名额，停用统一关闭，保持超时与上限 → `BridgeTests.testPingIsServedWhileEarlierConnectionsWaitForHeaders`、PilotNest 模拟器重绑握手、完整安全回归。
