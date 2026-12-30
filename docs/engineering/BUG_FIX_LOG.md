@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-30 接电达到充电上限（跨版本和实际插拔待验收）
+
+- 接电充至 80% 上限时两个 IOPS 充电标志均为否 → 仅在有效手动上限与当前电量一致且系统标明充电结束时补显示对勾，保留真实电量弧，未知或暂停不猜测 → MenuBarCoffeeTelemetryTests、MenuBarCoffeeIconTests。
+
 ## 2026-12-30 ⌘Q 只关当前窗口（待实机复核）
 
 - 默认退出命令可能让 ⌘Q 触发退出确认 → 将 ⌘Q 绑定到当前窗口的标准关闭操作，应用菜单与状态栏的“退出 MacPilot”仍需确认 → AppLifecycleTests、MainWindowOpenerTests。

@@ -51,7 +51,10 @@ struct MenuBarCoffeeTelemetry: Equatable, Sendable {
         return min(max(percent, 0), 100)
     }
 
-    static func chargeState(fromPowerSource description: [String: Any]) -> ChargeState {
+    static func chargeState(
+        fromPowerSource description: [String: Any],
+        chargeLimit: () -> Int? = { nil }
+    ) -> ChargeState {
         guard description[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
               description[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue else {
             return .idle
@@ -60,10 +63,32 @@ struct MenuBarCoffeeTelemetry: Equatable, Sendable {
         if charging == true {
             return .charging
         }
-        if charging == false, boolValue(description[kIOPSIsChargedKey]) == true {
-            return .charged
-        }
-        return .idle
+        guard charging == false, let charged = boolValue(description[kIOPSIsChargedKey]) else { return .idle }
+        if charged { return .charged }
+        // At a user-set limit IOPS reports both flags false, just like a pause.
+        guard let percent = batteryPercent(fromPowerSource: description), percent == chargeLimit() else { return .idle }
+        return .charged
+    }
+
+    // Best-effort, read-only fallback. Inspect the plist as data without
+    // instantiating powerd's archived classes. Unknown layouts stay neutral.
+    private static func currentChargeLimit() -> Int? {
+        let url = URL(fileURLWithPath: "/Library/Preferences/com.apple.powerd.charging.plist")
+        guard let data = try? Data(contentsOf: url),
+              let settings = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let archive = settings["policies"] as? Data else { return nil }
+        return chargeLimit(from: archive)
+    }
+
+    static func chargeLimit(from archive: Data) -> Int? {
+        guard let plist = try? PropertyListSerialization.propertyList(from: archive, format: nil) as? [String: Any],
+              let objects = plist["$objects"] as? [Any],
+              objects.contains(where: { $0 as? String == "manualChargeLimit" }) else { return nil }
+        let policies = objects.compactMap { $0 as? [String: Any] }.filter { $0["soclimit"] != nil }
+        guard policies.count == 1, let policy = policies.first,
+              policy["terminated"] as? Bool == false, policy["isEndOfCharge"] as? Bool == true,
+              let limit = policy["soclimit"] as? Int, (1..<100).contains(limit) else { return nil }
+        return limit
     }
 
     private static func currentWiFiRSSI() -> Int? {
@@ -96,7 +121,7 @@ struct MenuBarCoffeeTelemetry: Equatable, Sendable {
             }
             return (
                 batteryPercent(fromPowerSource: description),
-                chargeState(fromPowerSource: description)
+                chargeState(fromPowerSource: description, chargeLimit: currentChargeLimit)
             )
         }
         return (nil, .idle)

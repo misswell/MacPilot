@@ -149,6 +149,43 @@ struct MenuBarCoffeeTelemetryTests {
         #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: nonBooleanFlags) == .idle)
     }
 
+    @Test func activeChargeLimitMarksOnlyStoppedACBatteryAtItsLimit() {
+        let cases: [(description: [String: Any], limit: Int?, expected: MenuBarCoffeeTelemetry.ChargeState)] = [
+            (powerSource(current: 80, state: kIOPSACPowerValue, charging: false), 80, .charged),
+            (powerSource(current: 79, state: kIOPSACPowerValue, charging: false), 80, .idle),
+            (powerSource(current: 90, state: kIOPSACPowerValue, charging: false), 90, .charged),
+            (powerSource(current: 80, state: kIOPSACPowerValue, charging: true), 80, .charging),
+            (powerSource(current: 80, state: kIOPSBatteryPowerValue, charging: false), 80, .idle),
+            (powerSource(current: 80, state: kIOPSACPowerValue, charging: nil), 80, .idle),
+            (powerSource(current: 80, state: kIOPSACPowerValue, charging: false), nil, .idle)
+        ]
+        for test in cases {
+            #expect(MenuBarCoffeeTelemetry.chargeState(fromPowerSource: test.description, chargeLimit: { test.limit }) == test.expected)
+        }
+    }
+
+    @Test func chargeLimitRequiresAnActiveCompletedValidManualPolicy() throws {
+        func archive(_ policy: [String: Any], name: String = "manualChargeLimit") throws -> Data {
+            try PropertyListSerialization.data(
+                fromPropertyList: ["$objects": ["$null", policy, name]], format: .binary, options: 0
+            )
+        }
+        let valid: [String: Any] = ["soclimit": 80, "terminated": false, "isEndOfCharge": true]
+        #expect(MenuBarCoffeeTelemetry.chargeLimit(from: try archive(valid)) == 80)
+        let invalidPolicies: [[String: Any]] = [
+            ["soclimit": 80, "terminated": true, "isEndOfCharge": true],
+            ["soclimit": 80, "terminated": false, "isEndOfCharge": false],
+            ["soclimit": "invalid", "terminated": false, "isEndOfCharge": true],
+            ["soclimit": 0, "terminated": false, "isEndOfCharge": true],
+            ["soclimit": 101, "terminated": false, "isEndOfCharge": true]
+        ]
+        for policy in invalidPolicies {
+            #expect(MenuBarCoffeeTelemetry.chargeLimit(from: try archive(policy)) == nil)
+        }
+        #expect(MenuBarCoffeeTelemetry.chargeLimit(from: try archive(valid, name: "otherPolicy")) == nil)
+        #expect(MenuBarCoffeeTelemetry.chargeLimit(from: Data("corrupt".utf8)) == nil)
+    }
+
     @Test func telemetryEqualityIncludesChargeState() {
         let charging = MenuBarCoffeeTelemetry(
             batteryPercent: 72,
