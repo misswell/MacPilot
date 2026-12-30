@@ -1,5 +1,9 @@
 # 问题与修复速记
 
+## 2026-12-30 ⌘Q 只关当前窗口（待实机复核）
+
+- 默认退出命令可能让 ⌘Q 触发退出确认 → 将 ⌘Q 绑定到当前窗口的标准关闭操作，应用菜单与状态栏的“退出 MacPilot”仍需确认 → AppLifecycleTests、MainWindowOpenerTests。
+
 ## 2026-12-30 手动退出确认（待实机复核）
 
 - 菜单或快捷键一次操作即可结束常驻进程 → 手动退出先确认并记录选择，录制中复用保存提示，关窗、更新、系统关机和显示恢复保持原流程 → AppLifecycleTests、RecordingWorkflowTests。

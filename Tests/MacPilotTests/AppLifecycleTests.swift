@@ -35,7 +35,8 @@ struct AppLifecycleTests {
         #expect(reply == .terminateNow)
     }
 
-    @Test func statusMenuQuitCanBeCancelledOrConfirmed() throws {
+    @Test(arguments: [AppTermination.Source.statusMenu, .appMenu])
+    func menuQuitCanBeCancelledOrConfirmed(source: AppTermination.Source) throws {
         try #require(DisplayControlTermination.owner == nil)
         let delegate = AppDelegate()
         var confirmations = 0
@@ -48,11 +49,11 @@ struct AppLifecycleTests {
             }
             return true
         }
-        AppTermination.request(.statusMenu) {
+        AppTermination.request(source) {
             #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateCancel)
         }
         #expect(confirmations == 1)
-        AppTermination.request(.statusMenu) {
+        AppTermination.request(source) {
             #expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateNow)
         }
         #expect(confirmations == 2)
@@ -73,7 +74,7 @@ struct AppLifecycleTests {
     }
 
     @Test func quitConfirmationCopyExistsInBothLanguages() {
-        for key in ["quitConfirmTitle", "quitConfirmMessage"] {
+        for key in ["quitConfirmTitle", "quitConfirmMessage", "closeCurrentWindow"] {
             let chinese = AppText.value(key, language: .simplifiedChinese)
             let english = AppText.value(key, language: .english)
             #expect(!chinese.isEmpty && chinese != key)

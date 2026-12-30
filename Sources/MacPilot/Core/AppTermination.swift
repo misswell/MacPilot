@@ -6,7 +6,7 @@ import ApplicationServices
 @MainActor
 enum AppTermination {
     enum Source: String {
-        case statusMenu, softwareUpdate, versionSwitch, configurationRestore
+        case statusMenu, appMenu, softwareUpdate, versionSwitch, configurationRestore
         case accessibilityReset, screenCaptureReset, localNetworkRelaunch
     }
 
@@ -25,7 +25,7 @@ enum AppTermination {
     }
 
     static func shouldConfirm(appleEvent: NSAppleEventDescriptor?) -> Bool {
-        if let source { return source == .statusMenu }
+        if let source { return source == .statusMenu || source == .appMenu }
         // Dock Quit may arrive without a reason. Logout, restart and shutdown
         // carry a system reason and must not wait for a second dialog.
         if let appleEvent, appleEvent.eventClass == kCoreEventClass, appleEvent.eventID == kAEQuitApplication {

@@ -285,6 +285,17 @@ private struct MainWindowSceneCommands: Commands {
                 }
             }
         }
+        // Keep ⌘Q local to the key window, even when the last window closes.
+        CommandGroup(replacing: .appTermination) {
+            let language = startup.value?.model.language ?? .system
+            Button(AppText.value("closeCurrentWindow", language: language)) {
+                NSApp.keyWindow?.performClose(nil)
+            }
+            .keyboardShortcut("q", modifiers: .command)
+            Button(AppText.value("quitApp", language: language)) {
+                AppTermination.request(.appMenu)
+            }
+        }
         if let model = startup.value?.model, let runtime = model.imageViewer.runtime {
             CommandMenu(model.t("imageViewer")) {
                 if model.isFeatureEnabled(.imageViewer) {
@@ -896,6 +907,7 @@ enum AppText {
         "appPresence": "窗口与图标", "appPresenceHint": "选择 MacPilot 在系统中的入口。安装后 Dock 图标与菜单栏图标都显示，可在这里手动隐藏其中一个。",
         "showDockIcon": "显示 Dock 图标", "showMenuBarIcon": "显示菜单栏图标",
         "appPresenceOneRequiredHint": "Dock 图标与菜单栏图标至少保留一个，否则将无法再打开 MacPilot。关闭主窗口后 Dock 图标会一并隐藏；只保留 Dock 图标时它会一直显示。登录启动时只显示菜单栏图标，等你打开主窗口后 Dock 图标才会出现。",
+        "closeCurrentWindow": "关闭当前窗口",
         "quitConfirmTitle": "确定要退出 MacPilot 吗？",
         "quitConfirmMessage": "退出后，自动化规则、快捷键和远程控制等后台功能将停止运行。",
         "quitApp": "退出 MacPilot", "enabledStatus": "MacPilot：已启用",
@@ -2667,6 +2679,7 @@ enum AppText {
             "import": "Import",
             "minute": "minute", "minutes": "minutes", "language": "Language", "languageDescription": "Choose MacPilot’s display language. Changes apply immediately.",
             "systemLanguage": "System Language", "english": "English", "simplifiedChinese": "Simplified Chinese", "checkNow": "Check now",
+            "closeCurrentWindow": "Close Current Window",
             "quitConfirmTitle": "Quit MacPilot?",
             "quitConfirmMessage": "Quitting stops background features such as automation rules, keyboard shortcuts, and remote control.",
             "startAtLogin": "Start at Login", "startAtLoginHint": "Launch MacPilot automatically in the background when you log in.", "quitApp": "Quit MacPilot", "enabledStatus": "MacPilot: Enabled",
